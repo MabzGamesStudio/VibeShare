@@ -18,6 +18,7 @@ export interface ClientApiSpec {
   'get-state': { method: 'GET'; path: '/api/state'; request: void; response: ClientState };
   'post-nodes': { method: 'POST'; path: '/api/nodes'; request: { text?: string }; response: { added: NodeEntry[]; errors: { ref: string; error: string }[] } };
   'get-nodes-export': { method: 'GET'; path: '/api/nodes/export'; request: void; response: { text: string } };
+  'get-nodes-discover': { method: 'GET'; path: '/api/nodes/discover'; request: void; response: { refs: string[]; errors: { node: string; name: string; error: string }[] } };
   'patch-nodes-id': { method: 'PATCH'; path: '/api/nodes/:id'; request: Partial<NodeEntry>; response: NodeEntry };
   'delete-nodes-id': { method: 'DELETE'; path: '/api/nodes/:id'; request: void; response: { ok: true } };
   'post-nodes-order': { method: 'POST'; path: '/api/nodes/order'; request: { type?: 'provider' | 'algorithm'; ids?: string[] }; response: { nodes: NodeEntry[] } };
@@ -143,6 +144,7 @@ export const CLIENT_API: { [K in keyof ClientApiSpec]: { method: ClientApiSpec[K
   'get-state': { method: 'GET', path: '/api/state' },
   'post-nodes': { method: 'POST', path: '/api/nodes' },
   'get-nodes-export': { method: 'GET', path: '/api/nodes/export' },
+  'get-nodes-discover': { method: 'GET', path: '/api/nodes/discover' },
   'patch-nodes-id': { method: 'PATCH', path: '/api/nodes/:id' },
   'delete-nodes-id': { method: 'DELETE', path: '/api/nodes/:id' },
   'post-nodes-order': { method: 'POST', path: '/api/nodes/order' },

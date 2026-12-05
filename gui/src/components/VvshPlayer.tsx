@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from 're
 import { Download, FileDown, Gauge, Maximize2, Minimize2, Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import { chunkAt, pathToChunk, previewAt, serializeVvshFile, type VvshFile } from '../../../src/shared/vvsh.js';
 import { readClusterTimecode, webmClusters, webmStandaloneInit } from '../../../src/shared/webm';
-import { assembleVvshWebm, decodeVvshChunk, decodeVvshFrames, exportVvshStream, normalizeVvshWebmChunk } from '../../../src/shared/vvsh-encode.js';
+import { assembleVvshWebm, decodeVvshChunk, decodeVvshFrames, exportVvshStream, playableVvshWebmChunk } from '../../../src/shared/vvsh-encode.js';
 import { fromBase64url, base64url } from '../../../src/shared/encoding.js';
 import { api, errorMessage, streamUrl } from '../api';
 import { debugLog, setDebugLogs } from '../log';
@@ -80,7 +80,7 @@ async function fetchChunkOnce(nodeId: string, file: VvshFile, index: number, ren
       answer.path.length
     } steps · ${Math.round(performance.now() - started)}ms`
   );
-  if (file.meta.codec === 'vvsh-webm/1') return normalizeVvshWebmChunk(raw, index, file.meta.chunkSeconds);
+  if (file.meta.codec === 'vvsh-webm/1') return playableVvshWebmChunk(raw, index, file.meta.chunkSeconds);
   const blocks = decodeVvshFrames(decodeVvshChunk(raw));
   const out = new Uint8Array(blocks.reduce((total, block) => total + block.length, 0));
   let at = 0;

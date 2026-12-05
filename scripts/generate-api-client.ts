@@ -98,6 +98,10 @@ const API_TYPES: Record<string, RouteTypes> = {
   },
   'POST /api/nodes': { request: '{ text?: string }', response: '{ added: NodeEntry[]; errors: { ref: string; error: string }[] }' },
   'GET /api/nodes/export': { request: 'void', response: '{ text: string }' },
+  'GET /api/nodes/discover': {
+    request: 'void',
+    response: '{ refs: string[]; errors: { node: string; name: string; error: string }[] }',
+  },
   'PATCH /api/nodes/:id': { request: 'Partial<NodeEntry>', response: 'NodeEntry' },
   'DELETE /api/nodes/:id': { request: 'void', response: '{ ok: true }' },
   'POST /api/nodes/order': { request: "{ type?: 'provider' | 'algorithm'; ids?: string[] }", response: '{ nodes: NodeEntry[] }' },

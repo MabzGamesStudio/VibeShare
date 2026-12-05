@@ -1,4 +1,4 @@
-import { bytesMatchCid, chunkIdOf, chunksForRange, CID_MISMATCH, contentIdOf, mimeFromName, MiB, validateManifest, type Manifest } from '../shared/content.js';
+import { bytesMatchCid, bytesMatchManifest, chunkIdOf, chunksForRange, CID_MISMATCH, contentIdOf, mimeFromName, MiB, validateManifest, type Manifest } from '../shared/content.js';
 import { builtinContent, type BuiltinContent } from '../shared/builtin-content.js';
 import type { ContentLink } from '../shared/protocol.js';
 import type { NodeEntry } from '../shared/clientapi.js';
@@ -21,6 +21,13 @@ interface ManifestHit {
   manifest: Manifest;
   provider: NodeEntry;
 }
+
+interface DownloadableHit {
+  downloadable: { data: Buffer; name: string; mime: string };
+  provider: NodeEntry;
+}
+
+type ContentHit = ManifestHit | DownloadableHit;
 
 /**
  * The answer a provider sends when it does not hold a cid but knows where its bytes live:
@@ -58,13 +65,17 @@ export interface ContentResponse {
  */
 export class Fetcher {
   private manifests = new Map<string, ManifestHit>();
+  private downloadables = new Map<string, DownloadableHit>();
   private links = new Map<string, ContentLink[]>();
+  /** One delegated URL per provider/content, so its small response is paid for only once. */
+  private cdnSources = new Map<string, string>();
   private inflight = new Map<string, Promise<Buffer>>();
 
   constructor(
     private readonly nodes: NodeManager,
     private readonly cache: ChunkStore,
-    private readonly traces: TraceLog = NO_TRACES
+    private readonly traces: TraceLog = NO_TRACES,
+    private readonly cdnMode: () => 'node' | 'any' = () => 'node'
   ) {}
 
   private candidates(preferred?: string): NodeEntry[] {
@@ -74,22 +85,46 @@ export class Fetcher {
   }
 
   async manifest(cid: string): Promise<ManifestHit> {
+    const hit = await this.lookup(cid);
+    if (!('manifest' in hit)) throw new Error('This downloadable copy is served as one whole file');
+    return hit;
+  }
+
+  private async lookup(cid: string): Promise<ContentHit> {
     const cached = this.manifests.get(cid);
     if (cached && this.nodes.get(cached.provider.id)?.enabled) return cached;
+    const downloadable = this.downloadables.get(cid);
+    if (downloadable && this.nodes.get(downloadable.provider.id)?.enabled) return downloadable;
     const attempts: { node: string; name: string; error: string }[] = [];
     let mismatched = false;
     const skipped = this.nodes.active('provider').filter((node) => !this.nodes.affordable(node, this.nodes.providerPrice(node)));
     for (const node of skipped) attempts.push({ node: node.id, name: node.name, error: 'Above your price limit' });
     for (const provider of this.candidates()) {
       const client = this.nodes.client(provider);
-      const url = `${client.url}/v1/content/${cid}`;
+      const path = `/v1/content/${cid}?cdn=${this.cdnMode()}`;
+      const url = `${client.url}${path}`;
       const started = Date.now();
       try {
-        const answer: unknown = await client.json(`/v1/content/${cid}`, { timeoutMs: 10000 });
-        // A node that holds only a downloadable copy sends links instead of a manifest:
-        // remember them and keep looking — a real manifest anywhere beats links.
+        const response = await client.fetch(path, { timeoutMs: this.cdnMode() === 'node' ? 60000 : 10000 });
+        // In node-only mode a provider may fetch a downloadable copy itself and relay the
+        // bytes. This header distinguishes that answer from a manifest without ever
+        // disclosing the external URL to the client.
+        if (response.headers.get('x-vs-downloadable') === cid) {
+          const data = Buffer.from(await response.arrayBuffer());
+          if (!bytesMatchCid(data, cid)) {
+            mismatched = true;
+            throw new Error(CID_MISMATCH);
+          }
+          const hit: DownloadableHit = { downloadable: { data, name: cid, mime: response.headers.get('content-type') || 'application/octet-stream' }, provider };
+          this.downloadables.set(cid, hit);
+          return hit;
+        }
+        const answer: unknown = await response.json();
+        // In any-CDN mode a node that holds only a downloadable copy sends links instead
+        // of a manifest: remember them and keep looking — a real manifest anywhere wins.
         const links = offeredLinks(answer, cid);
         if (links) {
+          if (this.cdnMode() !== 'any') throw new Error('A node-only content answer disclosed an external CDN URL');
           const seen = this.links.get(cid) ?? [];
           this.links.set(cid, [...seen, ...links.filter((link) => !seen.some((known) => known.url === link.url))]);
           attempts.push({ node: provider.id, name: provider.name, error: 'Does not hold it — sent a download link' });
@@ -106,7 +141,7 @@ export class Fetcher {
         this.manifests.set(cid, hit);
         this.traces.trace('dependency', 'fetcher', `GET /v1/content/${cid}`, {
           message: provider.name,
-          data: this.traces.summarize({ node: provider.id, url, method: 'GET', ms: Date.now() - started, status: 200, chunks: manifest.chunks.length }),
+          data: this.traces.summarize({ node: provider.id, url, method: 'GET', ms: Date.now() - started, status: response.status, chunks: manifest.chunks.length }),
         });
         return hit;
       } catch (error) {
@@ -133,34 +168,68 @@ export class Fetcher {
     if (cached) return cached;
     const running = this.inflight.get(ref.id);
     if (running) return running;
-    const task = this.download(cid, ref.id, preferred ?? provider.id).finally(() => this.inflight.delete(ref.id));
+    const task = this.download(cid, ref.id, preferred ?? provider.id, manifest).finally(() => this.inflight.delete(ref.id));
     this.inflight.set(ref.id, task);
     return task;
   }
 
-  private async download(cid: string, chunkId: string, preferred: string): Promise<Buffer> {
+  private async download(cid: string, chunkId: string, preferred: string, manifest: Manifest): Promise<Buffer> {
     const attempts: { node: string; name: string; error: string }[] = [];
     let mismatched = false;
     for (const provider of this.candidates(preferred)) {
       const client = this.nodes.client(provider);
-      const path = `/v1/chunks/${chunkId}?cid=${cid}`;
+      const path = `/v1/chunks/${chunkId}?cid=${cid}&cdn=${this.cdnMode()}`;
       const started = Date.now();
+      const sourceKey = `${provider.id}\0${cid}`;
+      let cdnUrl = this.cdnMode() === 'any' ? this.cdnSources.get(sourceKey) : undefined;
+      const usedCachedCdn = cdnUrl !== undefined;
       try {
-        const response = await client.fetch(path, { timeoutMs: 60000 });
-        const data = Buffer.from(await response.arrayBuffer());
-        // The downloaded content must match the expected id exactly (each chunk id is the
-        // hash of its bytes); anything else is not kept or sent on.
+        let data: Buffer;
+        let providerBytes = 0;
+        let cdnBytes: number | undefined;
+        let status = 200;
+        if (cdnUrl) {
+          // The provider already sent this tiny URL answer (and charged only for those
+          // bytes). Later chunks go straight to the public CDN with no more node credits.
+          data = await this.downloadCdnChunk(cdnUrl, chunkId, manifest);
+          cdnBytes = data.length;
+        } else {
+          const response = await client.fetch(path, { timeoutMs: 60000 });
+          status = response.status;
+          if (response.headers.get('content-type')?.includes('application/json')) {
+            const raw = Buffer.from(await response.arrayBuffer());
+            providerBytes = raw.length;
+            const answer = JSON.parse(raw.toString('utf8')) as { cdn?: unknown; url?: unknown };
+            if (this.cdnMode() !== 'any') throw new Error('A node-only chunk answer disclosed an external CDN URL');
+            if (answer.cdn !== true || typeof answer.url !== 'string' || !/^https?:\/\//.test(answer.url)) throw new Error('Invalid CDN answer from provider');
+            cdnUrl = answer.url;
+            data = await this.downloadCdnChunk(cdnUrl, chunkId, manifest);
+            cdnBytes = data.length;
+          } else {
+            data = Buffer.from(await response.arrayBuffer());
+            providerBytes = data.length;
+          }
+        }
+        // Bytes from either the provider or its CDN must hash to the expected chunk id;
+        // anything else is not kept or sent on.
         if (chunkIdOf(data) !== chunkId) {
           mismatched = true;
           throw new Error(CID_MISMATCH);
         }
         await this.cache.put(chunkId, data);
+        if (cdnUrl && this.cdnMode() === 'any') this.cdnSources.set(sourceKey, cdnUrl);
         this.traces.trace('dependency', 'fetcher', `GET /v1/chunks/${chunkId.slice(0, 12)}`, {
           message: provider.name,
-          data: this.traces.summarize({ node: provider.id, url: `${client.url}${path}`, method: 'GET', ms: Date.now() - started, status: response.status, bytes: data.length }),
+          data: this.traces.summarize({ node: provider.id, url: cdnUrl ?? `${client.url}${path}`, method: 'GET', ms: Date.now() - started, status, bytes: providerBytes, cdnBytes }),
         });
         return data;
       } catch (error) {
+        if (usedCachedCdn) {
+          // An endpoint can go stale after its probe. Forget it once and ask the provider
+          // for a current delegation (or full bytes) rather than repeatedly using the URL.
+          this.cdnSources.delete(sourceKey);
+          return this.download(cid, chunkId, preferred, manifest);
+        }
         this.traces.trace('dependency', 'fetcher', `GET /v1/chunks/${chunkId.slice(0, 12)}`, {
           message: provider.name,
           data: this.traces.summarize({ node: provider.id, url: `${client.url}${path}`, method: 'GET', ms: Date.now() - started, status: error instanceof RemoteError ? error.status : undefined }),
@@ -173,6 +242,34 @@ export class Fetcher {
     const why = mismatched ? CID_MISMATCH : 'No provider could send this part of the content';
     this.traces.trace('error', 'fetcher', 'chunk failed', { message: chunkId.slice(0, 12), error: why });
     throw new FetchError(why, attempts);
+  }
+
+  /** Retrieves one chunk from a provider-supplied public URL, without involving node credits. */
+  private async downloadCdnChunk(url: string, chunkId: string, manifest: Manifest): Promise<Buffer> {
+    const index = manifest.chunks.findIndex((chunk) => chunk.id === chunkId);
+    if (index < 0) throw new Error(CID_MISMATCH);
+    const start = manifest.chunks.slice(0, index).reduce((sum, chunk) => sum + chunk.size, 0);
+    const expected = manifest.chunks[index];
+    const response = await fetch(url, {
+      headers: { range: `bytes=${start}-${start + expected.size - 1}` },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!response.ok) throw new Error(`The CDN answered ${response.status}`);
+    const received = Buffer.from(await response.arrayBuffer());
+    let data: Buffer;
+    if (response.status === 206) {
+      // A partial response is accepted only when it is exactly the requested chunk; its
+      // hash below is the final integrity check even for a misleading Content-Range.
+      data = received;
+    } else {
+      // Static CDNs may ignore Range. Verify the complete file against every manifest
+      // chunk before slicing it; never trust an unverified prefix or proxy response.
+      if (!bytesMatchManifest(received, manifest)) throw new Error(CID_MISMATCH);
+      data = received.subarray(start, start + expected.size);
+    }
+    if (data.length !== expected.size || chunkIdOf(data) !== chunkId) throw new Error(CID_MISMATCH);
+    return data;
   }
 
   /** Estimated credits to fetch the whole content from a provider (ignoring free allowances and cache). */
@@ -193,15 +290,19 @@ export class Fetcher {
     // bytes are always on hand, so it streams and downloads with no provider connection.
     const builtin = builtinContent(cid);
     if (builtin) return this.builtinAnswer(builtin, range, download);
-    let hit: ManifestHit;
+    let hit: ContentHit;
     try {
-      hit = await this.manifest(cid);
+      hit = await this.lookup(cid);
     } catch (error) {
-      // Only downloadable copies: the providers sent links instead of a manifest. The
+      // Any-CDN downloadable copies: providers sent links instead of a manifest. The
       // bytes behind them are taken only on an exact cid match.
-      const links = this.links.get(cid);
+      const links = this.cdnMode() === 'any' ? this.links.get(cid) : undefined;
       if (links?.length) return this.linkAnswer(cid, links, range, download);
       throw error;
+    }
+    if ('downloadable' in hit) {
+      const { data, name, mime } = hit.downloadable;
+      return this.blobAnswer(data, name, mime, range, download);
     }
     const { manifest } = hit;
     const size = manifest.size;
@@ -341,6 +442,8 @@ export class Fetcher {
 
   forget(cid: string): void {
     this.manifests.delete(cid);
+    this.downloadables.delete(cid);
     this.links.delete(cid);
+    for (const key of this.cdnSources.keys()) if (key.endsWith(`\0${cid}`)) this.cdnSources.delete(key);
   }
 }

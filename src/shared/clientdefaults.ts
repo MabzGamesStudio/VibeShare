@@ -105,6 +105,7 @@ export function defaultSettings(): Settings {
     unknownContent: 'warn',
     blockExternalEmbeds: false,
     showContentPreviews: true,
+    cdnMode: 'node',
     defaultAuth: 'pseudonym',
     autoplay: true,
     loadPauseMs: 1500,
@@ -275,6 +276,7 @@ export function normalizeSettings(saved: Partial<Settings> | undefined, base: Se
   merged.historyClearDays = Math.min(3650, Math.max(0, Math.round(merged.historyClearDays || 0)));
   merged.debugLogs = merged.debugLogs === true;
   merged.showContentPreviews = merged.showContentPreviews !== false;
+  merged.cdnMode = merged.cdnMode === 'any' ? 'any' : 'node';
   merged.revision = SETTINGS_REVISION;
   return merged;
 }
@@ -439,6 +441,7 @@ export function applySettingsPatch(current: Settings, patch: Partial<Settings>):
     throw new Error('The Tor address is host:port, e.g. 127.0.0.1:9050');
   }
   if (!['blend', 'primary'].includes(next.feedMode)) throw new Error('feedMode is blend or primary');
+  if (patch.cdnMode !== undefined && !['node', 'any'].includes(patch.cdnMode)) throw new Error('cdnMode is node or any');
   if (!['warn', 'hide', 'allow'].includes(next.unknownContent)) throw new Error('unknownContent is warn, hide or allow');
   next.pauseHistory = Boolean(next.pauseHistory);
   next.searchHistory = Boolean(next.searchHistory);

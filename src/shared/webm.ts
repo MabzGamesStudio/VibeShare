@@ -375,3 +375,153 @@ function encodeElement(id: number[], payload: Uint8Array): Uint8Array {
 export function mseWebmMime(codecs: string): string {
   return `video/webm; codecs="${codecs}"`;
 }
+
+/**
+ * A Cluster as a player appends it to a MediaSource: its size field says "until the next
+ * Cluster" instead of naming a length — the form a recorder writes its live Clusters in.
+ * A segment whose Cluster declares a fixed length is demuxed only up to the elements the
+ * parser finds inside that length, which is what made Chromium reject a chunk outright
+ * (error code 3) and left the video at its first frame. The timecode and every frame stay
+ * exactly as they were.
+ */
+export function openEndedCluster(cluster: Uint8Array): Uint8Array {
+  const element = readWebmElement(cluster, 0);
+  if (!element || element.id !== ID_CLUSTER) throw new Error('Not a WebM Cluster');
+  if (element.at - element.start === 12) return Uint8Array.from(cluster); // already open
+  return joinBytes(
+    cluster.subarray(element.start, element.start + 4), // Cluster id
+    Uint8Array.from([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), // open-ended size
+    cluster.subarray(element.at, element.at + element.size) // payload untouched
+  );
+}
+
+/** Element ids of the blocks a recorder wraps its frames in. */
+const ID_BLOCK_GROUP = 0xa0;
+const ID_BLOCK = 0xa1;
+const ID_REFERENCE_BLOCK = 0xfb;
+
+/** Where a Block's two-byte timecode sits: after its track number (a vint). */
+function blockTimecodeAt(bytes: Uint8Array, block: WebmElement): number {
+  const first = bytes[block.at];
+  if (first === undefined) throw new Error('WebM Block without a payload');
+  let length = 1;
+  for (let mask = 0x80; mask > 0 && !(first & mask); mask >>= 1) length++;
+  if (length + 2 > block.size) throw new Error('WebM Block without a timecode');
+  return block.at + length;
+}
+
+function signedTimecode(bytes: Uint8Array, at: number): number {
+  const raw = ((bytes[at] ?? 0) << 8) | (bytes[at + 1] ?? 0);
+  return raw >= 0x8000 ? raw - 0x10000 : raw;
+}
+
+/**
+ * A Cluster with its timecode set to `timecode` and every frame inside it moved by the same
+ * amount. A recorder splits a recording into Clusters of its own choosing (a new one at
+ * each keyframe), so re-timing only the Cluster headers leaves the frames on the recording's
+ * clock: they pile up at the slot's start with a hole after them, which the player plays part
+ * of and then waits at the gap for the next chunk. Both SimpleBlock (audio) and BlockGroup
+ * (Chromium's video) move with their Cluster, so a chunk's media covers its own slot.
+ */
+export function shiftClusterFrames(cluster: Uint8Array, timecode: number): Uint8Array {
+  const element = readWebmElement(cluster, 0);
+  if (!element || element.id !== ID_CLUSTER) throw new Error('Not a WebM Cluster');
+  if (!Number.isSafeInteger(timecode) || timecode < 0) throw new Error('Bad WebM Cluster timecode');
+  const base = readClusterTimecode(cluster);
+  const out = withClusterTimecode(Uint8Array.from(cluster), timecode);
+  const rewritten = readWebmElement(out, 0);
+  if (!rewritten) return out;
+  // A block's time is an offset from its Cluster, so moving the Cluster's timecode moves
+  // every frame with it and the offsets stay as they are. The exception is an encoder's
+  // trimmed output, which can leave the stream's own time in the blocks: those are turned
+  // into offsets — the distance from the Cluster's *new* timecode.
+  const blocks = clusterBlocks(out, true);
+  if (!blocks.length || !blocks.every((block) => block.absolute)) return out;
+  for (const block of blocks) writeBlockTimecode(out, block.at, Math.max(-0x8000, Math.min(0x7fff, block.relative - timecode)));
+  return out;
+}
+
+/**
+ * Whether a Cluster's blocks hold the stream's own times instead of offsets from it. A
+ * recorder writes offsets that start near zero (0, -1, 20…) even when its Cluster begins at
+ * 3000; a trimmed encoder output writes the times themselves.
+ */
+/** One frame's block inside a Cluster: where its timecode sits and what it holds. */
+interface ClusterBlock {
+  at: number;
+  relative: number;
+  /** True when the block names the stream's time rather than an offset from its Cluster. */
+  absolute: boolean;
+}
+
+/**
+ * Every block (SimpleBlock or BlockGroup) of a Cluster, in order. A recorder writes offsets
+ * that hover around zero; a trimmed encoder output writes the stream's own times, which are
+ * far from the Cluster's start and never negative.
+ */
+function clusterBlocks(cluster: Uint8Array, classify = false): ClusterBlock[] {
+  const element = readWebmElement(cluster, 0);
+  if (!element || element.id !== ID_CLUSTER) return [];
+  const base = readClusterTimecode(cluster);
+  const blocks: ClusterBlock[] = [];
+  const add = (at: number) => {
+    const relative = signedTimecode(cluster, at);
+    const absolute = classify && relative >= 0 && base > 0 && relative >= base / 2 + 1;
+    blocks.push({ at, relative, absolute });
+  };
+  for (const child of children(cluster, element.at, element.at + element.size)) {
+    if (child.id === ID_SIMPLE_BLOCK) add(blockTimecodeAt(cluster, child));
+    else if (child.id === ID_BLOCK_GROUP) {
+      for (const part of children(cluster, child.at, child.at + child.size)) {
+        if (part.id === ID_BLOCK) add(blockTimecodeAt(cluster, part));
+      }
+    }
+  }
+  return blocks;
+}
+
+/** Whether a block's offset reaches past what its Cluster holds (an absolute time left in). */
+function overflowsCluster(cluster: Uint8Array): boolean {
+  const element = readWebmElement(cluster, 0);
+  if (!element || element.id !== ID_CLUSTER) return false;
+  const check = (bytes: Uint8Array, at: number) => signedTimecode(bytes, at) > 0x7fff / 2;
+  for (const child of children(cluster, element.at, element.at + element.size)) {
+    if (child.id === ID_SIMPLE_BLOCK && check(cluster, blockTimecodeAt(cluster, child))) return true;
+    if (child.id !== ID_BLOCK_GROUP) continue;
+    for (const part of children(cluster, child.at, child.at + child.size)) {
+      if (part.id === ID_BLOCK && check(cluster, blockTimecodeAt(cluster, part))) return true;
+    }
+  }
+  return false;
+}
+
+/** A block's time as its two signed bytes; a time beyond the field keeps its widest value. */
+function writeBlockTimecode(bytes: Uint8Array, at: number, relative: number): void {
+  const clamped = Math.max(-0x8000, Math.min(0x7fff, relative));
+  bytes[at] = (clamped >> 8) & 0xff;
+  bytes[at + 1] = clamped & 0xff;
+}
+
+/** Every frame of a Cluster, with its time on the recording's own clock. */
+export function clusterFrameTimes(cluster: Uint8Array): { at: number; key: boolean }[] {
+  const base = readClusterTimecode(cluster);
+  const element = readWebmElement(cluster, 0);
+  if (!element || element.id !== ID_CLUSTER) throw new Error('Not a WebM Cluster');
+  const frames: { at: number; key: boolean }[] = [];
+  for (const child of children(cluster, element.at, element.at + element.size)) {
+    if (child.id === ID_SIMPLE_BLOCK) {
+      const at = blockTimecodeAt(cluster, child);
+      frames.push({ at: base + signedTimecode(cluster, at), key: Boolean((cluster[at + 2] ?? 0) & 0x80) });
+    } else if (child.id === ID_BLOCK_GROUP) {
+      let block: WebmElement | undefined;
+      let key = true;
+      for (const part of children(cluster, child.at, child.at + child.size)) {
+        if (part.id === ID_BLOCK) block = part;
+        else if (part.id === ID_REFERENCE_BLOCK) key = false;
+      }
+      if (!block) continue;
+      frames.push({ at: base + signedTimecode(cluster, blockTimecodeAt(cluster, block)), key });
+    }
+  }
+  return frames;
+}

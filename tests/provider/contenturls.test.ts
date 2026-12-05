@@ -91,6 +91,7 @@ describe('downloadable content copies (URLs and base URLs)', async () => {
     const { client: node, api } = await startClient(dir);
     try {
       await api('/api/nodes', { body: { text: provider.reference() } });
+      await api('/api/settings', { method: 'PATCH', body: { cdnMode: 'any' } });
       const state = await api<{ nodes: { id: string; type: string }[] }>('/api/state');
       const pid = state.nodes.find((entry) => entry.type === 'provider')!.id;
       const data = randomBytesOf(3072, 41);

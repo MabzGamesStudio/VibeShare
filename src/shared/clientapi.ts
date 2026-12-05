@@ -329,6 +329,12 @@ export interface Settings {
   blockExternalEmbeds: boolean;
   /** Request and display content preview images. Off keeps selected media playback available. */
   showContentPreviews: boolean;
+  /**
+   * `node`: only content provider nodes send content bytes; external CDN URLs are never
+   * disclosed to the client. `any`: an active external CDN URL may be returned instead,
+   * and the client retrieves and hash-checks the public bytes itself.
+   */
+  cdnMode: 'node' | 'any';
   /** Account mode for newly added nodes. */
   defaultAuth: AuthMode;
   autoplay: boolean;

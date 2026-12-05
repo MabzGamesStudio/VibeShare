@@ -5,8 +5,8 @@
 import assert from 'node:assert/strict';
 import { join as joinPath } from 'node:path';
 import { after, describe, it } from 'node:test';
-import { countClusterFrames, patchClusterTimecode, readClusterTimecode, readWebmElement, splitWebm, webmClusters, webmCodecString } from '../../src/shared/webm.js';
-import { assembleVvshWebm, buildVvsh, normalizeVvshWebmChunk } from '../../src/shared/vvsh-encode.js';
+import { clusterFrameTimes, countClusterFrames, openEndedCluster, patchClusterTimecode, readClusterTimecode, readWebmElement, splitWebm, webmClusters, webmCodecString } from '../../src/shared/webm.js';
+import { assembleVvshWebm, buildVvsh, normalizeVvshWebmChunk, playableVvshWebmChunk } from '../../src/shared/vvsh-encode.js';
 import { parseVvshFile, pathToChunk, serializeVvshFile, walkToChunk } from '../../src/shared/vvsh.js';
 import { base64url } from '../../src/shared/encoding.js';
 import type { Manifest } from '../../src/shared/content.js';
@@ -301,6 +301,56 @@ describe('segmented .vvsh streams (WebM media segments)', () => {
     );
   });
 });
+describe('chunks as a player appends them', () => {
+  // A media segment is demuxed only up to the elements inside the length its Cluster
+  // declares; a recorder writes its live Clusters open-ended instead. Appending a closed
+  // Cluster is what made Chromium reject the first chunk of a real upload.
+  it('writes every appended Cluster open-ended, leaving its frames alone', () => {
+    const closed = webmFile([{ time: 0, blocks: [{ at: 0, key: true, payload: [1, 2, 3] }, { at: 40, key: false, payload: [4] }] }]);
+    const cluster = splitWebm(closed).clusters[0];
+    const open = openEndedCluster(cluster);
+    assert.equal(open[4], 0x01, 'the size field says "until the next Cluster"');
+    assert.deepEqual(Array.from(open.subarray(5, 12)), [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    const payload = (bytes: Uint8Array) => bytes.subarray(readWebmElement(bytes, 0)!.at);
+    assert.deepEqual(Array.from(payload(open)), Array.from(payload(cluster)), 'timecode and frames are byte-identical');
+    assert.equal(readClusterTimecode(open), readClusterTimecode(cluster));
+    assert.equal(openEndedCluster(open).length, open.length, 'applying it twice changes nothing');
+    // And what the player actually hands to MediaSource is the open form.
+    const appended = playableVvshWebmChunk(closed, 0, 1);
+    assert.equal(appended[4], 0x01, 'a played chunk carries an open-ended Cluster');
+  });
+
+  it('keeps every chunk on its own slot, start to end', async () => {
+    // A recording that falls short of its slot is spread over it: each chunk's media then
+    // covers exactly [index * chunkSeconds, (index + 1) * chunkSeconds), so consecutive
+    // chunks meet with no hole to wait at — the "plays a second, then stops" report.
+    const recording = () =>
+      webmFile(
+        [0, 700, 1400].map((time) => ({ time, blocks: [{ at: 0, key: true, payload: [1] }, { at: 400, key: false, payload: [2] }] })),
+        { pad: true, duration: false }
+      );
+    const objects = new Map<string, Uint8Array>();
+    const { file } = await buildVvsh(
+      new Uint8Array(0),
+      {
+        totalSeconds: 4,
+        config: { bitrates: [{ id: 'r', label: 'r', height: 360, kbps: 500 }], chunkSeconds: 2, previewSplits: 0 },
+        webm: { r: [recording(), recording()] },
+      },
+      (hash, data) => {
+        objects.set(hash, data);
+      }
+    );
+    for (let index = 0; index < 2; index++) {
+      const node = await walkToChunk(file.root, 2, index, async (hash) => objects.get(hash) ?? null);
+      const segment = playableVvshWebmChunk(objects.get(node!.renditions[0].hash)!, index, 2);
+      const frames = webmClusters(segment).flatMap((cluster) => clusterFrameTimes(cluster).map((frame) => frame.at));
+      assert.ok(Math.min(...frames) >= index * 2000, `chunk ${index} starts at or after its slot`);
+      assert.ok(Math.max(...frames) < (index + 1) * 2000, `chunk ${index} ends inside its slot`);
+    }
+  });
+});
+
 describe('a MediaRecorder .vvsh through storage and playback', async () => {
   const provider = await startProvider();
   const { dir, cleanup } = tempDir();

@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Coins, Plus, RefreshCw, Share2, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Coins, Network, Plus, RefreshCw, Share2, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { AuthMode, NodeEntry } from '../../../src/shared/clientapi';
@@ -224,7 +224,7 @@ function confirmAuthChange(): boolean {
   );
 }
 
-function PeerSuggestions({ refs }: { refs: string[] }) {
+function PeerSuggestions({ refs, heading = 'Recommended by this node:', limit = 5 }: { refs: string[]; heading?: string; limit?: number }) {
   const { refresh, toast } = useApp();
   const add = async (ref: string) => {
     try {
@@ -237,8 +237,8 @@ function PeerSuggestions({ refs }: { refs: string[] }) {
   };
   return (
     <div style={{ marginTop: 12 }}>
-      <div className="hint">Recommended by this node:</div>
-      {refs.slice(0, 5).map((ref) => (
+      <div className="hint">{heading}</div>
+      {refs.slice(0, limit).map((ref) => (
         <div key={ref} className="row" style={{ marginTop: 6 }}>
           <code className="tiny">{ref.length > 60 ? ref.slice(0, 60) + '…' : ref}</code>
           <button className="small" onClick={() => add(ref)}>
@@ -338,9 +338,19 @@ function NodeSection({ type, title, help }: { type: 'provider' | 'algorithm'; ti
 }
 
 export function NodesPage() {
-  const { refresh } = useApp();
+  const { state, refresh, toast } = useApp();
   const [exporting, setExporting] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [finding, setFinding] = useState(false);
+  const [discovered, setDiscovered] = useState<{
+    refs: string[];
+    errors: { node: string; name: string; error: string }[];
+  } | null>(null);
+  const known = new Set(state?.nodes.map((node) => node.id));
+  const newDiscovered = (discovered?.refs ?? []).filter((ref) => {
+    const parsed = parseNodeRef(ref);
+    return parsed?.id && !known.has(parsed.id);
+  });
   return (
     <div className="page page-narrow">
       <div className="page-header">
@@ -366,6 +376,25 @@ export function NodesPage() {
           <button onClick={async () => setExporting((await api<{ text: string }>('/api/nodes/export')).text)}>
             <Share2 size={15} /> Share my list
           </button>
+          {state?.nodes.some((node) => node.enabled && node.status.online) && (
+            <button
+              onClick={async () => {
+                setFinding(true);
+                try {
+                  setDiscovered(
+                    await api<{ refs: string[]; errors: { node: string; name: string; error: string }[] }>('/api/nodes/discover')
+                  );
+                } catch (error) {
+                  toast(errorMessage(error), 'error');
+                } finally {
+                  setFinding(false);
+                }
+              }}
+              disabled={finding}
+            >
+              <Network size={15} /> {finding ? 'Finding…' : 'Find peers of peers'}
+            </button>
+          )}
         </div>
       </div>
       <div className="card">
@@ -381,6 +410,23 @@ export function NodesPage() {
         help="Decide what you see: they rank content, filter it by your preferences and mark it listed, blocked or unknown."
       />
       <NodeSection type="provider" title="Content providers" help="Send you the content (and charge their own credits for it)." />
+      {discovered !== null && (
+        <Modal title="Peers of your peers" onClose={() => setDiscovered(null)}>
+          <p className="small muted" style={{ marginBottom: 10 }}>
+            A few content providers and search algorithm nodes recommended by your nodes. Review each reference before adding it.
+          </p>
+          {discovered.errors.map((error) => (
+            <div className="banner danger small" key={error.node} style={{ marginBottom: 8 }}>
+              Could not ask {error.name}: {error.error}
+            </div>
+          ))}
+          {newDiscovered.length > 0 ? (
+            <PeerSuggestions refs={newDiscovered} heading="Discovered nodes:" limit={10} />
+          ) : (
+            <p className="small muted">No new nodes found.</p>
+          )}
+        </Modal>
+      )}
       {exporting !== null && (
         <Modal title="Your node list" onClose={() => setExporting(null)} actions={<CopyButton text={exporting} label="Copy all" small={false} />}>
           <p className="small muted" style={{ marginBottom: 10 }}>

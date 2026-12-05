@@ -9,7 +9,7 @@
 // Browser-safe: no Node imports.
 import type { VvshFrameStats, VvshMeta, VvshNode, VvshRendition } from './vvsh.js';
 import { vvshPayloadHash, vvshRecordBytes, type VvshFile, type VvshHash } from './vvsh.js';
-import { clusterTimecodeWidth, countClusterFrames, patchDuration, readClusterTimecode, splitWebm, webmClusters, webmCodecString, webmStandaloneInit, withClusterTimecode } from './webm.js';
+import { clusterTimecodeWidth, countClusterFrames, openEndedCluster, patchDuration, shiftClusterFrames, readClusterTimecode, splitWebm, webmClusters, webmCodecString, webmStandaloneInit, withClusterTimecode } from './webm.js';
 
 /** Joins byte pieces into one block. */
 function concatBytes(pieces: Uint8Array[]): Uint8Array {
@@ -352,9 +352,14 @@ export async function buildVvsh(
           const at = slotStart + Math.round((observed - lo) * fit);
           const timecode = Math.max(previous + 1, Math.min(at, slotStart + slotUnits - 1));
           previous = timecode;
-          // Rebuild the Cluster if its global timestamp needs a wider EBML field. An
-          // in-place write can wrap (3000 into one byte becomes 184), reordering playback.
-          const piece = withClusterTimecode(Uint8Array.from(cluster), timecode);
+          // The frames move with their Cluster. Re-timing only the Cluster header leaves
+          // the frames on the recording's own clock, bunched at the slot's start with a hole
+          // after them — the player plays that much and then waits at the gap ("plays one
+          // second, then stops, then the same chunks again").
+          // The blocks move with their Cluster and stay inside it: a block's offset is
+          // relative to its Cluster's timecode, which already carries the fit. Scaling the
+          // offsets as well would push them out of the slot.
+          const piece = shiftClusterFrames(cluster, timecode);
           const counted = countClusterFrames(piece);
           frames.i += counted.key;
           frames.p += counted.delta;
@@ -494,7 +499,10 @@ export function normalizeVvshWebmChunk(chunk: Uint8Array, index: number, chunkSe
   const pieces = webmClusters(chunk).map((cluster) => {
     const observed = readClusterTimecode(cluster);
     const width = clusterTimecodeWidth(cluster);
-    if (width >= 8) return Uint8Array.from(cluster);
+    // A Cluster wide enough already holds the stream's own time, and one that begins at or
+    // after its chunk's start was written on that clock too. Only a stamp that wrapped an
+    // old build's narrow field — one that sits before where its chunk begins — is recovered.
+    if (width >= 8 || observed >= start) return Uint8Array.from(cluster);
     const modulus = 256 ** width;
     const relative = ((observed - start) % modulus + modulus) % modulus;
     const corrected = start + relative;
@@ -520,8 +528,10 @@ export function assembleVvshWebm(
   for (const cluster of clusters) cluster.time = readClusterTimecode(cluster.data);
   clusters.sort((a, b) => a.time - b.time || a.order - b.order);
   if (options.resetTimestamps && clusters.length) {
+    // Zeroing the Cluster timecodes alone leaves every block on the stream's clock, so a
+    // preview of a later chunk reports the whole video's length instead of its own.
     const first = clusters[0].time;
-    for (const cluster of clusters) cluster.data = withClusterTimecode(cluster.data, Math.max(0, cluster.time - first));
+    for (const cluster of clusters) cluster.data = shiftClusterFrames(cluster.data, Math.max(0, cluster.time - first));
   }
   return concatBytes([webmStandaloneInit(init, options.durationSeconds), ...clusters.map((cluster) => cluster.data)]);
 }
@@ -558,4 +568,13 @@ export function decodeVvshFrames(frames: VvshFrame[]): Uint8Array[] {
     }
   }
   return blocks;
+}
+/**
+ * One chunk as a player appends it to a MediaSource: normalized to its place on the
+ * stream, and with every Cluster written open-ended, the way a recorder writes its live
+ * Clusters. The fixed-length form is demuxed only up to what fits the declared length,
+ * which is what stopped playback at the first chunk.
+ */
+export function playableVvshWebmChunk(chunk: Uint8Array, index: number, chunkSeconds: number): Uint8Array {
+  return concatBytes(webmClusters(normalizeVvshWebmChunk(chunk, index, chunkSeconds)).map((cluster) => openEndedCluster(cluster)));
 }

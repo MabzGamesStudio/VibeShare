@@ -127,7 +127,7 @@ export class ClientCore {
     this.uploads = options.uploads;
     this.traces = options.traces ?? NO_TRACES;
     this.nodes = new NodeManager(this.store, options.transport, this.traces);
-    this.fetcher = new Fetcher(this.nodes, this.cache, this.traces);
+    this.fetcher = new Fetcher(this.nodes, this.cache, this.traces, () => this.settings.cdnMode);
     this.publisher = new Publisher(this.store, this.nodes, options.uploads, this.traces);
     this.blooms = new BloomBook(this.store, this.traces);
     this.feeds = new Feeds(this);

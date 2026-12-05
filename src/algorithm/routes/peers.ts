@@ -267,7 +267,10 @@ export async function bootstrapPeers(node: AlgorithmNode): Promise<string[]> {
       for (const candidate of [answer.self, ...(answer.peers ?? [])]) {
         const ref2 = String(candidate ?? '').trim();
         if (!ref2 || known.has(ref2) || learned.includes(ref2)) continue;
-        if (parseNodeRef(ref2)) learned.push(ref2);
+        // The public directory also carries operator-recommended content providers for
+        // clients. Algorithm bootstrap only adopts algorithm peers into its metadata
+        // peering list; the other node kinds are still useful to client discovery.
+        if (parseNodeRef(ref2)?.type === 'algorithm') learned.push(ref2);
       }
       node.traces.trace('dependency', 'algorithm.peers', 'peer exchange', {
         message: `${ref.slice(0, 48)} · ${learned.length - before} learned`,
@@ -300,13 +303,22 @@ export function registerPeersRoutes(node: AlgorithmNode): void {
   const router = node.router;
   const admin = (ctx: Ctx) => node.requireAdmin(ctx);
   const peer = (ctx: Ctx) => respondGate(node, ctx);
-    router.get('/v1/peers/peers', () => ({
-      self: node.reference(),
-      peers: diversify(node, 
-        node.config.peering.peers.map((entry) => entry.ref),
-        Math.min(16, Math.max(1, node.config.peering.maxPeers || 16))
-      ),
-    }));
+  router.get('/v1/peers/peers', () => ({
+    self: node.reference(),
+    // Clients can discover both node kinds here. Bootstrap below only adopts the
+    // algorithm entries into this node's own metadata-peering configuration.
+    peers: diversify(
+      node,
+      [
+        ...new Set([
+          ...node.config.peers,
+          ...node.config.peering.peers.map((entry) => entry.ref),
+          ...(node.config.peering.bootstrap ?? []),
+        ]),
+      ],
+      Math.min(16, Math.max(1, node.config.peering.maxPeers || 16))
+    ),
+  }));
 
     router.post('/v1/peers/metadata', async (ctx) => {
       peer(ctx);

@@ -152,6 +152,8 @@ export function VvshCompose() {
   const [previews, setPreviews] = useState('100');
   const [job, setJob] = useState<VvshJob | null>(null);
   const jobRef = useRef<VvshJob | null>(null);
+  /** Synchronous single-flight guard: React's working-state effect runs after this is set. */
+  const running = useRef(false);
   const [passPct, setPassPct] = useState<number | null>(null);
   /** Provider-side processing percent while a conversion runs there. */
   const [processPct, setProcessPct] = useState<number | null>(null);
@@ -373,7 +375,11 @@ export function VvshCompose() {
    *  every finished step is recorded, so it can be picked back up after any interruption. */
   const run = async (existing?: VvshJob | null) => {
     const targets = providers.filter((n) => chosenProviders.includes(n.id));
-    if (!targets.length) return;
+    // Starting a run sets job.status to "working", which is also the auto-resume
+    // effect's trigger. Claim the run synchronously so that effect (or a quick second
+    // click) cannot encode and commit a second manifest with a different createdAt/CID.
+    if (!targets.length || running.current) return;
+    running.current = true;
     try {
       setResult(null);
       const resuming = existing && existing.status !== 'done' ? existing : null;
@@ -501,6 +507,8 @@ export function VvshCompose() {
     } catch (e) {
       await persist({ status: 'error', stage: 'Stopped', error: errorMessage(e) });
       toast(errorMessage(e), 'error');
+    } finally {
+      running.current = false;
     }
   };
 
@@ -547,7 +555,7 @@ export function VvshCompose() {
   // moving after a refresh instead of waiting for another button press.
   const autoStarted = useRef(false);
   useEffect(() => {
-    if (autoStarted.current || job?.status !== 'working' || !chosenProviders.length) return;
+    if (autoStarted.current || running.current || job?.status !== 'working' || !chosenProviders.length) return;
     autoStarted.current = true;
     void run(job);
     // eslint-disable-next-line react-hooks/exhaustive-deps

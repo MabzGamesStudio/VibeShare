@@ -80,6 +80,7 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
     return nodes.add(body.text);
   });
   on('GET', '/api/nodes/export', (request) => ({ text: nodes.exportRefs((request.query.get('type') as 'provider') ?? undefined) }));
+  on('GET', '/api/nodes/discover', (request) => nodes.discoverPeers(Number(request.query.get('limit') ?? 5)));
   on('PATCH', '/api/nodes/:id', async (request) => {
     const body = await request.json<Partial<NodeEntry>>();
     const updated = nodes.update(request.params.id, body);

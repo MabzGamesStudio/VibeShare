@@ -1104,6 +1104,43 @@ function EmbedsCard() {
   );
 }
 
+/** Whether external CDNs may serve public content directly, or only provider nodes may. */
+function CdnPrivacyCard() {
+  const { state, updateSettings } = useApp();
+  if (!state) return null;
+  const mode = state.settings.cdnMode ?? 'node';
+  return (
+    <div className="card form-stack">
+      <h2>Content delivery networks (CDN)</h2>
+      <label className="field">
+        Content download source
+        <select value={mode} onChange={(event) => void updateSettings({ cdnMode: event.target.value as Settings['cdnMode'] })}>
+          <option value="node">Node only CDN</option>
+          <option value="any">Any CDN</option>
+        </select>
+      </label>
+      {mode === 'node' ? (
+        <p className="hint">The content provider node only CDN increases latency and content provider node credit costs.</p>
+      ) : (
+        <p className="hint">This makes content downloads faster, but CDN sources can identify your IP address with the content you are retrieving.</p>
+      )}
+      <pre className="mono tiny" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>
+        {`Node only CDN
+client (you) <- content provider node <- CDN provider (any CDN) <- content data
+                                      <- content provider node local content data
+
+Any CDN
+client (you) <- CDN provider (any CDN) <- content data
+             <- content provider node <- content provider node local content data`}
+      </pre>
+      <p className="hint">
+        Node credits pay for the bytes the provider sends: full content in node-only mode, or only the small URL response when an active external CDN is used. Public CDN downloads
+        are always checked against the expected content hash.
+      </p>
+    </div>
+  );
+}
+
 /** How often the GUI may re-read the client state on its own (navigation, refocus). */
 function StateRefreshCard() {
   const { state, updateSettings } = useApp();
@@ -1503,6 +1540,7 @@ export function SettingsPage() {
       {tab === 'privacy' && (
         <>
           <EmbedsCard />
+          <CdnPrivacyCard />
           <StateRefreshCard />
           <TorCard />
         </>

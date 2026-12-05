@@ -675,6 +675,25 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
   }
 
   /**
+   * The best external endpoint whose most recent probe verified this exact content.
+   * Node-local downloads and unverified/failing URLs are deliberately excluded: an any-CDN
+   * answer is a delegation to a live public source, never just a guess or a redirect back
+   * to this provider. Node-only requests never call this helper.
+   */
+  private activeCdnLinkFor(cid: string): ContentLink | undefined {
+    const records = Object.values(this.contentUrls.data.items)
+      .filter((record) => record.status === 'accepted' && (record.fails ?? 0) === 0 && record.lastOkAt !== undefined)
+      .sort((a, b) => (b.lastOkAt ?? 0) - (a.lastOkAt ?? 0) || b.createdAt.localeCompare(a.createdAt));
+    for (const record of records) {
+      if (record.url && record.cid === cid) return { cid, url: record.url };
+      if (record.baseUrl && (record.okCids ? record.okCids.includes(cid) : true)) {
+        return { cid, url: `${record.baseUrl.replace(/\/+$/, '')}/${encodeURIComponent(cid)}` };
+      }
+    }
+    return undefined;
+  }
+
+  /**
    * Pulls one content copy from a client's link, checks that its bytes hash to the cid
    * exactly, keeps them and pays the client. True when the content was accepted.
    */
@@ -1395,10 +1414,41 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       if (pending) this.autoAcceptReviewed(cid);
       const manifest = pending ? undefined : await this.getManifest(cid);
       if (!manifest) {
-        // Feature: this node does not hold the content, but a client's link may. Send the
-        // link instead so the client can fetch the bytes and check the cid itself.
         const links = this.linksFor(cid);
-        if (links.length) return { missing: true, links };
+        if (links.length) {
+          const preference = ctx.query.get('cdn');
+          if (preference === 'any') {
+            const active = this.activeCdnLinkFor(cid);
+            if (active) return { missing: true, links: [active] };
+            // A copy already pulled onto this provider is local content, not an external
+            // CDN. Relay and price its bytes rather than handing out a free provider URL.
+            if (!this.downloads.data.items[cid]) return { missing: true, links };
+          } else if (preference !== 'node') {
+            // Requests with no preference keep the legacy behavior for older clients.
+            return { missing: true, links };
+          }
+          // Node-only privacy: retrieve the copy here, verify its cid in pullContentUrl,
+          // and relay the bytes. The external endpoint stays invisible to the requester.
+          if (preference === 'node' && !this.downloads.data.items[cid]) await this.fetchContentUrl(cid);
+          const kept = this.downloads.data.items[cid];
+          if (!kept) throw notFound('No active content endpoint could serve this content');
+          const data = Buffer.from(kept.data, 'base64');
+          const account = this.auth.account(ctx);
+          const charged = ctx.req.method === 'HEAD' ? { charged: 0, balance: account?.balance } : this.charge(account, data.length, cid, 'download');
+          const headers = immutableHeaders(cid, { scope: account ? 'private' : 'public' });
+          ctx.res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': data.length,
+            ...headers,
+            'x-content-type-options': 'nosniff',
+            'x-vs-downloadable': cid,
+            'x-vs-charged': String(charged.charged),
+            ...(charged.balance !== undefined ? { 'x-vs-balance': String(charged.balance) } : {}),
+          });
+          if (ctx.req.method === 'HEAD') return ctx.res.end();
+          ctx.res.end(data);
+          return undefined;
+        }
         throw notFound('This node does not have the content');
       }
       const price = this.config.pricing.manifest;
@@ -1617,6 +1667,18 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       };
     });
 
+    // A small public directory for peer exchange: recommended nodes, provider peers,
+    // and the algorithm nodes this provider trusts. No account or admin token is needed.
+    router.get('/v1/peers/peers', () => {
+      const refs = [...new Set([...this.config.peers, ...this.config.peering.peers.map((peer) => peer.ref), ...this.config.algorithmPeers.refs])].filter((ref) => {
+        const parsed = parseNodeRef(ref);
+        return Boolean(parsed?.id && parsed.id !== this.identity.id && (parsed.type === 'provider' || parsed.type === 'algorithm'));
+      });
+      const providers = refs.filter((ref) => parseNodeRef(ref)?.type === 'provider');
+      const algorithms = refs.filter((ref) => parseNodeRef(ref)?.type === 'algorithm');
+      return { self: this.reference(), peers: [...providers.slice(0, 8), ...algorithms.slice(0, 8)] };
+    });
+
     // Peering: content providers exchange content bytes with each other, addressed by
     // the hash of the bytes (the chunk id).
     router.post('/v1/peers/has', async (ctx) => {
@@ -1718,7 +1780,29 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       // Bytes that only pending-review content claims are not served — as unknown.
       if (!record || !this.store.servesChunk(id)) throw notFound('This node does not have the chunk');
       const account = this.auth.account(ctx);
-      // Check the price before reading, so an account without credits costs no backend traffic.
+
+      // Any-CDN mode delegates only to an endpoint that has recently served bytes matching
+      // this content. Charge for the small JSON answer actually sent, not the content size:
+      // the following public CDN request costs the client no node credits.
+      const cdn = ctx.query.get('cdn') === 'any' && cid && ctx.req.method !== 'HEAD' ? this.activeCdnLinkFor(cid) : undefined;
+      if (cdn) {
+        const payload = Buffer.from(JSON.stringify({ cdn: true, cid, url: cdn.url }));
+        const { charged, balance } = this.charge(account, payload.length, cid, 'CDN link');
+        this.store.recordServed(cdn.cid, payload.length, charged, this.store.getManifest(cdn.cid)?.chunks[0]?.id === id);
+        ctx.res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': payload.length,
+          'cache-control': 'private, no-store',
+          'x-content-type-options': 'nosniff',
+          'x-vs-charged': String(charged),
+          ...(balance !== undefined ? { 'x-vs-balance': String(balance) } : {}),
+        });
+        ctx.res.end(payload);
+        return;
+      }
+
+      // Check the full-byte price before reading, so an account without credits costs no
+      // backend traffic. Node-only requests always take this path.
       const price = this.chunkPrice(record.size, cid);
       if (price > 0 && !account) throw unauthorized('An account is needed to download from this node');
       // Paid bytes are the account's alone (their balance rides on the reply); free
@@ -1726,7 +1810,14 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       const headers = immutableHeaders(id, { scope: account ? 'private' : 'public' });
       // The client already holds this exact chunk: no body, no backend read, no charge.
       if (notModified(ctx, id)) return;
-      const data = await this.store.getChunk(id);
+      let data = await this.store.getChunk(id);
+      if (!data && cid) {
+        // A manifest may describe a copy held only at an offered URL. In node-only mode
+        // the provider retrieves and verifies that whole copy, then relays the requested
+        // chunk itself instead of revealing the source URL.
+        data = this.chunkFromDownloadedCopy(cid, id);
+        if (!data && this.linksFor(cid).length && (await this.fetchContentUrl(cid))) data = this.chunkFromDownloadedCopy(cid, id);
+      }
       if (!data) throw new HttpError(503, 'unavailable', 'The chunk is stored but no backend can read it right now');
       if (ctx.req.method === 'HEAD') {
         ctx.res.writeHead(200, { 'content-length': data.length, 'x-vs-price': String(price), ...headers }).end();

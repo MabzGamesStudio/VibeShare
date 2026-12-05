@@ -2,7 +2,7 @@ import type { AccountResponse, AuthMode, NodeEntry } from '../shared/clientapi.j
 import { RemoteError, type Transport } from '../shared/remote.js';
 import { log } from '../shared/node/log.js';
 import { NodeClient, type RequestResult } from '../shared/nodeclient.js';
-import { formatNodeRef, parseNodeRefs, type NodeType } from '../shared/noderef.js';
+import { formatNodeRef, parseNodeRef, parseNodeRefs, type NodeType } from '../shared/noderef.js';
 import type { ProviderInfo, AlgorithmInfo } from '../shared/protocol.js';
 import type { ClientStoreLike } from './model.js';
 import { NO_TRACES, type TraceLog } from './trace.js';
@@ -286,6 +286,73 @@ export class NodeManager {
       .map((node) => node.ref)
       .join('\n');
   }
+
+  /**
+   * Asks the enabled nodes which nodes they peer with or recommend. The answer is only
+   * a small review list: adding one still goes through add(), which checks its signed
+   * info and key before it joins the user's node list.
+   */
+  async discoverPeers(limitPerType = 5): Promise<{
+    refs: string[];
+    errors: { node: string; name: string; error: string }[];
+  }> {
+    const limit = Math.min(16, Math.max(1, Math.floor(Number(limitPerType) || 5)));
+    const sources = this.nodes.filter((node) => node.enabled);
+    const answers = await Promise.all(
+      sources.map(async (node) => {
+        // Signed-info recommendations also make this work with nodes that predate the
+        // public peer-directory route. Newer nodes add their operational peers to them.
+        const candidates = [...(node.info?.peers ?? [])];
+        try {
+          const answer = await nodesDirectory(this.client(node));
+          for (const ref of [answer.self, ...(Array.isArray(answer.peers) ? answer.peers : [])]) {
+            if (typeof ref === 'string') candidates.push(ref);
+          }
+          return { node, candidates, error: undefined };
+        } catch (error) {
+          // A 404 is an older node: its signed-info recommendations are the fallback,
+          // not a discovery failure. Network and server errors remain visible to the UI.
+          const oldNode = error instanceof RemoteError && error.status === 404;
+          return {
+            node,
+            candidates,
+            error: oldNode ? undefined : { node: node.id, name: node.name, error: errorText(error) },
+          };
+        }
+      })
+    );
+
+    const known = new Set(this.nodes.map((node) => node.id));
+    const seen = new Set(known);
+    const providers: string[] = [];
+    const algorithms: string[] = [];
+    for (const answer of answers) {
+      for (const candidate of answer.candidates.slice(0, 100)) {
+        if (typeof candidate !== 'string' || candidate.length > 2048) continue;
+        const ref = candidate.trim();
+        const parsed = parseNodeRef(ref);
+        if (!parsed?.id || seen.has(parsed.id)) continue;
+        if (parsed.type === 'provider' && providers.length < limit) {
+          providers.push(ref);
+          seen.add(parsed.id);
+        } else if (parsed.type === 'algorithm' && algorithms.length < limit) {
+          algorithms.push(ref);
+          seen.add(parsed.id);
+        }
+      }
+    }
+    const errors = answers.flatMap((answer) => (answer.error ? [answer.error] : []));
+    const refs = [...providers, ...algorithms];
+    this.traces.trace('basic', 'nodes', 'peers discovered', {
+      data: { sources: sources.length, found: refs.length, errors: errors.length },
+    });
+    return { refs, errors };
+  }
+}
+
+/** The public peer-directory shape shared by provider and algorithm nodes. */
+async function nodesDirectory(client: NodeClient): Promise<{ self?: string; peers?: string[] }> {
+  return client.json('/v1/peers/peers', { auth: false, timeoutMs: 10_000 });
 }
 
 /**
