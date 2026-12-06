@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { bytesCid } from '../../src/shared/content.js';
 import { clientFor, randomBytesOf, startClient, startProvider, tempDir } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 describe('developer static data host (dev builds only)', () => {
   it('hosts bytes by content id, refuses mismatched ones, and powers the URL → credits round trip', async () => {
@@ -16,9 +17,9 @@ describe('developer static data host (dev builds only)', () => {
       assert.equal(put.ok, true);
       assert.equal(put.size, data.length);
 
-      const hosted = Buffer.from(await (await fetch(`${url}/v1/dev/host/${cid}`)).arrayBuffer());
+      const hosted = Buffer.from(await (await nodeFetch(url, `/v1/dev/host/${cid}`)).arrayBuffer());
       assert.ok(hosted.equals(data), 'served back exactly');
-      const viaBase = Buffer.from(await (await fetch(`${url}/v1/dev/host/base/${cid}`)).arrayBuffer());
+      const viaBase = Buffer.from(await (await nodeFetch(url, `/v1/dev/host/base/${cid}`)).arrayBuffer());
       assert.ok(viaBase.equals(data), 'and at the base-URL shape too');
 
       const wrong = randomBytesOf(64, 9);

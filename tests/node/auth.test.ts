@@ -9,6 +9,7 @@ import { NodeClient } from '../../src/shared/nodeclient.js';
 import { helpers } from '../../src/algorithm/ranking.js';
 import type { Entry } from '../../src/algorithm/registry.js';
 import { clientFor, startProvider } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 describe('accounts and abuse protection', async () => {
   const node = await startProvider({ signup: { grant: 50, powBits: 12, anonymous: false, perIpPerHour: 3 } });
@@ -16,7 +17,7 @@ describe('accounts and abuse protection', async () => {
   after(() => node.stop());
 
   const post = (path: string, body: unknown) =>
-    fetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    nodeFetch(url, path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
   it('needs proof of work to open an account, and the client solves it', async () => {
     const identity = generateIdentity();
@@ -56,7 +57,7 @@ describe('accounts and abuse protection', async () => {
   });
 
   it('rejects unknown bearer tokens', async () => {
-    const response = await fetch(url + '/v1/account', { headers: { authorization: 'Bearer nope' } });
+    const response = await nodeFetch(url, '/v1/account', { headers: { authorization: 'Bearer nope' } });
     assert.equal(response.status, 401);
   });
 });

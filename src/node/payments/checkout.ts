@@ -2,7 +2,7 @@
 // Commerce, PayPal…) that can call a webhook to confirm the payment.
 import { hmacHex, safeEqual } from '../../shared/crypto.js';
 import { forbidden, notFound, type Ctx } from '../../shared/node/http.js';
-import type { Account } from '../ledger.js';
+import { balanceVersion, type Account } from '../ledger.js';
 import { fill, Method, notPaid, type CheckoutConfig, type ClaimResult, type StoredInvoice } from './interface.js';
 
 export class CheckoutMethod extends Method<CheckoutConfig> {
@@ -28,7 +28,8 @@ export class CheckoutMethod extends Method<CheckoutConfig> {
   async claim(account: Account, body: Record<string, unknown>): Promise<ClaimResult> {
     const invoice = this.ownInvoice(account, body.invoiceId);
     if (invoice.status !== 'paid') throw notPaid('No payment has been confirmed for this invoice yet');
-    return { credited: 0, balance: this.payments.ledger.require(account.id).balance, invoice };
+    const current = this.payments.ledger.require(account.id);
+    return { credited: 0, balance: current.balance, version: balanceVersion(current), invoice };
   }
 
   async webhook(raw: Buffer, headers: Ctx['req']['headers']): Promise<unknown> {

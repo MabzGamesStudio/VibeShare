@@ -210,6 +210,7 @@ async function runDemo(flags: Flags): Promise<void> {
       port: basePort + 3,
       host: '127.0.0.1',
       guiDir: findGuiDir(),
+      identityAlgorithm: 'ml-dsa-87',
     });
     await maliciousClient.start();
     // Malicious node identities are deliberately fresh each run; do not keep stale refs.

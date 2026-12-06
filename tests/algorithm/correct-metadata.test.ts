@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { admin, clientFor, startAlgorithm, tempDir } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 interface CorrectedView {
   title: string;
@@ -40,7 +41,7 @@ describe('correcting the metadata', () => {
       assert.equal(saved.title, 'New title');
       assert.equal(saved.topicIds?.length, 2, 'the registry keeps topic ids with the names');
 
-      const view = (await (await fetch(`${node.url()}/v1/content/yt:correctme`)).json()) as CorrectedView;
+      const view = (await (await nodeFetch(node.url(), `/v1/content/yt:correctme`)).json()) as CorrectedView;
       assert.equal(view.title, 'New title');
       assert.equal(view.description, 'A proper description.');
       assert.deepEqual(view.topics, ['science', 'space']);
@@ -48,7 +49,7 @@ describe('correcting the metadata', () => {
 
       // Topics can shrink again (delete).
       await admin(node.url(), '/v1/admin/content', { method: 'PUT', body: { id: 'yt:correctme', topics: ['space'] } });
-      const fewer = (await (await fetch(`${node.url()}/v1/content/yt:correctme`)).json()) as CorrectedView;
+      const fewer = (await (await nodeFetch(node.url(), `/v1/content/yt:correctme`)).json()) as CorrectedView;
       assert.deepEqual(fewer.topics, ['space']);
       assert.equal(fewer.topicIds?.length, 1);
 
@@ -57,7 +58,7 @@ describe('correcting the metadata', () => {
         method: 'PUT',
         body: { id: 'yt:correctme', description: '', topics: [], creatorId: '' },
       });
-      const cleared = (await (await fetch(`${node.url()}/v1/content/yt:correctme`)).json()) as CorrectedView & { creatorId?: string };
+      const cleared = (await (await nodeFetch(node.url(), `/v1/content/yt:correctme`)).json()) as CorrectedView & { creatorId?: string };
       assert.equal(cleared.description, undefined, 'an empty description removes it');
       assert.equal(cleared.topics?.length ?? 0, 0, 'an empty topic list removes every topic');
       assert.equal(cleared.topicIds?.length ?? 0, 0, '…and their ids');
@@ -65,7 +66,7 @@ describe('correcting the metadata', () => {
 
       // Content data pairs through their own route.
       await admin(node.url(), '/v1/admin/content/yt:correctme/data', { body: { data: { env: 'prod' } } });
-      const withData = (await (await fetch(`${node.url()}/v1/content/yt:correctme`)).json()) as CorrectedView;
+      const withData = (await (await nodeFetch(node.url(), `/v1/content/yt:correctme`)).json()) as CorrectedView;
       assert.deepEqual(withData.data, { env: 'prod' });
 
       // A correction suggestion speaks for itself: no reason required.

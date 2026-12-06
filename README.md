@@ -24,7 +24,7 @@ flowchart LR
 Every node is one copy-pastable reference such as
 
 ```
-vs:provider:vk1veihoj2vhdza5zfo64taqgwrg2j72c3saahgtbmzbbx4km75dlya@https://cdn.example.org
+vs:provider:vk2…@https://cdn.example.org
 ```
 
 Paste it into the client to use the node; delete it or drag it down when it is slow, offline, too expensive or you just don't like it.
@@ -57,6 +57,7 @@ All downloads (per-OS packages, Docker, 32-bit Linux servers, iOS, the web clien
 - **[docs/CLIENT.md](docs/CLIENT.md)** — the client app: pages (Videos, Shorts, Images and your own), watching and sharing, publishing, earning credits, settings, profiles, privacy features, the web client and iOS build.
 - **[docs/NODES.md](docs/NODES.md)** — running provider and algorithm nodes: the admin console, storage backends, tiers, the storage service, peering, payments, crawling.
 - **[docs/OPERATORS.md](docs/OPERATORS.md)** — every configuration key, Tor, and the security checklist.
+- **[docs/ENCRYPTION.md](docs/ENCRYPTION.md)** — identity keys (ML-DSA-87), request/data verification, token lifetimes and refresh, encryption schemes, YouTube API data lifetime.
 - **[docs/PROTOCOL.md](docs/PROTOCOL.md)** — the wire protocol: identifiers, node info, accounts, credits, and every route as tables.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — the codebase: module map, import graph, where each kind of change goes.
 - **[docs/EXTENDING.md](docs/EXTENDING.md)** — ranking modules, storage backends, payment methods, crawler adapters, hosting platforms, with worked examples.
@@ -66,7 +67,7 @@ All downloads (per-OS packages, Docker, 32-bit Linux servers, iOS, the web clien
 
 - **Content ids.** Native content is split into chunks (1 MiB by default). A JSON manifest lists the chunks' hashes; the content id is `vs1` + the base32 SHA-256 of the manifest. Nothing has to be trusted: clients check every manifest and chunk against its hash. Manifests can be signed by the creator's key.
 - **Sources in the id.** An id can carry fallbacks: `vs1…~yt:dQw4w9WgXcQ~ia:some-item`. Ids of external content are just the source: `yt:…`, `vimeo:…`, `ia:…`, `ipfs:…`, `url:…`. If no provider has native content, the client embeds the first fallback.
-- **Node references** pin the node's Ed25519 key, and `/v1/info` is signed by it, so a hijacked domain cannot impersonate a node.
+- **Node references** pin the node's ML-DSA-87 key (or its legacy Ed25519 key), and `/v1/info` is signed by it, so a hijacked domain cannot impersonate a node.
 - **Credits** are per node and never leave it. Clients pay providers per chunk and algorithm nodes per request (if they charge); nodes pay clients for services.
 - **Storage service.** Client nodes keep a long-poll open to the providers they store for, so providers can request chunks back even behind NAT.
 

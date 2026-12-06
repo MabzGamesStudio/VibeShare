@@ -29,6 +29,19 @@ export function today(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+/** Every credit and debit raises earned+spent, so it versions the balance. */
+export function balanceVersion(account: Pick<Account, 'earned' | 'spent'>): number {
+  return account.earned + account.spent;
+}
+
+/** The balance headers every node answer may carry (clients learn credits live). */
+export function balanceHeaders(account: Pick<Account, 'balance' | 'earned' | 'spent'>): Record<string, string> {
+  return {
+    'x-vs-balance': String(account.balance),
+    'x-vs-balance-version': String(balanceVersion(account)),
+  };
+}
+
 /**
  * Credits of one node. Credits only mean something on the node that issued them:
  * every node keeps its own ledger and decides how credits are earned and spent.

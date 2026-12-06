@@ -14,6 +14,7 @@ On first start a node creates in its data directory:
 | File | What it is |
 |---|---|
 | `identity.json` | The node's key. **Back it up**: the reference (and every client's trust in it) depends on it. |
+| `encryption-keys.json` | The node's encryption key pairs (ML-KEM and the ECDH halves of hybrid suites), generated for the schemes it allows. Keep private; the public keys are published in `/v1/info`. |
 | `admin-token` | Token for the `/admin` dashboard and the admin API (or set `VIBESHARE_ADMIN_TOKEN`). |
 | `config.json` | Everything below. Edit it, or use *Settings* in the dashboard (changes apply at once; host and port need a restart). |
 | `ledger.json`, `ledger-audit.jsonl` | Accounts, balances, and an append-only log of every credit movement. |
@@ -47,7 +48,7 @@ On first start a node creates in its data directory:
     "anonymous": true,     // allow token-only accounts
     "perIpPerHour": 30     // new accounts per address per hour (0 = no limit)
   },
-  "peers": ["vs:algorithm:vk1…@https://feed.example.org"],   // recommended to clients
+  "peers": ["vs:algorithm:vk2…@https://feed.example.org"],   // recommended to clients
   "payments": [ … ],
   "tor": {
     "onionService": false,           // publish the node at a .onion address (see Tor below)
@@ -178,7 +179,7 @@ Jobs for tiered content are opened by the tier plan itself — every tier row in
 
 - **Catalog** — the catalog itself opens on a click; hovering the tab opens its menu, and a dot marks the tab while a group or topic suggestion is waiting:
   - **Catalog** — content ids you set are `listed` (whitelist) or `blocked` (blacklist) with a reason; every other id is `unknown` to clients. Edit title, description, format, age rating, topics, tags, language and creator. *Forget* returns an id to unknown.
-  - **Creators** — people, companies and groups. Creators whose id is a key (`vk1…`) are proven by manifest signatures or a `creatorProof` on submission. Blocking a creator hides all their content.
+  - **Creators** — people, companies and groups. Creators whose id is a key (`vk2…`, or a legacy `vk1…`) are proven by manifest signatures or a `creatorProof` on submission. Blocking a creator hides all their content.
   - **Groups** — a group is a list of existing content creators, kept as a creator of kind `group` (membership is binary: a creator is in it or not, with no linking between creators). Create one with an id and a name, then add and drop its members from its row by searching creators. Its page behaves like a creator page — it is searched, subscribed to and shown the same way — and, under its members' carousel, lists the content of every member together (`GET /v1/groups/<id>`). Users may ask for a name, a description, links, a group image, or members to add or drop: every request waits in *Waiting for review* until you accept it (which applies it all at once and pays the suggesting account `rewards.acceptedSuggestion`) or delete it. Blacklisting a group hides everyone in it.
   - **Topics** — a topic is a category of content, not a list of creators. Its id is a hash of its name (`tp1…`), never the name itself, so a rename never breaks the content filed under it: content carries the topic id (`topicIds`, filled from the topic names operators and submissions set). Users bring topics (`POST /v1/topics`), which stores the name and its hash id and pays nothing; you can add one here too, with a description and a state (listed/blocked). The table shows every topic with its id and how much listed content carries it; descriptions and icons users suggest wait in *Waiting for review*, where accepting stores them and pays the account.
 - **Review** — submissions from creators (with thumbnail and the creator's metadata; you can edit before listing) and suggestions from users (tags, topics, format, rating, reports — each with reasons and timestamps). Accepted suggestions are kept as evidence clients can see.
@@ -309,7 +310,7 @@ The *Sources* tab lists every source of content — VibeShare (content published
 
 ## Security checklist
 
-- Keep `identity.json` and `admin-token` private (they are written with mode 600).
+- Keep `identity.json`, `encryption-keys.json` and `admin-token` private (they are written with mode 600).
 - Serve over HTTPS; clients pin your key, but TLS protects tokens in transit.
 - Turn on `powBits` and `perIpPerHour` if you hand out signup credits.
 - Use read-only backends (`write: false`) for storage you do not control.

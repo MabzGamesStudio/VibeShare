@@ -91,7 +91,7 @@ A host (any web-client copy, fork or node) says what it understands by serving
   "schemes": ["vs", "vibeshare"],
   "share": "vs://watch/<content-id>",
   "name": "Curator",
-  "node": "vs:algorithm:vk1…",
+  "node": "vs:algorithm:vk2…",
   "actor": "https://search.example/v1/syndication/actor",
   "outbox": "https://search.example/v1/syndication/outbox",
   "feeds": {

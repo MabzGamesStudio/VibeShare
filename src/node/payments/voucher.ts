@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { sha256hex } from '../../shared/crypto.js';
 import { base32Encode } from '../../shared/encoding.js';
 import { badRequest, HttpError, notFound } from '../../shared/node/http.js';
-import type { Account } from '../ledger.js';
+import { balanceVersion, type Account } from '../ledger.js';
 import { Method, type ClaimResult, type VoucherConfig } from './interface.js';
 
 export class VoucherMethod extends Method<VoucherConfig> {
@@ -24,7 +24,7 @@ export class VoucherMethod extends Method<VoucherConfig> {
     voucher.redeemedAt = new Date().toISOString();
     this.payments.changed();
     const updated = this.payments.ledger.credit(account.id, voucher.credits, 'voucher', code.slice(0, 7));
-    return { credited: voucher.credits, balance: updated.balance };
+    return { credited: voucher.credits, balance: updated.balance, version: balanceVersion(updated) };
   }
 }
 

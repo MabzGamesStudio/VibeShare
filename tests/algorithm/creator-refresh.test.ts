@@ -8,7 +8,7 @@ import { createServer, type Server } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { describe, it } from 'node:test';
 import { startFakeWeb } from '../fakeweb.js';
-import { startAlgorithm, tempDir } from '../helpers.js';
+import { nodeFetch, startAlgorithm, tempDir } from '../helpers.js';
 
 type SubscriptionsNode = Awaited<ReturnType<typeof startAlgorithm>>;
 
@@ -39,7 +39,7 @@ async function subscriptionsNode(youtubeSite: string): Promise<{ node: Subscript
 }
 
 async function latest(node: SubscriptionsNode, creators: string[]): Promise<Response> {
-  return fetch(`${node.url()}/v1/creators/latest`, {
+  return nodeFetch(node.url(), '/v1/creators/latest', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ creators }),

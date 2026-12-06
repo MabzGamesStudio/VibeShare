@@ -117,7 +117,7 @@ Twitch, archive.org, PeerTube, IPFS or any link).
 URLs), reorder them (drag or arrows), switch them on and off, set a price limit,
 pick the account mode, and share your whole list with someone else. A node
 reference such as
-`vs:provider:vk1veihoj2vhdza5zfo64taqgwrg2j72c3saahgtbmzbbx4km75dlya@https://cdn.example.org`
+`vs:provider:vk2…@https://cdn.example.org`
 pins the node's key — a hijacked domain cannot impersonate it.
 
 ## Accounts on nodes
@@ -132,6 +132,8 @@ uses. Per node you choose:
 | **Anonymous token** | A random token, nothing else | Credits are lost with the device |
 
 Your identity backup (*Settings → Identity*) is a single `vibeshare-seed-…`
+string. New backups carry the key algorithm (`vibeshare-seed-ml-dsa-87-…`); old
+backups are restored as legacy Ed25519 identities.
 string.
 
 ## Earning credits
@@ -157,7 +159,7 @@ string.
 ## Settings and profiles
 
 **Settings** covers pages, content preferences (formats, topics, age rating,
-previews), languages, account mode for new nodes, Tor, creator profile, cache
+previews), languages, account mode for new nodes, Tor, encryption, creator profile, cache
 size, IPFS gateway, theme, the share address, debug logs and tracing
 (Settings → Logging), and your identity backup.
 
@@ -173,6 +175,13 @@ exists, and its data is stored encrypted with its password.
   you make anyway.
 - **Per-node pseudonyms** (the default account mode) mean nodes cannot link your
   activity across nodes.
+- **Encryption.** *Settings → Encryption* picks the schemes this client allows
+  for provider and algorithm nodes: post-quantum ML-KEM-512/768/1024,
+  ML-KEM + ECDH hybrids and pre-shared symmetric keys, with AES-GCM/CBC/CTR,
+  ChaCha20-Poly1305 and SHA-2/SHA-3 key-derivation variations. RSA, pure ECDH
+  and plaintext are not offered. The defaults are the strongest NIST-aligned
+  suites (ML-KEM-768/1024 with 256-bit ciphers), and each node shows the scheme
+  it negotiated. Nodes with no scheme in common cannot be used.
 - **Tor.** *Settings → Tor* sends requests to nodes through Tor (the Tor service,
   or Tor Browser while it is open): only to nodes at `.onion` addresses (the
   default), or to every node — then through a node's own onion address when it

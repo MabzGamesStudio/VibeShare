@@ -13,6 +13,7 @@ import { bytesCid } from '../../src/shared/content.js';
 import { generateIdentity, signData } from '../../src/shared/crypto.js';
 import { startMaliciousAlgorithm, startMaliciousClient, startMaliciousProvider } from '../../src/demo/malicious.js';
 import { admin, clientFor, randomBytesOf, startAlgorithm, startClient, startProvider, tempDir } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 /** A comment chain that verifies as it stands — the attacks take it apart from there. */
 function makeChain(): CommentBlock[] {
@@ -56,7 +57,7 @@ describe('malicious nodes (developer testing)', () => {
   it('an algorithm node serving a tampered comment, a deleted one, or a bad signature is caught', async () => {
     const evil = await startMaliciousAlgorithm();
     try {
-      const fetchComments = async () => (await fetch(`${evil.url()}/v1/comments/x`)).json() as Promise<{ blocks: CommentBlock[] }>;
+      const fetchComments = async () => (await nodeFetch(evil.url(), `/v1/comments/x`)).json() as Promise<{ blocks: CommentBlock[] }>;
       const chain = makeChain();
 
       evil.setComments(chain, 'tamper');
@@ -141,7 +142,7 @@ describe('malicious nodes (developer testing)', () => {
       const page = await fetch(`${evil.url()}/admin`);
       assert.equal(page.status, 200);
       assert.match(await page.text(), /Malicious algorithm/);
-      const feed = await (await fetch(`${evil.url()}/v1/feed`, {
+      const feed = await (await nodeFetch(evil.url(), `/v1/feed`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{}',
@@ -167,7 +168,7 @@ describe('malicious nodes (developer testing)', () => {
       await admin(provider.url(), '/v1/admin/moderation', { body: { subject: 'ip', target: '127.0.0.1', action: 'ratelimit', perMinute: 20 } });
       await admin(algorithm.url(), '/v1/admin/moderation', { body: { subject: 'ip', target: '127.0.0.1', action: 'ratelimit', perMinute: 20 } });
 
-      const statuses = await Promise.all(Array.from({ length: 60 }, () => fetch(`${provider.url()}/v1/info`).then((r) => r.status, () => 0)));
+      const statuses = await Promise.all(Array.from({ length: 60 }, () => nodeFetch(provider.url(), `/v1/info`).then((r) => r.status, () => 0)));
       assert.ok(statuses.includes(429), 'the flood is held to the rate limit');
       await admin(provider.url(), '/v1/admin/status');
 

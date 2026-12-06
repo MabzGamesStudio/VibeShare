@@ -26,6 +26,13 @@ export interface Discovered {
   stats?: { views?: number; likes?: number };
   /** Which adapter found it. */
   adapter: string;
+  /**
+   * True when the fields came from an official platform API (not a public feed
+   * or page). Such data may have retention limits: YouTube's API policies allow
+   * at most 30 days for non-authorized API data, so the registry gives these
+   * listings a lifetime and refreshes it when they are fetched again.
+   */
+  apiData?: boolean;
 }
 
 export interface CrawlContext {

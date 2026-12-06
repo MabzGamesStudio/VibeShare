@@ -251,8 +251,8 @@ export class StorageWorker {
     try {
       const result = await this.nodes
         .client(provider)
-        .json<{ credited: number; balance?: number }>(taskUrl, { method: 'POST', raw: body });
-      if (result.balance !== undefined) this.nodes.setBalance(provider.id, result.balance);
+        .json<{ credited: number; balance?: number; version?: number }>(taskUrl, { method: 'POST', raw: body });
+      if (result.balance !== undefined) this.nodes.setBalance(provider.id, result.balance, { version: result.version, announce: false });
       if (result.credited) this.note(`Earned ${result.credited} credits from ${provider.name} (${task.type})`);
       this.traces.trace('dependency', 'service', `POST /v1/services/storage/tasks/${task.id.slice(0, 12)}`, {
         message: provider.name,

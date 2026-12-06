@@ -26,6 +26,8 @@ export interface PeerEntry {
   pageUrl?: string;
   origin?: ContentOrigin;
   publishedAt: string;
+  /** When the listing is deleted unless refreshed (YouTube API data: 30 days). */
+  expiresAt?: string;
   platformStats?: Record<string, number>;
   providers?: string[];
 }
@@ -86,6 +88,8 @@ export interface PeerCatalogEntry {
   platformStats?: Record<string, number>;
   notes?: TagNote[];
   origin?: ContentOrigin;
+  /** When the listing is deleted unless refreshed (YouTube API data: 30 days). */
+  expiresAt?: string;
 }
 
 /** A topic as a node ships it in a full-catalog push. */

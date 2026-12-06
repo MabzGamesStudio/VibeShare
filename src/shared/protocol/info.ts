@@ -35,6 +35,22 @@ export interface SignupInfo {
   anonymous: boolean;
 }
 
+/**
+ * What a node allows for encrypted traffic. The signed info authenticates both
+ * the allowed schemes and the public keys, so a client can encrypt to the node
+ * before it has any other shared secret.
+ */
+export interface EncryptionInfo {
+  /** Scheme ids this node accepts (see shared/encryption.ts). Missing on old nodes = plaintext only. */
+  schemes: string[];
+  /** True when plaintext is refused even if both sides list it. */
+  required: boolean;
+  /** Base64url SPKI public keys by key-exchange id (x25519, ecdh-p256, rsa-oaep-2048…). */
+  keys?: Record<string, string>;
+  /** Ids of pre-shared keys this node holds; the secrets never appear here. */
+  keyIds?: string[];
+}
+
 export interface NodeInfoBase {
   /** The current protocol version, for readers that predate `protocol` (was `1` in v1). */
   v: number;
@@ -61,6 +77,8 @@ export interface NodeInfoBase {
   protocol?: { min: number; max: number };
   /** What this node supports beyond the base protocol (v2+). Unknown keys MUST be ignored. */
   features?: Record<string, boolean | number | string | string[]>;
+  /** The encryption schemes this node accepts and the keys it encrypts with. */
+  encryption?: EncryptionInfo;
   /**
    * Credits transfers this node accepts: accounts holding at least `minSenderBalance`
    * credits may send them to another account. 0 turns the gate off.

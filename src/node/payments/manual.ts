@@ -1,6 +1,6 @@
 // Anything else: the payer follows the operator's instructions and the operator
 // approves the payment by hand.
-import type { Account } from '../ledger.js';
+import { balanceVersion, type Account } from '../ledger.js';
 import { fill, Method, type ClaimResult, type ManualConfig, type StoredInvoice } from './interface.js';
 
 export class ManualMethod extends Method<ManualConfig> {
@@ -23,6 +23,6 @@ export class ManualMethod extends Method<ManualConfig> {
       invoice.note = String(body.note ?? '').slice(0, 500);
       this.payments.changed();
     }
-    return { credited: 0, balance: account.balance, invoice };
+    return { credited: 0, balance: account.balance, version: balanceVersion(account), invoice };
   }
 }

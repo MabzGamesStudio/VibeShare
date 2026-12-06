@@ -95,7 +95,16 @@ export class Router {
   }
 }
 
-export async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+/** Decrypted request bodies, filled by the node's encryption layer before routing. */
+const decryptedBodies = new WeakMap<IncomingMessage, Buffer>();
+
+/** Hands a handler the plaintext of an encrypted request body. */
+export function setDecryptedBody(req: IncomingMessage, body: Buffer): void {
+  decryptedBodies.set(req, body);
+}
+
+/** Reads the bytes as they arrived (an encrypted envelope, when one was sent). */
+export async function readRawBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   const declared = Number(req.headers['content-length'] ?? 0);
   if (declared > limit) throw new HttpError(413, 'too_large', `Body larger than ${limit} bytes`);
   const pieces: Buffer[] = [];
@@ -110,6 +119,16 @@ export async function readBody(req: IncomingMessage, limit: number): Promise<Buf
   // read for the handler — tracing adds no extra buffering).
   payloadSlots.get(req)?.request?.takeBytes(body);
   return body;
+}
+
+export async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+  const decrypted = decryptedBodies.get(req);
+  if (decrypted) {
+    if (decrypted.length > limit) throw new HttpError(413, 'too_large', `Body larger than ${limit} bytes`);
+    payloadSlots.get(req)?.request?.takeBytes(decrypted);
+    return decrypted;
+  }
+  return readRawBody(req, limit);
 }
 
 export async function readJson<T = Record<string, unknown>>(req: IncomingMessage, limit = 1024 * 1024): Promise<T> {
@@ -188,6 +207,12 @@ export interface ServeOptions {
   fallback?: (ctx: Ctx) => Promise<boolean> | boolean;
   /** Runs before routing; throw an HttpError to reject the request. */
   guard?: (ctx: Ctx) => void;
+  /**
+   * Runs after the guard and before routing, for work that must happen before a
+   * handler reads the body — the node's encryption layer opens the request here
+   * and installs the matching response encryption.
+   */
+  prepare?: (ctx: Ctx) => Promise<void>;
   /**
    * Keeps unexpected request failures out of the console (the demo sets this: it prints
    * its own script, and a node that does not have an object is a normal answer there).
@@ -330,6 +355,88 @@ function openPayloadCapture(req: IncomingMessage, res: ServerResponse, limit: nu
   return capture;
 }
 
+// ---------------------------------------------------------------------------
+// Encrypted responses: the node's encryption layer installs a sealer after it
+// has opened the request. Each write becomes one authenticated frame, so JSON,
+// errors, uploads' replies and streamed media all travel encrypted without
+// buffering the whole answer.
+
+const responseEncryptionInstalled = new WeakSet<ServerResponse>();
+
+export function installResponseEncryption(
+  res: ServerResponse,
+  scheme: string,
+  seal: (plaintext: Uint8Array) => Promise<Uint8Array>
+): void {
+  if (responseEncryptionInstalled.has(res)) return;
+  responseEncryptionInstalled.add(res);
+  res.setHeader('x-vs-encryption', scheme);
+  res.setHeader('x-vs-encrypted', '1');
+  res.setHeader('x-vs-encryption-stream', '1');
+  // Every encrypted reply is different (fresh iv/keys): a shared cache must not
+  // hand one client's ciphertext to another.
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('vary', 'x-vs-encryption, x-vs-encryption-salt, x-vs-encryption-epk, x-vs-encryption-key');
+  const writeHead = res.writeHead.bind(res);
+  const write = res.write.bind(res);
+  const end = res.end.bind(res);
+  let chain: Promise<void> = Promise.resolve();
+  const enqueue = (task: () => Promise<void>) => {
+    chain = chain.then(task).catch(() => {
+      // A broken cipher must not leave a half-written answer hanging.
+      try {
+        res.destroy();
+      } catch {
+        // already gone
+      }
+    });
+  };
+  const bytes = (chunk: unknown, encoding?: string): Buffer => {
+    if (Buffer.isBuffer(chunk)) return chunk;
+    if (typeof chunk === 'string') return Buffer.from(chunk, (encoding ?? 'utf8') as BufferEncoding);
+    if (chunk instanceof Uint8Array) return Buffer.from(chunk);
+    return Buffer.from(String(chunk));
+  };
+  res.writeHead = ((status?: unknown, ...rest: unknown[]) => {
+    // The ciphertext is longer than the plaintext: a plaintext length is a lie.
+    const headers = (typeof rest[0] === 'string' ? rest[1] : rest[0]) as Record<string, unknown> | undefined;
+    if (headers && typeof headers === 'object') {
+      for (const name of Object.keys(headers)) {
+        const lower = name.toLowerCase();
+        if (lower === 'content-length') delete headers[name];
+        if (lower === 'cache-control') headers[name] = 'no-store';
+      }
+    }
+    // Also catches a length/cache policy set with res.setHeader() before writeHead().
+    res.removeHeader('content-length');
+    res.setHeader('cache-control', 'no-store');
+    return (writeHead as (...args: unknown[]) => ServerResponse)(status, ...rest);
+  }) as typeof res.writeHead;
+  res.write = ((chunk?: unknown, ...rest: unknown[]) => {
+    const args = [chunk, ...rest].filter((value) => value !== undefined);
+    const callback = typeof args[args.length - 1] === 'function' ? (args.pop() as () => void) : undefined;
+    const encoding = typeof args[1] === 'string' ? args[1] : undefined;
+    const plain = bytes(args[0], encoding);
+    enqueue(async () => {
+      write(await seal(plain));
+      callback?.();
+    });
+    return true;
+  }) as typeof res.write;
+  res.end = ((chunk?: unknown, ...rest: unknown[]) => {
+    const args = [chunk, ...rest].filter((value) => value !== undefined);
+    const callback = typeof args[args.length - 1] === 'function' ? (args.pop() as () => void) : undefined;
+    const encoding = typeof args[1] === 'string' ? args[1] : undefined;
+    const plain = args.length ? bytes(args[0], encoding) : undefined;
+    enqueue(async () => {
+      if (plain) end(await seal(plain));
+      else end();
+      callback?.();
+    });
+    return res;
+  }) as typeof res.end;
+}
+
 export function createHttpServer(options: ServeOptions): Server {
   return createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -339,12 +446,18 @@ export function createHttpServer(options: ServeOptions): Server {
     if (options.responseHeaders) for (const [name, value] of Object.entries(options.responseHeaders)) res.setHeader(name, value);
     if (options.cors) {
       res.setHeader('access-control-allow-origin', '*');
-      res.setHeader('access-control-expose-headers', 'x-vs-charged, x-vs-balance, content-range, accept-ranges');
+      res.setHeader(
+        'access-control-expose-headers',
+        'x-vs-charged, x-vs-balance, x-vs-balance-version, x-vs-encryption, x-vs-encrypted, x-vs-encryption-stream, content-range, accept-ranges'
+      );
     }
     if (req.method === 'OPTIONS') {
       if (options.cors) {
         res.setHeader('access-control-allow-methods', 'GET, HEAD, POST, PUT, PATCH, DELETE');
-        res.setHeader('access-control-allow-headers', 'authorization, content-type, range');
+        res.setHeader(
+          'access-control-allow-headers',
+          'authorization, content-type, range, x-vs-protocol, x-vs-encryption, x-vs-encrypted, x-vs-encryption-salt, x-vs-encryption-epk, x-vs-encryption-key, x-vs-encryption-type, x-vs-admin-token, x-admin-token'
+        );
         res.setHeader('access-control-max-age', '86400');
       }
       res.writeHead(204).end();
@@ -356,6 +469,7 @@ export function createHttpServer(options: ServeOptions): Server {
     let traced: { traceId: string; info: (status: number) => TraceRequestInfo } | undefined;
     try {
       options.guard?.(ctx);
+      if (options.prepare) await options.prepare(ctx);
       const found = options.router.match(req.method ?? 'GET', url.pathname);
       if (!found) {
         if (options.fallback && (await options.fallback(ctx))) return;

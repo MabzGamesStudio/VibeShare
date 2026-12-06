@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { join } from 'node:path';
-import { generateIdentity, identityFromSeed, randomToken, safeEqual, signData, type Identity } from '../shared/crypto.js';
+import { generateIdentity, identityFromSeed, randomToken, safeEqual, signData, type Identity, type IdentityAlgorithm } from '../shared/crypto.js';
 import { canonicalJson, fromBase64url, base64url } from '../shared/encoding.js';
 import {
   badRequest,
@@ -30,10 +30,18 @@ import {
   type SignedInfo,
 } from '../shared/protocol.js';
 import { ensureDir, JsonFile } from '../shared/node/store.js';
+import {
+  defaultEncryptionConfig,
+  normalizeEncryptionConfig,
+  validateEncryptionConfig,
+  type EncryptionConfig,
+} from '../shared/encryption.js';
+import { NodeEncryptionKeys } from '../shared/node/encryption-keys.js';
+import { encryptionInfo, prepareEncryptedRequest } from '../shared/node/encryption-http.js';
 import { normalizeTraceSettings, type TraceSettings } from '../shared/tracing.js';
 import { TraceStore, tracingRoutes } from '../shared/node/tracing-node.js';
 import { Auth, type SignupConfig } from './auth.js';
-import { Ledger } from './ledger.js';
+import { balanceHeaders, Ledger } from './ledger.js';
 import { Moderation } from './moderation.js';
 import { Payments, assertNoPaymentSecrets, type PaymentConfig } from './payments.js';
 import { serveStatic } from '../shared/node/assets.js';
@@ -61,6 +69,11 @@ export interface BaseConfig {
    * `minSenderBalance` credits may send; 0 turns the gate off.
    */
   transfers: { minSenderBalance: number };
+  /**
+   * Encryption schemes this node accepts, whether plaintext is refused, and the
+   * pre-shared keys it can use. Nodes only talk to peers with a scheme in common.
+   */
+  encryption: EncryptionConfig;
 }
 
 /** The default minimum a sender must hold before they can send credits. */
@@ -122,6 +135,8 @@ export interface NodeOptions<C> {
   guiDir?: string | null;
   /** Keeps expected operational noise out of the console (the demo prints its own script). */
   quietLogs?: boolean;
+  /** Force this key algorithm, re-deriving the saved seed (used by the demo to show vk2). */
+  identityAlgorithm?: IdentityAlgorithm;
 }
 
 export abstract class BaseNode<C extends BaseConfig> {
@@ -140,6 +155,8 @@ export abstract class BaseNode<C extends BaseConfig> {
   private server: Server | null = null;
   /** Outgoing requests through Tor, as tor.outbound says. */
   readonly tor: TorRouter;
+  /** Long-term ECDH/RSA key pairs used to encrypt traffic to this node. */
+  readonly encryptionKeys: NodeEncryptionKeys;
   private onion: OnionService | null = null;
   private onionKey: string | undefined;
   port = 0;
@@ -155,7 +172,15 @@ export abstract class BaseNode<C extends BaseConfig> {
     this.adminToken = this.loadAdminToken();
     const configPath = options.configPath ?? (dir ? join(dir, 'config.json') : null);
     this.configFile = new JsonFile<C>(configPath, () => defaults);
+    // JsonFile already layered the saved config over the defaults; keep its
+    // pre-shared keys exactly as saved so a restart does not add another random
+    // default key.
+    const savedEncryption = (this.configFile.data as { encryption?: EncryptionConfig }).encryption;
     this.configFile.data = deepMerge(defaults, this.configFile.data);
+    if (savedEncryption?.preSharedKeys && this.configFile.data.encryption) {
+      this.configFile.data.encryption.preSharedKeys = savedEncryption.preSharedKeys;
+    }
+    this.encryptionKeys = new NodeEncryptionKeys(this.path('encryption-keys.json'));
     if (configPath && !existsSync(configPath)) this.configFile.flush();
     this.overrides = options.overrides ?? {};
     this.ledger = new Ledger(this.path('ledger.json'), this.path('ledger-audit.jsonl'));
@@ -230,11 +255,20 @@ export abstract class BaseNode<C extends BaseConfig> {
   private loadIdentity(): Identity {
     const file = this.path('identity.json');
     if (file && existsSync(file)) {
-      const saved = JSON.parse(readFileSync(file, 'utf8')) as { seed: string };
-      return identityFromSeed(fromBase64url(saved.seed));
+      const saved = JSON.parse(readFileSync(file, 'utf8')) as { seed: string; id?: string; algorithm?: IdentityAlgorithm };
+      // An existing file keeps the algorithm its key id names unless the caller
+      // explicitly asks for one (the demo forces the current ML-DSA keys).
+      const algorithm = this.options.identityAlgorithm ?? saved.algorithm ?? (saved.id?.startsWith('vk1') ? 'ed25519' : 'ml-dsa-87');
+      const identity = identityFromSeed(fromBase64url(saved.seed), algorithm);
+      if (identity.id !== saved.id || identity.algorithm !== saved.algorithm) {
+        writeFileSync(file, JSON.stringify({ seed: base64url(identity.seed), id: identity.id, algorithm: identity.algorithm }), { mode: 0o600 });
+      }
+      return identity;
     }
-    const identity = generateIdentity();
-    if (file) writeFileSync(file, JSON.stringify({ seed: base64url(identity.seed), id: identity.id }), { mode: 0o600 });
+    const identity = generateIdentity(this.options.identityAlgorithm);
+    if (file) {
+      writeFileSync(file, JSON.stringify({ seed: base64url(identity.seed), id: identity.id, algorithm: identity.algorithm }), { mode: 0o600 });
+    }
     return identity;
   }
 
@@ -274,6 +308,7 @@ export abstract class BaseNode<C extends BaseConfig> {
 
   info(): NodeInfo {
     const config = this.config;
+    const encryption = this.encryptionPolicy();
     const base: NodeInfoBase = {
       v: PROTOCOL_VERSION,
       type: this.type,
@@ -291,6 +326,7 @@ export abstract class BaseNode<C extends BaseConfig> {
       peers: config.peers.filter((peer) => parseNodeRef(peer)),
       tracing: this.traces.info(),
       transfers: { minSenderBalance: this.minSenderBalance() },
+      encryption: encryptionInfo(encryption, this.encryptionKeys),
     };
     // The v2 additive fields (protocol range, capability map) come from the complete
     // info — including what extraInfo() contributes — so every node kind publishes
@@ -301,6 +337,36 @@ export abstract class BaseNode<C extends BaseConfig> {
   signedInfo(): SignedInfo {
     const info = this.info();
     return { info, sig: signData(this.identity, infoSigningPayload(canonicalJson(info))) };
+  }
+
+  /** The encryption policy this node uses for outbound requests to other nodes. */
+  encryptionPolicy(): EncryptionConfig {
+    return normalizeEncryptionConfig(this.config.encryption);
+  }
+
+  /** Only the public node API is encrypted; the operator console stays local. */
+  private encryptionProtected(path: string): boolean {
+    if (!path.startsWith('/v1/')) return false;
+    if (path === '/v1/info' || path === '/v1/info/' || path.startsWith('/v1/admin/')) return false;
+    // Public web surfaces and third-party webhooks are not node-to-node traffic:
+    // browsers read Atom/ActivityPub feeds, and payment providers post webhooks.
+    if (path.startsWith('/v1/syndication/') || path === '/.well-known/vibeshare') return false;
+    if (path.startsWith('/v1/payments/') && path.endsWith('/webhook')) return false;
+    return true;
+  }
+
+  /**
+   * Opens an encrypted request before routing and installs the matching response
+   * encryption. A node that requires encryption refuses plaintext, and a peer
+   * that picks a scheme this node does not allow is turned away: nodes only
+   * communicate when they share an encryption scheme.
+   */
+  private async prepareEncryption(ctx: Ctx): Promise<void> {
+    await prepareEncryptedRequest(ctx, {
+      config: () => this.encryptionPolicy(),
+      keys: this.encryptionKeys,
+      isPublicPath: (path) => !this.encryptionProtected(path),
+    });
   }
 
   requireAdmin(ctx: Ctx): void {
@@ -331,7 +397,9 @@ export abstract class BaseNode<C extends BaseConfig> {
     this.auth.routes(router);
     router.get('/v1/account', (ctx) => {
       const account = this.auth.require(ctx);
-      return { account: this.ledger.view(account), history: account.recent };
+      const view = this.ledger.view(account);
+      for (const [name, value] of Object.entries(balanceHeaders(view))) ctx.res.setHeader(name, value);
+      return { account: view, history: account.recent };
     });
     // Sending credits to another account of this node: a key id, a creator id or a link
     // to one. The gate keeps zero-balance throwaway accounts from moving credits around.
@@ -339,7 +407,7 @@ export abstract class BaseNode<C extends BaseConfig> {
       const account = this.auth.require(ctx);
       const body = await readJson<{ to?: string; amount?: number }>(ctx.req);
       const recipient = parseCreditRecipient(String(body.to ?? ''));
-      if (!recipient) throw badRequest('Give the recipient as a VibeShare id (vk1…), a creator id (yt:…) or a link to one');
+      if (!recipient) throw badRequest('Give the recipient as a VibeShare id (vk2… or legacy vk1…), a creator id (yt:…) or a link to one');
       const amount = Math.round(Number(body.amount));
       if (!Number.isFinite(amount) || amount <= 0) throw badRequest('Give a whole number of credits above zero');
       const min = this.minSenderBalance();
@@ -357,7 +425,7 @@ export abstract class BaseNode<C extends BaseConfig> {
         const creator = this.resolveCreatorAccount(recipient.id);
         if (!creator) {
           throw notFound(
-            `No creator ${recipient.id} with a VibeShare account on this node — use the creator's VibeShare id (vk1…) instead`
+            `No creator ${recipient.id} with a VibeShare account on this node — use the creator's VibeShare id (vk2…) instead`
           );
         }
         targetId = creator.id;
@@ -402,6 +470,16 @@ export abstract class BaseNode<C extends BaseConfig> {
       // ?replace=1 takes the body as the whole config (missing keys fall back to defaults).
       const next = ctx.query.get('replace') === '1' ? deepMerge(this.defaults, patch) : deepMerge(this.configFile.data, patch);
       this.validateConfig(next);
+      const encryption = normalizeEncryptionConfig(next.encryption);
+      // deepMerge merges maps, but a pre-shared key the operator removed must stay
+      // removed: take the map exactly as the patch sent it.
+      const sentKeys = (patch as { encryption?: Partial<EncryptionConfig> }).encryption?.preSharedKeys;
+      if (sentKeys !== undefined) {
+        encryption.preSharedKeys = normalizeEncryptionConfig({ preSharedKeys: sentKeys }).preSharedKeys;
+      }
+      const encryptionProblem = validateEncryptionConfig(encryption);
+      if (encryptionProblem) throw badRequest(encryptionProblem);
+      next.encryption = encryption;
       for (const method of next.payments) {
         if (!method.id || !method.type) throw badRequest('Every payment method needs an id and a type');
       }
@@ -410,6 +488,7 @@ export abstract class BaseNode<C extends BaseConfig> {
       assertNoPaymentSecrets(next.payments);
       this.configFile.data = next;
       this.configFile.changed();
+      await this.encryptionKeys.ensure(encryption.allowed);
       void this.applyTor();
       return next;
     });
@@ -516,6 +595,7 @@ export abstract class BaseNode<C extends BaseConfig> {
           auth: 'identity',
           identity: this.identity,
           transport: () => this.transport(parsed.url),
+          encryption: () => this.encryptionPolicy(),
         });
         const answer = await client.json<{ entries?: unknown[]; accepted?: number }>('/v1/peers/moderation', {
           method: 'POST',
@@ -558,6 +638,10 @@ button,a.button{margin-top:12px;background:var(--accent);color:#fff;border:0;bor
   }
 
   async start(): Promise<void> {
+    await this.encryptionKeys.ensure(this.encryptionPolicy().allowed);
+    // Persist the merged config, including the generated pre-shared key, so the
+    // node's default symmetric key is the same after a restart.
+    this.configFile.flush();
     this.baseRoutes();
     this.registerRoutes();
     const guiDir = this.options.guiDir;
@@ -596,6 +680,7 @@ button,a.button{margin-top:12px;background:var(--accent);color:#fff;border:0;bor
         if (token && safeEqual(token.trim(), this.adminToken)) return;
         this.moderation.enforce({ ip: ctx.ip, account: this.auth.peek(ctx)?.id });
       },
+      prepare: (ctx) => this.prepareEncryption(ctx),
       fallback: async (ctx) => {
         if (ctx.req.method !== 'GET' && ctx.req.method !== 'HEAD') return false;
         if (ctx.url.pathname === '/') {

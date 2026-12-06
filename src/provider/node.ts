@@ -4,8 +4,9 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { BaseNode, DEFAULT_NODE_TOR, type BaseConfig, type NodeOptions } from '../node/node.js';
+import { defaultEncryptionConfig } from '../shared/encryption.js';
 import { defaultCryptoPaymentConfigs } from '../node/payments.js';
-import type { Account } from '../node/ledger.js';
+import { balanceHeaders, balanceVersion, type Account } from '../node/ledger.js';
 import { chunkIdOf, contentIdOf, bytesCid, bytesMatchCid, bytesMatchManifest, mimeFromName, MiB, validateManifest, type Manifest } from '../shared/content.js';
 import { peerLinkFromProvider } from '../shared/peering.js';
 import { isDevBuild } from '../shared/node/devbuild.js';
@@ -25,7 +26,7 @@ import {
   type Ctx,
 } from '../shared/node/http.js';
 import { log } from '../shared/node/log.js';
-import { NodeClient } from '../shared/nodeclient.js';
+import { EncryptionMismatchError, NodeClient, ProtocolMismatchError } from '../shared/nodeclient.js';
 import { RemovalQueue } from './removals.js';
 import { registerRemovalRoutes } from './removals-routes.js';
 import { parseNodeRef } from '../shared/noderef.js';
@@ -159,6 +160,7 @@ export function providerDefaults(): ProviderConfig {
     trustProxy: false,
     tor: { ...DEFAULT_NODE_TOR },
     transfers: { minSenderBalance: 1000 },
+    encryption: defaultEncryptionConfig(),
     signup: { grant: 500, powBits: 0, anonymous: true, perIpPerHour: 30 },
     payments: [{ id: 'voucher', type: 'voucher' }, ...defaultCryptoPaymentConfigs()],
     peers: [],
@@ -414,6 +416,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
           auth: 'identity',
           identity: this.identity,
           transport: () => this.transport(ref.url),
+          encryption: () => this.encryptionPolicy(),
         });
         return new ProviderBackend(
           config.id,
@@ -552,15 +555,20 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
   }
 
   /** Charges an account for `bytes` of `cid`, using its free daily allowance first. */
-  private charge(account: Account | undefined, bytes: number, cid: string | undefined, reason: string): { charged: number; balance?: number } {
+  private charge(
+    account: Account | undefined,
+    bytes: number,
+    cid: string | undefined,
+    reason: string
+  ): { charged: number; balance?: number; version?: number } {
     const price = this.chunkPrice(bytes, cid);
-    if (price <= 0) return { charged: 0, balance: account?.balance };
+    if (price <= 0) return { charged: 0, balance: account?.balance, version: account ? balanceVersion(account) : undefined };
     if (!account) throw unauthorized('An account is needed to download from this node');
     const allowance = this.config.pricing.freeMiBPerDay * MiB;
     const used = this.ledger.daily(account, 'freeBytes');
     if (used + bytes <= allowance) {
       this.ledger.addDaily(account, 'freeBytes', bytes);
-      return { charged: 0, balance: account.balance };
+      return { charged: 0, balance: account.balance, version: balanceVersion(account) };
     }
     this.ledger.debit(account.id, price, reason, cid);
     const content = cid ? this.store.getContent(cid) : undefined;
@@ -568,7 +576,8 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     if (content && share > 0 && content.uploader !== 'operator' && content.uploader !== account.id && this.ledger.get(content.uploader)) {
       this.ledger.credit(content.uploader, share, 'creator share', cid);
     }
-    return { charged: price, balance: this.ledger.get(account.id)?.balance };
+    const updated = this.ledger.get(account.id);
+    return { charged: price, balance: updated?.balance, version: updated ? balanceVersion(updated) : undefined };
   }
 
   // -------------------------------------------------------------------------
@@ -694,6 +703,41 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
   }
 
   /**
+   * Fetches a URL that may be a VibeShare node (a client's hosted copy, the dev
+   * host, a peer) or an ordinary web server. Node URLs are fetched through the
+   * encrypted NodeClient; anything else uses plain HTTPS, because a content URL
+   * is not necessarily a VibeShare node.
+   */
+  private async fetchNodeOrExternal(url: string, timeoutMs: number): Promise<Response> {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error('Not a URL');
+    }
+    if (parsed.pathname.startsWith('/v1/')) {
+      const base = parsed.origin;
+      const client = new NodeClient({
+        url: base,
+        auth: 'anonymous',
+        identity: this.identity,
+        timeoutMs: Math.min(timeoutMs, 5000),
+        transport: () => this.transport(base),
+        encryption: () => this.encryptionPolicy(),
+      });
+      try {
+        await client.fetchInfo();
+      } catch (error) {
+        // A real node that cannot negotiate is an error, not a plaintext fallback.
+        if (error instanceof EncryptionMismatchError || error instanceof ProtocolMismatchError) throw error;
+        return fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+      }
+      return client.fetch(`${parsed.pathname}${parsed.search}`, { auth: false, timeoutMs });
+    }
+    return fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  }
+
+  /**
    * Pulls one content copy from a client's link, checks that its bytes hash to the cid
    * exactly, keeps them and pays the client. True when the content was accepted.
    */
@@ -701,7 +745,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     let data: Buffer;
     const started = Date.now();
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+      const response = await this.fetchNodeOrExternal(url, 30_000);
       if (!response.ok) {
         this.traces.trace('dependency', 'provider.node', 'content url pull failed', {
           message: `the endpoint answered ${response.status}`,
@@ -843,7 +887,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     let data: Buffer;
     try {
       started = Date.now();
-      const response = await fetch(target, { signal: AbortSignal.timeout(Math.max(50, timeoutMs)) });
+      const response = await this.fetchNodeOrExternal(target, Math.max(50, timeoutMs));
       if (!response.ok) return report({ ok: false, url: target, bytes: 0, error: `The endpoint answered ${response.status}`, status: response.status });
       data = Buffer.from(await response.arrayBuffer());
     } catch (error) {
@@ -1212,6 +1256,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       auth: 'identity',
       identity: this.identity,
       transport: () => this.transport(ref.url),
+      encryption: () => this.encryptionPolicy(),
     });
   }
 
@@ -1262,6 +1307,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       auth: 'identity',
       identity: this.identity,
       transport: () => this.transport(parsed.url),
+      encryption: () => this.encryptionPolicy(),
     });
     this.adHocClients.set(ref, client);
     return client;
@@ -1444,6 +1490,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
             'x-vs-downloadable': cid,
             'x-vs-charged': String(charged.charged),
             ...(charged.balance !== undefined ? { 'x-vs-balance': String(charged.balance) } : {}),
+            ...(charged.version !== undefined ? { 'x-vs-balance-version': String(charged.version) } : {}),
           });
           if (ctx.req.method === 'HEAD') return ctx.res.end();
           ctx.res.end(data);
@@ -1640,7 +1687,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
         if (rewards.report > 0 && this.ledger.daily(account, 'reports') < rewards.reportDailyCap) {
           this.ledger.addDaily(account, 'reports', 1);
           const updated = this.ledger.credit(account.id, rewards.report, 'report', id);
-          ctx.res.setHeader('x-vs-balance', String(updated.balance));
+          for (const [name, value] of Object.entries(balanceHeaders(updated))) ctx.res.setHeader(name, value);
           credited = rewards.report;
         }
       }
@@ -1787,7 +1834,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       const cdn = ctx.query.get('cdn') === 'any' && cid && ctx.req.method !== 'HEAD' ? this.activeCdnLinkFor(cid) : undefined;
       if (cdn) {
         const payload = Buffer.from(JSON.stringify({ cdn: true, cid, url: cdn.url }));
-        const { charged, balance } = this.charge(account, payload.length, cid, 'CDN link');
+        const { charged, balance, version } = this.charge(account, payload.length, cid, 'CDN link');
         this.store.recordServed(cdn.cid, payload.length, charged, this.store.getManifest(cdn.cid)?.chunks[0]?.id === id);
         ctx.res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',
@@ -1796,6 +1843,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
           'x-content-type-options': 'nosniff',
           'x-vs-charged': String(charged),
           ...(balance !== undefined ? { 'x-vs-balance': String(balance) } : {}),
+          ...(version !== undefined ? { 'x-vs-balance-version': String(version) } : {}),
         });
         ctx.res.end(payload);
         return;
@@ -1823,7 +1871,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
         ctx.res.writeHead(200, { 'content-length': data.length, 'x-vs-price': String(price), ...headers }).end();
         return;
       }
-      const { charged, balance } = this.charge(account, data.length, cid, 'download');
+      const { charged, balance, version } = this.charge(account, data.length, cid, 'download');
       if (cid) {
         const manifest = this.store.getManifest(cid);
         this.store.recordServed(cid, data.length, charged, manifest?.chunks[0]?.id === id);
@@ -1835,6 +1883,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
         'x-content-type-options': 'nosniff',
         'x-vs-charged': String(charged),
         ...(balance !== undefined ? { 'x-vs-balance': String(balance) } : {}),
+        ...(version !== undefined ? { 'x-vs-balance-version': String(version) } : {}),
       });
       ctx.res.end(data);
     });
@@ -1964,8 +2013,9 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
         return;
       }
       // .vvsh chunks are priced per MiB of the chunk — configurable on this node.
-      const { charged, balance } = this.charge(account, data.length, undefined, 'vvsh chunk');
+      const { charged, balance, version } = this.charge(account, data.length, undefined, 'vvsh chunk');
       if (balance !== undefined) ctx.res.setHeader('x-vs-balance', String(balance));
+      if (version !== undefined) ctx.res.setHeader('x-vs-balance-version', String(version));
       ctx.res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': data.length, 'x-vs-charged': String(charged) }).end(data);
     });
 
@@ -2334,7 +2384,8 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       const account = this.auth.require(ctx);
       const body = await readBody(ctx.req, 9 * MiB);
       const result = await this.service.answer(account, ctx.params.id, body);
-      return { ...result, balance: this.ledger.get(account.id)?.balance };
+      const updated = this.ledger.get(account.id);
+      return { ...result, balance: updated?.balance, version: updated ? balanceVersion(updated) : undefined };
     });
   }
 
@@ -2873,6 +2924,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       auth: 'identity',
       identity: this.identity,
       transport: () => this.transport(parsed.url),
+      encryption: () => this.encryptionPolicy(),
     });
   }
 

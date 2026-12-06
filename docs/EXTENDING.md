@@ -276,7 +276,7 @@ editing any parser:
   [`noderef.ts`](../src/shared/noderef.ts) adds a `vs:<type>:<key>@<url>`
   reference kind (`provider` and `algorithm` ship today).
 - **Key algorithms** — `registerKeyAlgorithm({ prefix, label, bytes, validate,
-  generate })` adds a key id format (`vk1` = Ed25519 ships today).
+  generate })` adds a key id format (`vk2` = ML-DSA-87 and legacy `vk1` = Ed25519 ship today).
 - **Source schemes** — `registerSourceScheme({ id, label, media, parse,
   embedFor, pageFor, imageFor? })` in
   [`sources.ts`](../src/shared/sources.ts) adds a `scheme:value` content source:

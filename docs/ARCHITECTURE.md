@@ -21,10 +21,16 @@ contract see [PROTOCOL.md](PROTOCOL.md); for operating nodes see
 | **Search algorithm node** | [`src/algorithm/`](../src/algorithm) | `vibeshare algorithm`, Docker, systemd | Decides what clients see: lists or blocks content ids, owns metadata, ranks, answers feeds/searches/lookups, runs the discovery crawler, hosts comments and groups/topics. |
 
 The two server node types build on one shared base, `BaseNode` in
-[`src/node/node.ts`](../src/node/node.ts): Ed25519 identity and signed `/v1/info`,
-admin-token auth, the ledger and accounts (anonymous / key + proof of work),
-payment methods, moderation, the local trace log, the HTTP server and Tor
-routing. The client node is its own daemon (`src/client/daemon.ts`) because it
+[`src/node/node.ts`](../src/node/node.ts): ML-DSA-87 identity (with legacy Ed25519 verification) and signed `/v1/info`,
+encryption key pairs and scheme negotiation, admin-token auth, the ledger and
+accounts (anonymous / key + proof of work), payment methods, moderation, the
+local trace log, the HTTP server and Tor routing. The browser-safe
+[`src/shared/encryption.ts`](../src/shared/encryption.ts) is the curated
+post-quantum scheme registry (ML-KEM from FIPS 203, NIST SP 800-56C hybrids,
+symmetric suites) and the envelope cipher (WebCrypto, @noble/post-quantum and
+ChaCha20-Poly1305); the Node-only
+[`src/shared/node/encryption-keys.ts`](../src/shared/node/encryption-keys.ts)
+keeps the node's private encryption keys and publishes the public ones. The client node is its own daemon (`src/client/daemon.ts`) because it
 must also run in a browser — see the boundary below.
 
 ## Directory map (`src/`)

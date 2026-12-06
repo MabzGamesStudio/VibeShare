@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, describe, it } from 'node:test';
 import type { NodeEntry } from '../../src/shared/clientapi.js';
 import { startAlgorithm, startClient, startProvider, tempDir } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 interface DiscoveryResult {
   refs: string[];
@@ -33,7 +34,7 @@ describe('finding peers of peers', async () => {
 
   it('publishes a small mixed peer directory on either node kind', async () => {
     for (const seed of [providerSeed, algorithmSeed]) {
-      const response = await fetch(`${seed.url()}/v1/peers/peers`);
+      const response = await nodeFetch(seed.url(), `/v1/peers/peers`);
       assert.equal(response.status, 200);
       const directory = (await response.json()) as { self: string; peers: string[] };
       assert.equal(directory.self, seed.reference());

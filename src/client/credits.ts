@@ -84,7 +84,7 @@ export class Credits {
   }
   /**
    * Sends credits to another account of one node. `to` is the recipient as the user pasted
-   * it (a vk1… key, a creator id like yt:…, or a link to one); the node resolves creator
+   * it (a vk2… key, a creator id like yt:…, or a link to one); the node resolves creator
    * ids through its catalog and rejects the transfer when nothing matches.
    */
   async transfer(request: { nodeId: string; to: string; amount: number }): Promise<CreditTransferResult> {

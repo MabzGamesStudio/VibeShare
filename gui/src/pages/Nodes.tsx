@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { AuthMode, NodeEntry } from '../../../src/shared/clientapi';
 import { parseNodeRef } from '../../../src/shared/noderef';
+import { encryptionScheme, selectEncryptionScheme } from '../../../src/shared/encryption';
 import type { AlgorithmInfo, ProviderInfo } from '../../../src/shared/protocol';
 import { api, errorMessage } from '../api';
 import { AddNodes } from '../components/AddNodes';
@@ -114,6 +115,11 @@ function NodeCard({
     }
   };
 
+  const negotiated =
+    node.encryption ??
+    (node.info
+      ? selectEncryptionScheme(state?.settings.encryption ?? { allowed: [], require: false }, node.info.encryption)?.scheme.id
+      : undefined);
   const known = new Set(state?.nodes.map((n) => n.id));
   const peers = (node.info?.peers ?? []).filter((ref) => {
     const parsed = parseNodeRef(ref);
@@ -141,6 +147,21 @@ function NodeCard({
           {!node.status.online && node.status.error && <span className="badge danger">{node.status.error}</span>}
         </div>
         <div className="node-url">{node.url}</div>
+        <div className="row" style={{ gap: 6, marginTop: 4 }}>
+          {negotiated && negotiated !== 'none' ? (
+            <span className="badge accent" title={`Traffic is encrypted with ${encryptionScheme(negotiated)?.label ?? negotiated}`}>
+              🔒 {encryptionScheme(negotiated)?.label ?? negotiated}
+            </span>
+          ) : negotiated === 'none' ? (
+            <span className="badge" title="Both sides allow plaintext and no encrypted scheme is shared">
+              plaintext
+            </span>
+          ) : (
+            <span className="badge danger" title="No encryption scheme is shared with this node">
+              no shared encryption
+            </span>
+          )}
+        </div>
         {node.description && <p className="small muted" style={{ marginTop: 6 }}>{node.description}</p>}
         <NodeFacts node={node} />
         <div className="node-controls">

@@ -33,6 +33,7 @@ export function peerClient(node: AlgorithmNode, peer: { ref: string }): NodeClie
     auth: 'identity',
     identity: node.identity,
     transport: () => node.transport(ref.url),
+    encryption: () => node.encryptionPolicy(),
   });
 }
 /** The peers this node may ask, optionally only one of them. */
@@ -46,6 +47,7 @@ export function peerView(node: AlgorithmNode, entry: Entry): PeerEntry {
     ...item,
     sources: entry.sources,
     status: entry.status,
+    expiresAt: entry.expiresAt,
     platformStats: entry.platformStats && Object.keys(entry.platformStats).length ? entry.platformStats : undefined,
   };
 }
@@ -109,6 +111,7 @@ export function adoptPeerEntry(node: AlgorithmNode, item: PeerEntry): void {
       publishedAt: item.publishedAt,
       pageUrl: item.pageUrl,
       thumbnailUrl: /^https?:/.test(item.thumbnail ?? '') ? item.thumbnail : undefined,
+      expiresAt: item.expiresAt,
     });
   }
   const entry = node.registry.get(key);

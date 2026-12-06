@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { admin, clientFor, startAlgorithm, tempDir } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 describe('tag suggestions', () => {
   it('takes a content warning through the review queue onto the entry', async () => {
@@ -28,7 +29,7 @@ describe('tag suggestions', () => {
 
       // …and applying it keeps the tag on the entry, with the reason the client gave.
       await admin(node.url(), `/v1/admin/suggestions/${found!.id}/accept`, { body: {} });
-      const view = (await (await fetch(`${node.url()}/v1/content/yt:warningme`)).json()) as {
+      const view = (await (await nodeFetch(node.url(), `/v1/content/yt:warningme`)).json()) as {
         notes?: { kind: string; value: string; reason: string }[];
       };
       const note = view.notes?.find((one) => one.kind === 'tag' && one.value === 'sexual content');

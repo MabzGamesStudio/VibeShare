@@ -8,13 +8,13 @@ import { isDevBuild } from '../shared/node/devbuild.js';
 import { base64url, fromBase64url } from '../shared/encoding.js';
 import { badRequest, notFound } from '../shared/errors.js';
 import type { RouteEntry } from '../shared/node/routes.js';
-import type { Invoice, PaymentReceipt, Preferences } from '../shared/protocol.js';
+import type { AccountView, Invoice, PaymentReceipt, Preferences } from '../shared/protocol.js';
 import type { CreatorKind } from '../shared/taxonomy.js';
 import type { VvshBuildConfig } from '../shared/vvsh-encode.js';
 import type { VvshConvertQuote, VvshFile } from '../shared/vvsh.js';
 import type { ClientCore } from './core.js';
 import { SCOPES_OF_EVENT } from './bloom.js';
-import { formatSeed, parseSeed } from './model.js';
+import { formatSeed, parseSeedInfo } from './model.js';
 import { listReceipts, recordReceipt, removeReceipt } from './receipts.js';
 
 export interface ApiRequest {
@@ -104,8 +104,8 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
   });
   on('GET', '/api/nodes/:id/account', async (request) => {
     const entry = node(request);
-    const result = await nodes.client(entry).json<{ account: { balance: number; id: string } }>('/v1/account');
-    nodes.setBalance(entry.id, result.account.balance);
+    const result = await nodes.client(entry).json<{ account: AccountView }>('/v1/account');
+    nodes.setBalance(entry.id, result.account.balance, { version: result.account.earned + result.account.spent });
     return result;
   });
   // Downloadable content copies: offer a provider download URLs (with their cid) or base
@@ -202,11 +202,11 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
     const path = `/v1/payments/${encodeURIComponent(String(method))}/claim`;
     const client = nodes.client(entry);
     const started = Date.now();
-    const result = await client.json<{ balance: number }>(path, {
+    const result = await client.json<{ balance: number; version?: number }>(path, {
       body: rest,
       timeoutMs: 30000,
     });
-    nodes.setBalance(entry.id, result.balance);
+    nodes.setBalance(entry.id, result.balance, { version: result.version });
     core.traces.trace('dependency', 'payments', `POST /v1/payments/${String(method)}/claim`, {
       message: entry.name,
       data: core.traces.summarize({ node: entry.id, url: `${client.url}${path}`, method: 'POST', ms: Date.now() - started, balance: result.balance }),
@@ -341,7 +341,7 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
     return core.linkCreatorAccounts(nodes.require(String(body.nodeId ?? '')), body);
   });
   // Sending credits to another account of one node: the amount and the recipient as the
-  // user typed it (a vk1… key, a creator id like yt:…, or a link to one).
+  // user typed it (a vk2… key, a creator id like yt:…, or a link to one).
   on('POST', '/api/credits/transfer', async (request) => {
     const body = await request.json<{ nodeId?: string; to?: string; amount?: number }>();
     const transfer = await core.transferCredits({ nodeId: String(body.nodeId ?? ''), to: String(body.to ?? ''), amount: Math.round(Number(body.amount)) });
@@ -735,16 +735,19 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
   on('PATCH', '/api/profiles/:id', async (request) => ({ profiles: await core.updateProfile({ ...(await request.json()), id: request.params.id }) }));
   on('DELETE', '/api/profiles/:id', async (request) => ({ profiles: await core.deleteProfile(request.params.id, await request.json()) }));
   on('POST', '/api/profiles/:id/switch', async (request) => core.switchProfile({ ...(await request.json()), id: request.params.id }));
-  on('GET', '/api/identity/export', () => ({ seed: formatSeed(core.store.identity.seed), id: core.store.identity.id }));
+  on('GET', '/api/identity/export', () => ({
+    seed: formatSeed(core.store.identity.seed, core.store.identity.algorithm),
+    id: core.store.identity.id,
+    algorithm: core.store.identity.algorithm,
+  }));
   on('POST', '/api/identity/import', async (request) => {
     const body = await request.json<{ seed?: string }>();
-    let seed: Uint8Array;
     try {
-      seed = parseSeed(String(body.seed ?? ''));
+      const { seed, algorithm } = parseSeedInfo(String(body.seed ?? ''));
+      return core.restoreIdentity(seed, algorithm);
     } catch (error) {
       throw badRequest((error as Error).message);
     }
-    return core.restoreIdentity(seed);
   });
   on('GET', '/api/cache', () => ({ ...core.cache.usage(), limit: core.settings.cacheMiB * MiB }));
   on('DELETE', '/api/cache', async () => {

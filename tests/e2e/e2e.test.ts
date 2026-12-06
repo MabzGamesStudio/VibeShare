@@ -35,7 +35,7 @@ describe('a client using a provider and an algorithm node', async () => {
     assert.deepEqual(result.errors.map((e) => e.ref), ['not-a-ref']);
     const again = await api<{ added: NodeEntry[]; errors: { error: string }[] }>('/api/nodes', { body: { text: provider.reference() } });
     assert.equal(again.errors[0].error, 'Already added');
-    const wrongKey = provider.reference().replace(/vk1[a-z2-7]{52}/, algorithm.identity.id);
+    const wrongKey = provider.reference().replace(/vk2[a-z2-7]{4148}/, algorithm.identity.id);
     const spoof = await api<{ errors: { error: string }[] }>('/api/nodes', { body: { text: wrongKey.replace('vs:provider', 'vs:algorithm') } });
     assert.match(spoof.errors[0].error, /Already added|Expected node/);
   });

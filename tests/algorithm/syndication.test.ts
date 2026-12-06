@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { after, describe, it } from 'node:test';
 import { admin, startAlgorithm } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 const HOST = 'https://node.example';
 const HOUR = 3600_000;
@@ -61,7 +62,7 @@ describe('outbound syndication', async () => {
   for (const item of seed) await admin(url, '/v1/admin/content', { method: 'PUT', body: item });
 
   const get = async (path: string) => {
-    const response = await fetch(url + path);
+    const response = await nodeFetch(url, path);
     return { response, text: await response.text() };
   };
 
@@ -115,7 +116,7 @@ describe('outbound syndication', async () => {
   });
 
   it('exposes a read-only ActivityPub actor and outbox', async () => {
-    const actor = (await (await fetch(`${url}/v1/syndication/actor`)).json()) as {
+    const actor = (await (await nodeFetch(url, `/v1/syndication/actor`)).json()) as {
       id: string;
       type: string;
       name: string;
@@ -130,7 +131,7 @@ describe('outbound syndication', async () => {
     assert.equal(actor.inbox, undefined, 'read-only: there is no inbox to post to');
     assert.ok(Array.isArray(actor.attachment), 'the feeds are advertised from the actor');
 
-    const outbox = (await (await fetch(`${url}/v1/syndication/outbox`)).json()) as {
+    const outbox = (await (await nodeFetch(url, `/v1/syndication/outbox`)).json()) as {
       '@context': string;
       type: string;
       id: string;
@@ -150,7 +151,7 @@ describe('outbound syndication', async () => {
   });
 
   it('gives every entry a resolvable page with its share link', async () => {
-    const page = (await (await fetch(`${url}/v1/syndication/content/${encodeURIComponent('yt:new1')}`)).json()) as {
+    const page = (await (await nodeFetch(url, `/v1/syndication/content/${encodeURIComponent('yt:new1')}`)).json()) as {
       title: string;
       links: { page?: string; share: string; feed: string };
     };
@@ -158,7 +159,7 @@ describe('outbound syndication', async () => {
     assert.equal(page.links.page, 'https://platform.example/watch/new1');
     assert.equal(page.links.share, 'vs://watch/yt%3Anew1');
     assert.equal(page.links.feed, `${HOST}/v1/syndication/catalog/feed.xml`);
-    const blocked = await fetch(`${url}/v1/syndication/content/${encodeURIComponent('x:spam')}`);
+    const blocked = await nodeFetch(url, `/v1/syndication/content/${encodeURIComponent('x:spam')}`);
     assert.equal(blocked.status, 404, 'a blocked id answers as if it never existed');
   });
 
@@ -185,7 +186,7 @@ describe('syndication without a shared URL', async () => {
 
   it('says so clearly instead of emitting links nobody can follow', async () => {
     for (const path of ['/v1/syndication/catalog/feed.xml', '/v1/syndication/actor', '/v1/syndication/outbox']) {
-      const response = await fetch(url + path);
+      const response = await nodeFetch(url, path);
       assert.equal(response.status, 503, path);
       const body = (await response.json()) as { error: { message: string } };
       assert.match(body.error.message, /shared URL/i, path);

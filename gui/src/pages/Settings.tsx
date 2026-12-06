@@ -16,7 +16,9 @@ import { api, errorMessage, IS_STATIC } from '../api';
 import { PageIconView } from '../components/feed/icons';
 import { AddPickRow, LevelSlider, PageEditor, PickButtons, type PickEntry } from '../components/feed/PageEditor';
 import { SeenFiltersSection } from '../components/SeenFilters';
+import { EncryptionSchemePicker } from '../components/EncryptionSchemePicker';
 import { pageShareBase } from '../components/Share';
+import { normalizeEncryptionConfig } from '../../../src/shared/encryption';
 import { TraceSettingsForm } from '../components/Tracing';
 import { CodeBox, Modal, Switch } from '../components/ui';
 import { HOSTING_PLATFORMS } from '../earn/hosting';
@@ -26,6 +28,38 @@ import { clearLogs, logLines, setDebugLogs, subscribeLogs } from '../log';
 import { HistorySection } from './History';
 import { TracingSection } from './Tracing';
 import { AUTH_LABELS } from './Nodes';
+
+function EncryptionCard() {
+  const { state, updateSettings } = useApp();
+  const [saving, setSaving] = useState(false);
+  if (!state) return null;
+  const value = normalizeEncryptionConfig(state.settings.encryption);
+  return (
+    <div id="encryption">
+      <div className="card form-stack">
+        <EncryptionSchemePicker
+          value={value}
+          saving={saving}
+          title="Client encryption"
+          intro="Choose the encryption schemes this client allows for its provider and algorithm nodes. Defaults are post-quantum ML-KEM-768/1024 and NIST-allowed ML-KEM hybrids with 256-bit ciphers; RSA, pure ECC and plaintext are not offered. Nodes advertise their allowed schemes and public keys in their signed info; a node is only used when it shares one of these schemes."
+          onSave={async (next) => {
+            setSaving(true);
+            try {
+              await updateSettings({ encryption: next });
+            } finally {
+              setSaving(false);
+            }
+          }}
+        />
+        <p className="tiny faint">
+          Requests are signed with your identity key <span className="mono">{state.identity.id}</span>. Encryption uses a
+          fresh ephemeral public/private key per request (or a pre-shared key), so no long-term encryption private key is
+          kept in the browser.
+        </p>
+      </div>
+    </div>
+  );
+}
 
 const SOURCE_SHORT: Record<PageConfig['source'], string> = {
   feed: 'recommendations',
@@ -964,6 +998,7 @@ const SETTINGS_TABS: [string, string][] = [
   ['media', 'Media controls'],
   ['nodes', 'Nodes'],
   ['privacy', 'Privacy'],
+  ['encryption', 'Encryption'],
   ['profiles', 'Profiles'],
   ['history', 'History'],
   ['logs', 'Logs'],
@@ -986,6 +1021,7 @@ function tabForTarget(target: string): string {
     'seen-preview': 'seen',
     'seen-node': 'seen',
     tor: 'privacy',
+    encryption: 'encryption',
     sharing: 'profiles',
     privacy: 'privacy',
     profiles: 'profiles',
@@ -1545,6 +1581,8 @@ export function SettingsPage() {
           <TorCard />
         </>
       )}
+
+      {tab === 'encryption' && <EncryptionCard />}
 
       {tab === 'profiles' && (
         <>

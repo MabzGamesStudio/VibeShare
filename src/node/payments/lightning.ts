@@ -1,7 +1,7 @@
 // Bitcoin over Lightning: an LNbits wallet creates and checks invoices itself; a plain
 // lightning address cannot, so the payer proves the payment and the operator confirms.
 import { badRequest, HttpError, requestJson } from '../../shared/node/http.js';
-import type { Account } from '../ledger.js';
+import { balanceVersion, type Account } from '../ledger.js';
 import { formatUnits, Method, notPaid, requireAddress, unitsForCredits, type ClaimResult, type LightningConfig, type StoredInvoice } from './interface.js';
 
 export class LightningMethod extends Method<LightningConfig> {
@@ -64,7 +64,7 @@ export class LightningMethod extends Method<LightningConfig> {
 
   async claim(account: Account, body: Record<string, unknown>): Promise<ClaimResult> {
     const invoice = this.ownInvoice(account, body.invoiceId);
-    if (invoice.status === 'paid') return { credited: 0, balance: account.balance, invoice };
+    if (invoice.status === 'paid') return { credited: 0, balance: account.balance, version: balanceVersion(account), invoice };
     if (this.addressMode) {
       const proof = String(body.paymentHash ?? body.payment_hash ?? body.preimage ?? body.txid ?? body.txHash ?? '').trim();
       if (!proof) throw badRequest('Paste the payment hash (or preimage) your wallet shows for this payment');
@@ -75,7 +75,7 @@ export class LightningMethod extends Method<LightningConfig> {
       invoice.note = String(body.note ?? '').slice(0, 500) || undefined;
       invoice.status = 'pending-review';
       this.payments.changed();
-      return { credited: 0, balance: account.balance, invoice };
+      return { credited: 0, balance: account.balance, version: balanceVersion(account), invoice };
     }
     const wallet = (this.config.lnbitsUrl ?? '').replace(/\/$/, '');
     const status = await requestJson<{ paid: boolean }>(`${wallet}/api/v1/payments/${invoice.paymentHash}`, {

@@ -2,7 +2,7 @@
 // submissions and platform-metric claims, plus importing a provider's catalog.
 
 import type { AlgorithmNode } from '../node.js';
-import { type Account } from '../../node/ledger.js';
+import { balanceHeaders, type Account } from '../../node/ledger.js';
 import { isKeyId, randomId, verifySignature } from '../../shared/crypto.js';
 import { contentIdOf, validateManifest } from '../../shared/content.js';
 import { type Ctx, HttpError, badRequest, forbidden, immutableHeaders, notFound, notModified, readJson, requestJson } from '../../shared/node/http.js';
@@ -73,7 +73,7 @@ export function claim(node: AlgorithmNode, ctx: Ctx, account: Account, body: Cla
       node.ledger.addDaily(account, 'claims', 1);
       credited = Math.max(1, Math.round(claims.base * multiplier));
       const updatedAccount = node.ledger.credit(account.id, credited, 'claim', entry.id);
-      ctx.res.setHeader('x-vs-balance', String(updatedAccount.balance));
+      for (const [name, value] of Object.entries(balanceHeaders(updatedAccount))) ctx.res.setHeader(name, value);
     }
     if (publishedAt && entry.origin === 'report') entry.publishedAt = publishedAt;
     entry.updatedAt = new Date().toISOString();

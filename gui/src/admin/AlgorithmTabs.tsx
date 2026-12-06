@@ -419,6 +419,8 @@ interface Entry {
   updatedAt: string;
   addedAt?: string;
   publishedAt?: string;
+  /** ISO time this listing is deleted unless refreshed; absent = indefinite. */
+  expiresAt?: string;
   durationSeconds?: number;
   notes?: { kind: string; value: string; reason: string; timestamp?: number }[];
   /** Preview image: a /v1/thumbnails/… path on this node, or a remote image. */
@@ -949,7 +951,10 @@ function EntryEditor({ entry, onClose, onSaved }: { entry: Partial<Entry>; onClo
         // only accepts data: URLs (set it with Add content or a suggestion).
         body: {
           ...draft,
+          previousId: entry.id,
           id: resolvedId,
+          // An empty string clears the lifetime (indefinite); undefined keeps it.
+          expiresAt: draft.expiresAt ? draft.expiresAt : '',
           sources: undefined,
           likes: undefined,
           dislikes: undefined,
@@ -980,8 +985,9 @@ function EntryEditor({ entry, onClose, onSaved }: { entry: Partial<Entry>; onClo
       <div className="form-stack">
         <label className="field">
           Content id or link
-          <input type="text" className="mono" value={idText} onChange={(e) => setIdText(e.target.value)} disabled={Boolean(entry.id)} placeholder="vs1… or https://youtube.com/watch?v=…" />
+          <input type="text" className="mono" value={idText} onChange={(e) => setIdText(e.target.value)} placeholder="vs1… or https://youtube.com/watch?v=…" />
           {resolvedId && resolvedId !== idText.trim() && <span className="hint">Id: {resolvedId}</span>}
+          {entry.id && <span className="hint">Changing this moves the listing to a new id; clients that saved the old id keep their own copy.</span>}
         </label>
         {entry.thumbnail && <img src={entry.thumbnail} alt="Preview image" className="admin-thumb-large" />}
         <label className="field">
@@ -1051,6 +1057,33 @@ function EntryEditor({ entry, onClose, onSaved }: { entry: Partial<Entry>; onClo
               value={(draft.publishedAt ?? '').slice(0, 10)}
               onChange={(e) => setDraft({ ...draft, publishedAt: e.target.value ? new Date(e.target.value).toISOString() : undefined })}
             />
+          </label>
+          <label className="field">
+            Lifetime
+            <select
+              value={draft.expiresAt ? 'expires' : 'indefinite'}
+              onChange={(e) => setDraft({ ...draft, expiresAt: e.target.value === 'expires' ? new Date(Date.now() + 30 * 86400_000).toISOString() : undefined })}
+            >
+              <option value="indefinite">Indefinite</option>
+              <option value="expires">Expires on</option>
+            </select>
+            {draft.expiresAt && (
+              <input
+                type="date"
+                value={draft.expiresAt.slice(0, 10)}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    expiresAt: e.target.value ? new Date(`${e.target.value}T23:59:59.000Z`).toISOString() : undefined,
+                  })
+                }
+              />
+            )}
+            <span className="hint">
+              {draft.adapter === 'youtube' && draft.origin === 'crawler'
+                ? 'YouTube API listings are deleted after 30 days unless refreshed by the crawler.'
+                : 'When the date passes, the listing is removed. Leave indefinite to keep it.'}
+            </span>
           </label>
         </div>
         <label className="field">
@@ -1232,6 +1265,9 @@ function Catalog() {
                     <div className="mono tiny faint ellipsis" title={entry.id}>
                       {entry.id}
                     </div>
+                    {entry.expiresAt && (
+                      <div className="tiny faint">expires {new Date(entry.expiresAt).toLocaleDateString()}</div>
+                    )}
                   </td>
                   <td className="small" style={{ whiteSpace: 'nowrap' }}>
                     {FORMAT_LABELS[entry.format]}

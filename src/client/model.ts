@@ -3,7 +3,7 @@
 import type { HistoryItem, LibraryItem, NodeEntry, SavedState, SearchHistoryItem, Settings, Subscription, ToastMessage } from '../shared/clientapi.js';
 import type { BloomFilterData } from '../shared/bloom.js';
 import { defaultSettings } from '../shared/clientdefaults.js';
-import type { Identity } from '../shared/crypto.js';
+import type { Identity, IdentityAlgorithm } from '../shared/crypto.js';
 import { base32Decode, base32Encode } from '../shared/encoding.js';
 import type { StoredAccount } from '../shared/nodeclient.js';
 import type { ProfileAccess, SealedBlob } from '../shared/profiles.js';
@@ -42,6 +42,8 @@ export interface ProfileRecord {
   sealed?: SealedBlob;
   /** The profile's own client id (its key seed, base32). */
   identitySeed: string;
+  /** The key algorithm of that seed (absent on profiles made before ML-DSA). */
+  identityAlgorithm?: IdentityAlgorithm;
   nodes: NodeEntry[];
   settings: Settings;
   subscriptions: Subscription[];
@@ -61,6 +63,7 @@ export interface ProfileRecord {
 export interface ProfilePayload {
   name: string;
   identitySeed: string;
+  identityAlgorithm?: IdentityAlgorithm;
   nodes: NodeEntry[];
   settings: Settings;
   subscriptions: Subscription[];
@@ -165,7 +168,7 @@ export interface ClientStoreLike {
   readonly receipts: Doc<{ receipts: StoredReceipt[] }>;
   identity: Identity;
   changed(): void;
-  replaceIdentity(seed: Uint8Array): Identity;
+  replaceIdentity(seed: Uint8Array, algorithm?: IdentityAlgorithm): Identity;
   /** While a hidden profile is active its id is not kept in the clear at rest. */
   hideIdentity?(): void | Promise<void>;
 }
@@ -195,14 +198,22 @@ export interface UploadStore {
 
 const SEED_PREFIX = 'vibeshare-seed-';
 
-export function formatSeed(seed: Uint8Array): string {
-  return SEED_PREFIX + base32Encode(seed);
+export function formatSeed(seed: Uint8Array, algorithm: IdentityAlgorithm = 'ed25519'): string {
+  const marker = algorithm === 'ml-dsa-87' ? 'ml-dsa-87-' : '';
+  return SEED_PREFIX + marker + base32Encode(seed);
+}
+
+/** Reads a backup, including the key algorithm it was made for (old backups are Ed25519). */
+export function parseSeedInfo(text: string): { seed: Uint8Array; algorithm: IdentityAlgorithm } {
+  const clean = text.trim().toLowerCase().replace(/\s+/g, '');
+  if (!clean.startsWith(SEED_PREFIX)) throw new Error('A backup starts with vibeshare-seed-');
+  const body = clean.slice(SEED_PREFIX.length);
+  const pqc = body.startsWith('ml-dsa-87-');
+  const seed = base32Decode(pqc ? body.slice('ml-dsa-87-'.length) : body);
+  if (seed.length !== 32) throw new Error('The backup is incomplete');
+  return { seed, algorithm: pqc ? 'ml-dsa-87' : 'ed25519' };
 }
 
 export function parseSeed(text: string): Uint8Array {
-  const clean = text.trim().toLowerCase().replace(/\s+/g, '');
-  if (!clean.startsWith(SEED_PREFIX)) throw new Error('A backup starts with vibeshare-seed-');
-  const seed = base32Decode(clean.slice(SEED_PREFIX.length));
-  if (seed.length !== 32) throw new Error('The backup is incomplete');
-  return seed;
+  return parseSeedInfo(text).seed;
 }

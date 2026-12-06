@@ -12,6 +12,7 @@ import { ProviderTabs } from './ProviderTabs';
 import { DeleteReview } from './DeleteReview';
 import { Review } from './Review';
 import { TracingTab } from './TracingTab';
+import { EncryptionSettings } from './EncryptionSettings';
 
 export interface Status {
   reference: string;
@@ -1755,6 +1756,13 @@ const CREDITS_TRANSFERS_GROUP: FieldGroup = {
   ],
 };
 
+const ENCRYPTION_GROUP: FieldGroup = {
+  id: 'encryption',
+  label: 'Encryption',
+  fields: [],
+  extra: (config, save) => <EncryptionSettings config={config} save={save} />,
+};
+
 const PROVIDER_GROUPS: FieldGroup[] = [
   {
     id: 'general',
@@ -1825,6 +1833,7 @@ const PROVIDER_GROUPS: FieldGroup[] = [
     ],
   },
   CREDITS_TRANSFERS_GROUP,
+  ENCRYPTION_GROUP,
   LOGGING_GROUP,
 ];
 
@@ -1963,5 +1972,6 @@ const ALGORITHM_GROUPS: FieldGroup[] = [
     ],
   },
   CREDITS_TRANSFERS_GROUP,
+  ENCRYPTION_GROUP,
   LOGGING_GROUP,
 ];

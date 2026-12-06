@@ -9,6 +9,7 @@ import type { AlgorithmNode } from '../../src/algorithm/node.js';
 import { prioritize, sourceKeyOf } from '../../src/algorithm/sources.js';
 import type { ContentItem, Page } from '../../src/shared/protocol.js';
 import { admin, startAlgorithm } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 const HOSTS = [
   'api.vimeo.com',
@@ -517,7 +518,10 @@ describe('crawler adapters for official APIs', async () => {
     assert.equal(sound.format, 'audio');
     assert.equal(sound.description, 'Recorded outside');
 
-    assert.equal(entry('yt:yt123')!.title, 'Aurora & stars');
+    const youtubeApiEntry = entry('yt:yt123')!;
+    assert.equal(youtubeApiEntry.title, 'Aurora & stars');
+    assert.ok(youtubeApiEntry.expiresAt, 'YouTube API data is kept for at most 30 days');
+    assert.ok(Date.parse(youtubeApiEntry.expiresAt!) - Date.now() <= 30 * 86_400_000);
     assert.equal(last('www.googleapis.com').query.get('key'), 'yt-key');
     assert.equal(entry(urlId('https://www.flickr.com/photos/12@N01/5/'))!.media?.width, 1024);
   });
@@ -611,7 +615,7 @@ describe('source priorities', async () => {
       await admin(node.url(), '/v1/admin/content', { method: 'PUT', body: { id: `yt:v${n}`, title: `Aurora ${n}`, format: 'video', publishedAt: day(n) } });
     }
     node.ingest([{ id: 'dm:found1', title: 'Aurora found', format: 'video', publishedAt: day(9), adapter: 'dailymotion' }]);
-    const feed = async () => (await (await fetch(`${node.url()}/v1/feed`, { method: 'POST', body: '{}' })).json()) as Page<ContentItem>;
+    const feed = async () => (await (await nodeFetch(node.url(), `/v1/feed`, { method: 'POST', body: '{}' })).json()) as Page<ContentItem>;
     let ids = (await feed()).items.map((item) => item.id.split('~')[0]);
     assert.equal(ids[0], native, 'the oldest item comes first: VibeShare outranks the rest');
     assert.equal(ids[1], 'dm:found1');
@@ -619,7 +623,7 @@ describe('source priorities', async () => {
     await admin(node.url(), '/v1/admin/config', { method: 'PUT', body: { sources: { priorities: { vibeshare: 5, youtube: 0 } }, crawler: { blockedSources: ['dailymotion'] } } });
     ids = (await feed()).items.map((item) => item.id.split('~')[0]);
     assert.deepEqual(ids, [native], 'YouTube at 0 and the blocked source\'s crawler find are gone');
-    const search = (await (await fetch(`${node.url()}/v1/search`, { method: 'POST', body: JSON.stringify({ query: 'aurora' }) })).json()) as Page<ContentItem>;
+    const search = (await (await nodeFetch(node.url(), `/v1/search`, { method: 'POST', body: JSON.stringify({ query: 'aurora' }) })).json()) as Page<ContentItem>;
     assert.deepEqual(search.items.map((item) => item.id.split('~')[0]), [native]);
 
     const sources = await admin<{ sources: { key: string; priority: number; blocked: boolean; listed: number; crawled: boolean }[] }>(node.url(), '/v1/admin/sources');

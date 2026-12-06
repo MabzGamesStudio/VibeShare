@@ -9,6 +9,7 @@
 // `search(handle or name)`.
 import { PLATFORM_KEYS } from './oembed.js';
 import type { Adapter } from './types.js';
+import { isKeyId } from '../../shared/crypto.js';
 
 /** The platform accounts of a creator, as the registry keeps them. */
 export interface CreatorAccountRef {
@@ -98,7 +99,7 @@ function adaptersFor(platform: string, adapters: Adapter[], url?: string): Adapt
 export function creatorQueries(id: string, record: CreatorLookup | undefined, adapters: Adapter[], adapterConfig: (adapter: Adapter) => Record<string, unknown>): CreatorQuery[] {
   const candidates: { platform: string; value?: string; handle?: string; url?: string }[] = [];
   const colon = id.indexOf(':');
-  if (colon > 0 && !id.startsWith('vk1') && !id.startsWith('tp1') && !id.startsWith('name:')) {
+  if (colon > 0 && !isKeyId(id) && !id.startsWith('tp1') && !id.startsWith('name:')) {
     candidates.push({ platform: id.slice(0, colon), value: id.slice(colon + 1) });
   }
   for (const account of record?.accounts ?? []) {

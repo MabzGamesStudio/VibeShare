@@ -1,7 +1,7 @@
 // Copy-pastable node references. Browser-safe: no Node imports.
 //
-//   vs:provider:vk1abc…@https://cdn.example.org
-//   vs:algorithm:vk1xyz…@http://203.0.113.7:7702
+//   vs:provider:vk2abc…@https://cdn.example.org
+//   vs:algorithm:vk2xyz…@http://203.0.113.7:7702
 //
 // The key id pins the node: the client checks that the node's signed info was
 // signed by that key, so a hijacked domain cannot pose as the node. A bare URL
@@ -10,9 +10,10 @@
 //
 // Both halves of a reference are open registries: the node kinds (`provider`,
 // `algorithm`, and whatever a fork registers) and the key algorithms their ids
-// are public keys of (`vk1`, Ed25519). The parser reads the registries, so a
+// are public keys of (`vk1`, Ed25519, or `vk2`, ML-DSA-87). The parser reads the registries, so a
 // fork adds a kind (`storage`, `relay`, `index`…) or a key format without
 // touching anything here — registerSource…/registerKeyAlgorithm at start-up.
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { base32Encode } from './encoding.js';
 
 /** A node kind a reference can name. */
@@ -90,7 +91,8 @@ export function keyAlgorithmOf(id: string): KeyAlgorithm | undefined {
   return undefined;
 }
 
-// The built-ins: vk1 is an Ed25519 public key, base32-encoded (32 bytes → 52 chars).
+// The built-ins: vk1 is the legacy Ed25519 public key; vk2 is the current
+// post-quantum ML-DSA-87 public key (FIPS 204). Both are base32-encoded.
 registerNodeType({ id: 'provider', label: 'Content provider', description: 'Serves content and storage jobs.' });
 registerNodeType({ id: 'algorithm', label: 'Search algorithm', description: 'Serves feeds, search and discovery.' });
 registerKeyAlgorithm({
@@ -102,6 +104,17 @@ registerKeyAlgorithm({
     const key = new Uint8Array(32);
     globalThis.crypto.getRandomValues(key);
     return `vk1${base32Encode(key)}`;
+  },
+});
+registerKeyAlgorithm({
+  prefix: 'vk2',
+  label: 'ML-DSA-87',
+  bytes: 2592,
+  validate: (id) => /^vk2[a-z2-7]{4148}$/.test(id),
+  generate: () => {
+    const seed = new Uint8Array(32);
+    globalThis.crypto.getRandomValues(seed);
+    return `vk2${base32Encode(ml_dsa87.keygen(seed).publicKey)}`;
   },
 });
 

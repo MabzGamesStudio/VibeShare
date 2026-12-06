@@ -37,8 +37,8 @@ earn and spend per node.
 
 ## Getting started
 
-Add a few nodes on the Nodes page — references look like \`vs:provider:vk1…@https://…\`
-and \`vs:algorithm:vk1…@https://…\` — then open a page. Everything else (publishing,
+Add a few nodes on the Nodes page — references look like \`vs:provider:vk2…@https://…\`
+and \`vs:algorithm:vk2…@https://…\` — then open a page. Everything else (publishing,
 subscribing, earning by hosting content ids on free static hosts) is in the menus of the
 app itself.
 

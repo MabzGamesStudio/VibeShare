@@ -5,7 +5,7 @@
  * transaction id, and the operator confirms it in their own wallet.
  */
 import { badRequest, HttpError } from '../../shared/node/http.js';
-import type { Account } from '../ledger.js';
+import { balanceVersion, type Account } from '../ledger.js';
 import { ExactAmountMethod, formatUnits, notPaid, type ClaimResult, type MoneroConfig, type StoredInvoice } from './interface.js';
 
 export class MoneroMethod extends ExactAmountMethod<MoneroConfig> {
@@ -35,7 +35,7 @@ export class MoneroMethod extends ExactAmountMethod<MoneroConfig> {
 
   async claim(account: Account, body: Record<string, unknown>): Promise<ClaimResult> {
     const invoice = this.ownInvoice(account, body.invoiceId);
-    if (invoice.status === 'paid') return { credited: 0, balance: account.balance, invoice };
+    if (invoice.status === 'paid') return { credited: 0, balance: account.balance, version: balanceVersion(account), invoice };
     const tx = String(body.txid ?? body.txHash ?? body.tx ?? '').trim();
     if (!tx) throw badRequest('Paste the Monero transaction id so the operator can check the transfer');
     const key = `monero:${tx.toLowerCase()}`;
@@ -45,6 +45,6 @@ export class MoneroMethod extends ExactAmountMethod<MoneroConfig> {
     invoice.note = String(body.note ?? '').slice(0, 500) || undefined;
     invoice.status = 'pending-review';
     this.payments.changed();
-    return { credited: 0, balance: account.balance, invoice };
+    return { credited: 0, balance: account.balance, version: balanceVersion(account), invoice };
   }
 }

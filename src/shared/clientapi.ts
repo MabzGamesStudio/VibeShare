@@ -7,6 +7,7 @@ import type { Embed, ExternalSource } from './sources.js';
 import type { TraceSettings } from './tracing.js';
 import type { VvshFile } from './vvsh.js';
 import type { CreatorKind, Format, Rating, SuggestLevel } from './taxonomy.js';
+import type { EncryptionConfig } from './encryption.js';
 
 export type AuthMode = 'identity' | 'pseudonym' | 'anonymous';
 
@@ -126,6 +127,8 @@ export interface NodeEntry {
   accountId?: string;
   /** The copy-pastable reference. */
   ref: string;
+  /** The strongest encryption scheme shared with this node (undefined = plaintext). */
+  encryption?: string;
 }
 
 export interface StorageServiceSettings {
@@ -359,6 +362,11 @@ export interface Settings {
   debugLogs: boolean;
   /** Local tracing: off by default. See TraceSettings (levels, expiration) in tracing.ts. */
   tracing: TraceSettings;
+  /**
+   * Encryption schemes this client allows for node traffic. Nodes only communicate
+   * when they share one; `require` refuses to fall back to plaintext.
+   */
+  encryption: EncryptionConfig;
   ipfsGateway: string;
   profile: { name: string; kind: CreatorKind };
   storageService: StorageServiceSettings;

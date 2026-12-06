@@ -2,7 +2,7 @@
 // account links, creator content and icon suggestions, and their review.
 
 import type { AlgorithmNode } from '../node.js';
-import { type Account } from '../../node/ledger.js';
+import { balanceHeaders, type Account } from '../../node/ledger.js';
 import { isKeyId, randomId, verifySignature } from '../../shared/crypto.js';
 import { type Ctx, badRequest, forbidden, notFound, readJson } from '../../shared/node/http.js';
 import { type AccountLinkProposal, type AccountLinkResponse, type CreatorAccount, type CreatorAccountLinkRequest, type CreatorContentRequest, type CreatorContentResponse, type CreatorContentSuggestion, type CreatorIconRequest, type CreatorIconResponse, type CreatorIconSuggestion, type ReportRequest, type ReportResponse, SUGGESTION_KINDS, type SuggestionRequest, claimSigningPayload } from '../../shared/protocol.js';
@@ -196,7 +196,7 @@ export function report(node: AlgorithmNode, ctx: Ctx, account: Account, raw: str
   if (newInfo && rewards.report > 0 && node.canEarn(account) && node.ledger.daily(account, 'reports') < rewards.reportDailyCap) {
     node.ledger.addDaily(account, 'reports', 1);
     const updated = node.ledger.credit(account.id, rewards.report, 'report', key);
-    ctx.res.setHeader('x-vs-balance', String(updated.balance));
+    for (const [name, value] of Object.entries(balanceHeaders(updated))) ctx.res.setHeader(name, value);
     credited = rewards.report;
   }
   return { known: !newInfo, credited };
@@ -217,7 +217,7 @@ export function accountsOf(node: AlgorithmNode, body: CreatorAccountLinkRequest)
     platform: String(account?.platform ?? '').trim().slice(0, 32),
     handle: String(account?.handle ?? '').trim().slice(0, 120),
     url: account?.url ? String(account.url).trim().slice(0, 2048) : undefined,
-    creator: account?.creator ? String(account.creator).trim().slice(0, 128) : undefined,
+    creator: account?.creator ? String(account.creator).trim().slice(0, 5000) : undefined,
     subscribers:
       Number.isFinite(Number(account?.subscribers)) && Number(account?.subscribers) >= 0 ? Math.round(Number(account.subscribers)) : undefined,
   }));
@@ -274,7 +274,7 @@ export function linkBack(node: AlgorithmNode, fromCreator: string, accounts: Cre
  */
 export function linkAccounts(node: AlgorithmNode, account: Account, body: CreatorAccountLinkRequest): AccountLinkResponse {
   const creatorId = String(body.creator ?? '').trim();
-  if (!creatorId || creatorId.length > 128) throw badRequest('creator is required');
+  if (!creatorId || creatorId.length > 5000) throw badRequest('creator is required');
   const accounts = accountsOf(node, body);
   const max = Math.max(0, node.config.maxCreatorAccounts);
   if (accounts.length > max) throw badRequest(`A creator may link at most ${max} accounts`);
@@ -508,7 +508,7 @@ export function registerSuggestionsRoutes(node: AlgorithmNode): void {
       if (first && vote !== 0 && rewards.vote > 0 && node.canEarn(account) && node.ledger.daily(account, 'votes') < rewards.voteDailyCap) {
         node.ledger.addDaily(account, 'votes', 1);
         const updated = node.ledger.credit(account.id, rewards.vote, 'vote', entry.id);
-        ctx.res.setHeader('x-vs-balance', String(updated.balance));
+        for (const [name, value] of Object.entries(balanceHeaders(updated))) ctx.res.setHeader(name, value);
         credited = rewards.vote;
       }
       return { likes: entry.likes, dislikes: entry.dislikes, vote, credited };

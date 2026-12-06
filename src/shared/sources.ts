@@ -716,7 +716,7 @@ export function platformOf(id: string): Platform {
 }
 
 /**
- * The VibeShare creator a link points at: a creator id (`vk1…`, `name:my-studio`, or a
+ * The VibeShare creator a link points at: a creator id (`vk2…`, `name:my-studio`, or a
  * link id like `yt:abcdef`), or a VibeShare page URL carrying `/creator/<id>` (the id is
  * parsed out of it). Anything pointing outside VibeShare is refused — the related-creators
  * carousel only links inside VibeShare.
@@ -736,7 +736,7 @@ export function creatorRefOf(text: string): string | null {
     } catch {
       // a malformed escape: the raw text stands
     }
-    return id && !/\s/.test(id) ? id.slice(0, 128) : null;
+    return id && !/\s/.test(id) ? id.slice(0, 5000) : null;
   }
-  return input.slice(0, 128);
+  return input.slice(0, 5000);
 }

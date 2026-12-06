@@ -91,6 +91,7 @@ async function youtubeSearch(ctx: CrawlContext, config: YouTubeConfig, query: st
         pageUrl: `https://www.youtube.com/watch?v=${id}`,
         topics: inferTopics(`${title} ${snippet.description ?? ''}`),
         adapter: 'youtube',
+        apiData: true,
       },
     ];
   });

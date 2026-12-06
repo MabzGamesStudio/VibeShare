@@ -23,7 +23,7 @@ describe('provider node', async () => {
     const info = await client.fetchInfo();
     assert.equal(info.type, 'provider');
     assert.equal(info.id, provider.identity.id);
-    assert.match(provider.reference(), /^vs:provider:vk1[a-z2-7]{52}@http:\/\/127\.0\.0\.1:\d+$/);
+    assert.match(provider.reference(), /^vs:provider:vk2[a-z2-7]{4148}@http:\/\/127\.0\.0\.1:\d+$/);
   });
 
   it('accepts uploads chunk by chunk', async () => {

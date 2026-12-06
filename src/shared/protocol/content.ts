@@ -37,7 +37,7 @@ export interface CreatorInfo {
   name: string;
   kind: CreatorKind;
   description?: string;
-  /** Public keys (vk1…) that sign this creator's manifests. */
+  /** Public keys (vk2…/vk1…) that sign this creator's manifests. */
   keys?: string[];
   links?: string[];
   /** The creator's accounts on other platforms, linked together (capped by the node). */
@@ -360,7 +360,7 @@ export type SuggestionKind = (typeof SUGGESTION_KINDS)[number];
  * The node caps how many accounts may be linked (`maxCreatorAccounts` in its info).
  */
 export interface CreatorAccountLinkRequest {
-  /** The creator on this node (`name:…`, `vk1…`). New creators take their key as id. */
+  /** The creator on this node (`name:…`, `vk2…`/`vk1…`). New creators take their key as id. */
   creator: string;
   /** The accounts to link together (this replaces the creator's list when signed). */
   accounts: CreatorAccount[];

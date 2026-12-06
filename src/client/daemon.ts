@@ -56,6 +56,8 @@ export interface ClientOptions {
   quietStorageNotes?: boolean;
   /** Keeps expected request failures out of the console (used by the demo). */
   quietLogs?: boolean;
+  /** Force this key algorithm, re-deriving the saved seed (used by the demo to show vk2). */
+  identityAlgorithm?: 'ed25519' | 'ml-dsa-87';
 }
 
 const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
@@ -97,7 +99,7 @@ export class ClientNode {
   constructor(private readonly options: ClientOptions) {
     const dir = options.dataDir ? ensureDir(options.dataDir) : null;
     this.token = options.token ?? randomToken(24);
-    this.store = new ClientStore(dir);
+    this.store = new ClientStore(dir, options.identityAlgorithm);
     // One trace log per daemon: settings come from the client settings and are saved
     // through the same file everything else is (traces.jsonl sits beside client.json).
     this.traces = new TraceStore('client', dir, () => this.settings.tracing, (settings) => {

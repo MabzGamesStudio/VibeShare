@@ -8,13 +8,105 @@ Conventions: errors are `{"error": {"code": "...", "message": "..."}}` with a ma
 
 ### Keys
 
-Nodes and users have Ed25519 keys. A key id is `vk1` + lowercase RFC 4648 base32 (no padding) of the 32-byte public key:
+Nodes and users have post-quantum keys. A key id is `vk2` + lowercase RFC 4648
+base32 (no padding) of the 2592-byte ML-DSA-87 public key (FIPS 204):
 
 ```
-vk1veihoj2vhdza5zfo64taqgwrg2j72c3saahgtbmzbbx4km75dlya
+vk2…
 ```
 
-Signatures are Ed25519 over UTF-8 strings, encoded base64url.
+Signatures are ML-DSA-87 over UTF-8 strings, encoded base64url. Existing
+identities keep their legacy Ed25519 key ids (`vk1` + base32 of the 32-byte
+public key) and their signatures continue to verify; new identities are
+ML-DSA-87. Key ids carry their algorithm prefix, so readers accept both.
+
+### Encryption schemes
+
+Identities are for signing; traffic is encrypted with separate, per-request keys.
+Every node and client keeps an **allowed-scheme list**, and **there is no plaintext
+scheme**: two peers communicate only when they share an encrypted suite, and the
+strongest shared one is used.
+
+The registry is curated for post-quantum security rather than a cartesian product:
+
+- **Post-quantum key encapsulation (FIPS 203):** ML-KEM-512, ML-KEM-768 and
+  ML-KEM-1024. NIST IR 8547 (final, October 2026) recommends ML-KEM-768 as the
+  default parameter set.
+- **Hybrid key establishment (SP 800-56C composite):** ML-KEM combined with
+  X25519, ECDH P-256, P-384 or P-521. The ML-KEM input keeps the exchange
+  post-quantum secure; the classical input is allowed by SP 800-56C as long as
+  one input is approved.
+- **Pre-shared symmetric keys:** `psk-…` suites for deployments that already
+  share a 256-bit secret.
+- **Payload ciphers:** AES-128-GCM, AES-192-GCM, AES-256-GCM, AES-256-CBC,
+  AES-256-CTR (encrypt-then-HMAC), ChaCha20-Poly1305 and XChaCha20-Poly1305.
+- **Key derivation/hashing:** HKDF with SHA-256, SHA-384, SHA-512, SHA3-256,
+  SHA3-384 or SHA3-512, varied per suite.
+
+RSA, pure ECDH/ECDSA, X448 and plaintext are deliberately absent. NIST IR 8547
+deprecates RSA, EdDSA and classical DH/ECDH/RSA key establishment after 2030 and
+disallows them after 2035 (at all approved strengths). The Anthropic/OpenAI joint
+statement of December 2026 reported that unreleased AI models found weaknesses in
+some existing internet cryptography, while explicitly stating that the findings do
+not affect NIST's post-quantum standards; both companies are accelerating their
+post-quantum migration. The recommended defaults here are ML-KEM-768/1024 and
+ML-KEM hybrids with 256-bit ciphers.
+
+A node advertises what it accepts in its signed `/v1/info`:
+
+```
+"encryption": {
+  "schemes": ["ml-kem-1024-aes-256-gcm", "ml-kem-768-aes-256-gcm", …],
+  "required": true,
+  "keys": {
+    "ml-kem-768": "<base64url ML-KEM public key>",
+    "ml-kem-1024": "<base64url ML-KEM public key>",
+    "x25519": "<base64url SPKI>",
+    "ecdh-p256": "<base64url SPKI>"
+  },
+  "keyIds": ["shared-1"]
+}
+```
+
+Sources for the scheme choices:
+
+- [NIST IR 8547, *Transition to Post-Quantum Cryptography Standards*](https://csrc.nist.gov/pubs/ir/8547/final)
+  (final, October 2026): RSA/ECDSA/EdDSA and classical DH/ECDH/RSA key
+  establishment are deprecated after 2030 and disallowed after 2035; ML-KEM-768
+  is the recommended default parameter set; SP 800-56C hybrid key establishment
+  remains valid when one input is approved.
+- [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) (ML-KEM),
+  [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) (ML-DSA) and
+  [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final) (SLH-DSA).
+- [Anthropic and OpenAI joint statement on recent advances in cryptography](https://www.anthropic.com/news/joint-statement-cryptography)
+  (December 2026): weaknesses were found in some classical internet cryptography,
+  but not in NIST's post-quantum standards; both companies are accelerating
+  their post-quantum migration.
+- [CISA joint statement on recent advances in cryptographic and cybersecurity capabilities](https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities)
+  (December 2026): calls for an expedited move to post-quantum cryptography.
+
+`keys` holds the public key of every component (the private keys stay in
+`encryption-keys.json`); `keyIds` names the pre-shared keys it holds, never the
+secrets. Two peers use the strongest scheme both allow, and only if one exists:
+no common scheme is a typed `encryption_mismatch`; a missing scheme header is
+`encryption_required`; an unreadable envelope is `encryption_error`.
+`/v1/info` and the operator's `/v1/admin/*` stay reachable without encryption
+so peers can negotiate.
+
+For each request the client sends `x-vs-encryption: <scheme>` plus
+`x-vs-encryption-salt`. KEM suites carry the ML-KEM ciphertext in
+`x-vs-encryption-key`; hybrid suites also carry an ephemeral ECDH public key in
+`x-vs-encryption-epk`; PSK suites carry the shared key id. A body is encrypted
+into frames (`uint32 length || iv || ciphertext`, one AEAD/HMAC tag per frame)
+and marked `x-vs-encrypted: 1`; the original content type travels in
+`x-vs-encryption-type`. The response is encrypted with a direction-specific key
+(`HKDF(master, salt, "vibeshare-encryption-v2\n<scheme>\nrequest|response")`)
+and framed the same way. Key material is fresh per request, so a recorded
+exchange cannot be replayed with another one.
+
+**Legacy identity signatures.** Ed25519 (`vk1…`) remains valid for identities
+created before the ML-DSA migration; new identities are ML-DSA-87 (`vk2…`).
+Both are verified for sessions, manifests, comments and receipts.
 
 **Pseudonyms.** A client may use a different key per node: `seed' = HKDF-SHA256(ikm = main seed, salt = "vibeshare-pseudonym-v1", info = node key id, 32 bytes)`. Only the holder of the main seed can re-derive it.
 
@@ -22,7 +114,7 @@ Signatures are Ed25519 over UTF-8 strings, encoded base64url.
 
 ```
 vs:<type>:<key id>@<base URL>          type = provider | algorithm
-vs:provider:vk1…@https://cdn.example.org
+vs:provider:vk2…@https://cdn.example.org
 ```
 
 A bare `http(s)://` URL is also accepted: the client learns the type and key from `/v1/info`. When the reference has a key, the client refuses a node whose signed info is not signed by that key.
@@ -44,7 +136,7 @@ A bare `http(s)://` URL is also accepted: the client learns the type and key fro
   "createdAt": "2026-10-11T19:17:55.000Z",
   "meta": { "title": "…", "description": "…", "format": "music", "rating": "all", "topics": [], "tags": [], "language": "en", "durationSeconds": 60 },
   "sources": ["yt:…"],
-  "creator": { "id": "vk1…", "name": "Ada Synth", "kind": "person", "sig": "…" }
+  "creator": { "id": "vk2…", "name": "Ada Synth", "kind": "person", "sig": "…" }
 }
 ```
 
@@ -80,7 +172,7 @@ The content id is `vs1` + base32(SHA-256(canonicalJson(manifest))) — the signa
 
 Common fields: `v`, `protocol { min, max }` and `features` (see [§8](#8-versioning-and-deprecation) and [§10](#10-capabilities-the-features-map)), `type`, `id`, `name`, `description`, `software`, `time`, `url`, `onion` (the node's Tor onion address, `http://….onion`, when it publishes one), `contact`, `terms`, `signup { grant, powBits, anonymous }`, `payments [PaymentMethodInfo]`, `peers [node references]`, `tracing` (deprecated in favour of `features.tracing` — read `features` first, fall back here).
 
-Node references can name an onion address (`vs:provider:vk1…@http://….onion`); clients reach it through Tor's SOCKS port with remote name resolution. Since the node is identified by its key, a client may send requests for a node to its `onion` address instead of `url` (it checks the signed info either way).
+Node references can name an onion address (`vs:provider:vk2…@http://….onion`); clients reach it through Tor's SOCKS port with remote name resolution. Since the node is identified by its key, a client may send requests for a node to its `onion` address instead of `url` (it checks the signed info either way).
 
 Providers add `pricing { manifest, perMiB, freeMiBPerDay, creatorShare, upload { mode, perMiB, maxBytes } }`, `services.storage { enabled, openJobs }` (deprecated in favour of the `features['storage-*']` keys) and `stats`. Algorithm nodes add `pricing { feed, search, lookup, submission }`, `rewards { vote, voteDailyCap, acceptedSuggestion, requireIdentity, autoAcceptAgreement }`, `ranking { strategy, description }`, `taxonomy.topics` and `stats`, plus the deprecated-in-favour-of-`features` optional fields `discovery`, `bloom` and `maxCreatorAccounts`.
 
@@ -101,7 +193,7 @@ Every node keeps its own ledger. Credits are integers and only mean something on
 account with `POST /v1/credits/transfer` (authenticated). The sender's balance must
 be at least `transfers.minSenderBalance` — **1000** by default, set by the operator
 in *Settings → Credits transfers*; `0` disables the gate. `to` names the recipient:
-a `vk1…` key id, a creator id such as `yt:…`, or a percent-encoded form like
+a `vk2…` (or legacy `vk1…`) key id, a creator id such as `yt:…`, or a percent-encoded form like
 `youtube%3A…`. The response reports the transfer and the sender's new balance.
 
 **Proof of work.** If `signup.powBits > 0`, opening an account requires `pow` such that SHA-256(`"vibeshare-pow\n" + nodeId + "\n" + subject + "\n" + ts + ":" + pow`) starts with `powBits` zero bits; `subject` is the key id, or `anon:` + nonce. A key session for an account that already exists needs no proof; the node answers `403 pow_required` when one is needed.
@@ -525,7 +617,7 @@ The client node serves its GUI and a local API on `127.0.0.1:7700`. The API requ
 | GET | `/api/profiles`, POST `/api/profiles` | List / create profiles (public, protected, hidden) |
 | POST | `/api/profiles/unlock` | `{ username, password }` — unlock a hidden profile |
 | PATCH | `/api/profiles/:id`, DELETE `/api/profiles/:id`, POST `/api/profiles/:id/switch` | Update / delete / switch profile |
-| GET | `/api/identity/export`, POST `/api/identity/import` | The `vibeshare-seed-…` backup and restore |
+| GET | `/api/identity/export`, POST `/api/identity/import` | The `vibeshare-seed-…` backup and restore (new backups include the key algorithm) |
 | GET | `/api/services` | The storage-service worker's status (jobs held, earnings) |
 | POST | `/api/services/sync`, `/api/services/verify`, `/api/services/release` | Sync now; verify/release an assignment |
 | GET | `/api/thumb/:id/:key` | A proxied thumbnail (daemon; the web client loads them from the algorithm nodes) |

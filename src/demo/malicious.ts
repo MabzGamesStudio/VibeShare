@@ -8,10 +8,20 @@ import { blockHash, commentDataHash, commentIdAt, commentSigningPayload, type Co
 import { canonicalJson } from '../shared/encoding.js';
 import { generateIdentity, randomToken, signData, type Identity } from '../shared/crypto.js';
 import { createHttpServer, readJson, Router, type Ctx } from '../shared/node/http.js';
-import { infoSigningPayload, PROTOCOL_VERSION, SOFTWARE } from '../shared/protocol.js';
+import { infoSigningPayload, PROTOCOL_VERSION, SOFTWARE, type EncryptionInfo } from '../shared/protocol.js';
+import { defaultEncryptionConfig, type EncryptionConfig } from '../shared/encryption.js';
+import { NodeEncryptionKeys } from '../shared/node/encryption-keys.js';
+import { encryptionInfo, prepareEncryptedRequest } from '../shared/node/encryption-http.js';
+import { NodeClient } from '../shared/nodeclient.js';
 
 /** One signed /v1/info answer, enough for a NodeClient to accept the node. */
-function signedInfo(identity: Identity, type: 'provider' | 'algorithm', name: string, url: string) {
+function signedInfo(
+  identity: Identity,
+  type: 'provider' | 'algorithm',
+  name: string,
+  url: string,
+  encryption: EncryptionInfo
+) {
   const info = {
     v: PROTOCOL_VERSION,
     type,
@@ -24,9 +34,33 @@ function signedInfo(identity: Identity, type: 'provider' | 'algorithm', name: st
     signup: { grant: 0, powBits: 0, anonymous: true },
     payments: [],
     peers: [],
+    encryption,
   };
   return { info, sig: signData(identity, infoSigningPayload(canonicalJson(info))) };
 }
+
+/** The encrypted wire behavior every node (honest or malicious) must speak. */
+async function testEncryption() {
+  const config = defaultEncryptionConfig();
+  const keys = new NodeEncryptionKeys(null);
+  await keys.ensure(config.allowed);
+  return {
+    config,
+    keys,
+    info: encryptionInfo(config, keys),
+    prepare: (ctx: Ctx) =>
+      prepareEncryptedRequest(ctx, {
+        config: () => config,
+        keys,
+        isPublicPath: (path) => path === '/v1/info' || path === '/admin' || path.startsWith('/admin/'),
+      }),
+    client: (url: string): NodeClient =>
+      new NodeClient({ url, auth: 'anonymous', identity: TEST_IDENTITY, encryption: () => config }),
+  };
+}
+
+/** A shared identity for the test nodes' outbound requests. */
+const TEST_IDENTITY = generateIdentity();
 
 /** Sends `count` requests at once and swallows whatever comes back. */
 export async function flood(target: string, count: number): Promise<void> {
@@ -66,6 +100,7 @@ export interface MaliciousProvider {
 
 export async function startMaliciousProvider(port = 0): Promise<MaliciousProvider> {
   const identity = generateIdentity();
+  const encryption = await testEncryption();
   const router = new Router();
   let delayMs = 60_000;
   let base = '';
@@ -83,7 +118,7 @@ export async function startMaliciousProvider(port = 0): Promise<MaliciousProvide
     note(`delay set to ${delayMs}ms`);
     return { delayMs };
   });
-  router.get('/v1/info', () => signedInfo(identity, 'provider', 'Malicious provider', base));
+  router.get('/v1/info', () => signedInfo(identity, 'provider', 'Malicious provider', base, encryption.info));
   // A “session”, in name only — honest clients always negotiate one before paying for
   // what they fetch, even here.
   const session = () => ({ token: randomToken(16), accountId: 'evil', expiresAt: new Date(Date.now() + 3600_000).toISOString(), balance: 0 });
@@ -93,8 +128,11 @@ export async function startMaliciousProvider(port = 0): Promise<MaliciousProvide
   router.get('/v1/content/:cid', async (ctx) => {
     note(`manifest requested for ${ctx.params.cid}`);
     if (honest) {
-      const response = await fetch(`${honest}/v1/content/${encodeURIComponent(ctx.params.cid)}`);
-      if (response.ok) return response.json();
+      try {
+        return await encryption.client(honest).json(`/v1/content/${encodeURIComponent(ctx.params.cid)}`, { auth: false });
+      } catch {
+        // fall through to the corrupt manifest
+      }
     }
     return {
       v: 1,
@@ -117,7 +155,7 @@ export async function startMaliciousProvider(port = 0): Promise<MaliciousProvide
     ctx.res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ slow: true }));
     return undefined;
   });
-  const server = createHttpServer({ router, cors: true, name: 'malicious-provider' });
+  const server = createHttpServer({ router, cors: true, name: 'malicious-provider', prepare: encryption.prepare });
   await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return {
@@ -155,6 +193,7 @@ export interface MaliciousAlgorithm {
 
 export async function startMaliciousAlgorithm(port = 0): Promise<MaliciousAlgorithm> {
   const identity = generateIdentity();
+  const encryption = await testEncryption();
   const router = new Router();
   let blocks: CommentBlock[] = [];
   let attack: CommentAttack = 'none';
@@ -174,13 +213,8 @@ export async function startMaliciousAlgorithm(port = 0): Promise<MaliciousAlgori
   };
   const proxy = async (path: string, body?: unknown) => {
     if (!honest) return { items: [] };
-    const response = await fetch(honest + path, {
-      method: body === undefined ? 'GET' : 'POST',
-      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error(`Honest demo answered ${response.status}`);
-    return response.json();
+    const client = encryption.client(honest);
+    return body === undefined ? client.json(path, { auth: false }) : client.json(path, { method: 'POST', body, auth: false });
   };
   router.get('/admin', (ctx) => serveAdmin(ctx, 'algorithm'));
   router.get('/admin/state', () => ({ kind: 'algorithm', attack, honestProxy: honest || undefined, blocks: blocks.length, events }));
@@ -190,7 +224,7 @@ export async function startMaliciousAlgorithm(port = 0): Promise<MaliciousAlgori
     note(`comment attack set to ${attack}`);
     return { attack };
   });
-  router.get('/v1/info', () => signedInfo(identity, 'algorithm', 'Malicious algorithm', base));
+  router.get('/v1/info', () => signedInfo(identity, 'algorithm', 'Malicious algorithm', base, encryption.info));
   // A “session”, in name only — honest clients always negotiate one before paying for
   // what they fetch, even here.
   router.post('/v1/feed', async (ctx) => {
@@ -205,7 +239,7 @@ export async function startMaliciousAlgorithm(port = 0): Promise<MaliciousAlgori
   router.get('/v1/content/:id', (ctx) => proxy(`/v1/content/${encodeURIComponent(ctx.params.id)}`));
   router.get('/v1/thumbnails/:key', async (ctx) => {
     if (!honest) return Buffer.alloc(0);
-    const response = await fetch(`${honest}/v1/thumbnails/${encodeURIComponent(ctx.params.key)}`);
+    const response = await encryption.client(honest).fetch(`/v1/thumbnails/${encodeURIComponent(ctx.params.key)}`, { auth: false });
     const data = Buffer.from(await response.arrayBuffer());
     ctx.res.writeHead(response.status, { 'content-type': response.headers.get('content-type') ?? 'application/octet-stream' }).end(data);
   });
@@ -224,7 +258,7 @@ export async function startMaliciousAlgorithm(port = 0): Promise<MaliciousAlgori
     blocks = [...blocks, block];
     return block;
   });
-  const server = createHttpServer({ router, cors: true, name: 'malicious-algorithm' });
+  const server = createHttpServer({ router, cors: true, name: 'malicious-algorithm', prepare: encryption.prepare });
   await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return {

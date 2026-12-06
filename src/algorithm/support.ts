@@ -85,7 +85,7 @@ export function topicMatch(topic: TopicRecord, phrase: string): number | null {
 /** Creator ids a client suggests for a group: trimmed, deduplicated, capped. */
 export function cleanIds(value: unknown, max = 200): string[] {
   if (!Array.isArray(value)) return [];
-  return [...new Set(value.map((item) => String(item ?? '').trim()).filter((id) => id && id.length <= 128))].slice(0, max);
+  return [...new Set(value.map((item) => String(item ?? '').trim()).filter((id) => id && id.length <= 5000))].slice(0, max);
 }
 /** Links a client suggests for a group, kept as plain https links. */
 export function cleanLinks(value: unknown, max = 8): string[] {
@@ -115,7 +115,7 @@ export function cleanAccounts(value: unknown, max = 16): CreatorAccount[] {
       platform,
       handle,
       url: typeof account.url === 'string' && /^https?:\/\//.test(account.url) ? account.url.slice(0, 2048) : undefined,
-      creator: typeof account.creator === 'string' ? account.creator.slice(0, 128) || undefined : undefined,
+      creator: typeof account.creator === 'string' ? account.creator.slice(0, 5000) || undefined : undefined,
       subscribers: Number.isFinite(account.subscribers) ? Math.max(0, Math.round(Number(account.subscribers))) : undefined,
     });
   }

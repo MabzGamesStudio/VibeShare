@@ -39,7 +39,7 @@ export interface ManifestMeta {
 }
 
 export interface ManifestCreator {
-  /** The creator's public key id (vk1…). */
+  /** The creator's public key id (vk2…, or a legacy vk1…). */
   id: string;
   name?: string;
   kind?: CreatorKind;

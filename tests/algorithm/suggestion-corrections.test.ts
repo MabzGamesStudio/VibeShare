@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { admin, clientFor, startAlgorithm } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 const THUMB = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')}`;
 
@@ -30,7 +31,7 @@ describe('correction suggestions', () => {
         const queued = await client.json<{ id: string; status: string }>('/v1/suggestions', { body: { id: 'yt:corrected', kind, value } });
         assert.equal(queued.status, 'pending', `${kind} waits for the operator`);
         await admin(node.url(), `/v1/admin/suggestions/${queued.id}/accept`, { method: 'POST' });
-        return (await (await fetch(`${node.url()}/v1/content/yt:corrected`)).json()) as CorrectedView;
+        return (await (await nodeFetch(node.url(), `/v1/content/yt:corrected`)).json()) as CorrectedView;
       };
 
       let view = await correct('title', 'Better title');

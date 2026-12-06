@@ -714,8 +714,8 @@ export class ClientCore {
   }
 
   /** Replaces the identity (restoring a backup); sessions are re-opened with the new keys. */
-  restoreIdentity(seed: Uint8Array): { id: string } {
-    return this.profiles.restoreIdentity(seed);
+  restoreIdentity(seed: Uint8Array, algorithm?: 'ed25519' | 'ml-dsa-87'): { id: string } {
+    return this.profiles.restoreIdentity(seed, algorithm);
   }
 
   /**

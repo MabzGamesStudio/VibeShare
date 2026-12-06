@@ -55,7 +55,7 @@ describe('the web client backend', async () => {
 
   it('starts with the nodes and share address of config.json', async () => {
     const state = await api<ClientState>('/api/state');
-    assert.match(state.identity.id, /^vk1/);
+    assert.match(state.identity.id, /^vk2/);
     assert.match(state.version, /\(web\)$/);
     assert.deepEqual(
       state.nodes.map((node) => [node.type, node.name, node.status.online]),

@@ -37,6 +37,7 @@ export class Profiles {
       throw badRequest((error as Error).message);
     }
     this.core.store.data.data.settings = next;
+    this.core.nodes.refreshEncryption();
     this.core.store.changed();
     this.core.options.onSettings?.(current, next);
     this.core.scheduleBloomJob();
@@ -58,6 +59,7 @@ export class Profiles {
       name: this.core.settings.profile.name || 'Main',
       access: { mode: 'public' },
       identitySeed: encodeProfileSeed(this.core.store.identity.seed),
+      identityAlgorithm: this.core.store.identity.algorithm,
       nodes: data.nodes,
       settings: data.settings,
       subscriptions: data.subscriptions,
@@ -79,6 +81,7 @@ export class Profiles {
     const payload: ProfilePayload = {
       name: record.name,
       identitySeed: encodeProfileSeed(this.core.store.identity.seed),
+      identityAlgorithm: this.core.store.identity.algorithm,
       nodes: data.nodes,
       settings: data.settings,
       subscriptions: data.subscriptions,
@@ -124,6 +127,7 @@ export class Profiles {
     return {
       name: record.name,
       identitySeed: record.identitySeed,
+      identityAlgorithm: record.identityAlgorithm,
       nodes: record.nodes,
       settings: record.settings,
       subscriptions: record.subscriptions,
@@ -141,6 +145,7 @@ export class Profiles {
     const data = this.core.store.data.data;
     record.name = payload.name;
     record.identitySeed = payload.identitySeed;
+    record.identityAlgorithm = payload.identityAlgorithm ?? 'ed25519';
     record.nodes = payload.nodes;
     record.settings = payload.settings;
     record.subscriptions = payload.subscriptions;
@@ -160,8 +165,10 @@ export class Profiles {
     data.toasts = payload.toasts ?? [];
     data.blooms = payload.blooms ?? {};
     data.activeProfile = record.id;
+    this.core.nodes.refreshEncryption();
     this.core.blooms.reloaded();
-    this.core.store.replaceIdentity(decodeProfileSeed(payload.identitySeed));
+    this.core.store.replaceIdentity(decodeProfileSeed(payload.identitySeed), record.identityAlgorithm);
+    this.core.nodes.resetSessions();
     this.core.store.changed();
     this.core.options.onSettings?.(previousSettings, data.settings);
     void Promise.all(this.core.nodes.list().map((entry) => this.core.nodes.refreshBalance(entry)));
@@ -190,6 +197,7 @@ export class Profiles {
       {
         name: record.name,
         identitySeed: encodeProfileSeed(this.core.store.identity.seed),
+        identityAlgorithm: this.core.store.identity.algorithm,
         nodes: data.nodes,
         settings: data.settings,
         subscriptions: data.subscriptions,
@@ -261,6 +269,7 @@ export class Profiles {
     const payload: ProfilePayload = {
       name,
       identitySeed: encodeProfileSeed(newProfileSeed()),
+      identityAlgorithm: this.core.store.identity.algorithm,
       nodes: [],
       settings: defaultSettings(),
       subscriptions: [],
@@ -284,6 +293,7 @@ export class Profiles {
         hidden: true,
         sealed: await sealProfile(payload, key),
         identitySeed: '',
+        identityAlgorithm: payload.identityAlgorithm,
         nodes: [],
         settings: defaultSettings(),
         subscriptions: [],
@@ -402,6 +412,7 @@ export class Profiles {
         const fresh: ProfilePayload = {
           name: freshSettings.profile.name || 'Main',
           identitySeed: encodeProfileSeed(newProfileSeed()),
+          identityAlgorithm: this.core.store.identity.algorithm,
           nodes: [],
           settings: freshSettings,
           subscriptions: [],
@@ -429,8 +440,8 @@ export class Profiles {
     return this.profileSummaries();
   }
   /** Replaces the identity (restoring a backup); sessions are re-opened with the new keys. */
-  restoreIdentity(seed: Uint8Array): { id: string } {
-    this.core.store.replaceIdentity(seed);
+  restoreIdentity(seed: Uint8Array, algorithm?: 'ed25519' | 'ml-dsa-87'): { id: string } {
+    this.core.store.replaceIdentity(seed, algorithm);
     this.core.nodes.resetSessions();
     void Promise.all(this.core.nodes.list().map((entry) => this.core.nodes.refreshBalance(entry)));
     return { id: this.core.store.identity.id };

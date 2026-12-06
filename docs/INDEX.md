@@ -10,6 +10,7 @@ the overview; pick the guide that matches what you are doing.
 | [CLIENT.md](CLIENT.md) | The client app: pages, watch, publish, earning credits, settings, profiles, privacy features, the web and iOS builds | Users |
 | [NODES.md](NODES.md) | Running provider and algorithm nodes: configuration, the admin console, storage, tiers, peering, payments, crawling | Node operators |
 | [OPERATORS.md](OPERATORS.md) | The operator's reference: every configuration key, Tor, payment methods, storage backends and the storage service in detail, the crawler and platform APIs, the security checklist | Node operators, deep dives |
+| [ENCRYPTION.md](ENCRYPTION.md) | Identity keys (ML-DSA-87), request/data verification, token lifetimes and refresh, encryption schemes, YouTube API listing lifetime | Users, operators, implementers |
 | [PROTOCOL.md](PROTOCOL.md) | The wire protocol: identifiers, node info, accounts, credits, every route of every node type and the client daemon, as tables | Client/node implementers |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The codebase: module map, import graph, the browser/Node boundary, where each kind of change goes, a navigation guide for AI assistants | Contributors |
 | [EXTENDING.md](EXTENDING.md) | Every extension point with a worked example: ranking modules, storage backends, payment methods, crawler adapters, hosting platforms, page presets, moderation | Contributors, tinkerers |

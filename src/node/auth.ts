@@ -86,7 +86,7 @@ export class Auth {
   async session(ctx: Ctx): Promise<SessionResponse> {
     const body = await readJson<{ key?: string; ts?: number; sig?: string; pow?: string }>(ctx.req);
     const key = String(body.key ?? '');
-    if (!isKeyId(key)) throw badRequest('key must be a vk1… public key id');
+    if (!isKeyId(key)) throw badRequest('key must be a vk2… (or legacy vk1…) public key id');
     const ts = this.checkFresh(body.ts);
     const sig = String(body.sig ?? '');
     if (!verifySignature(key, sessionSigningPayload(this.nodeId(), ts), sig)) throw unauthorized('Bad signature');

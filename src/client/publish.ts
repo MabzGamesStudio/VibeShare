@@ -39,7 +39,7 @@ export class Publishing {
       throw badRequest('Not a URL');
     }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') throw badRequest('Only http(s) URLs can be pulled');
-    const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(300_000) });
+    const response = await this.core.nodes.fetchExternal(url.toString(), 300_000);
     if (!response.ok) throw badRequest(`The URL answered ${response.status}`);
     const mime = (response.headers.get('content-type') ?? '').split(';')[0].trim() || 'application/octet-stream';
     const name = (decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() ?? '') || 'file').slice(0, 255);
@@ -62,7 +62,7 @@ export class Publishing {
   async fetchContentLink(url: string, cid: string): Promise<{ ok: boolean; size: number; error?: string }> {
     let data: Uint8Array;
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+      const response = await this.core.nodes.fetchExternal(url, 30_000);
       if (!response.ok) return { ok: false, size: 0, error: `The link answered ${response.status}` };
       data = new Uint8Array(await response.arrayBuffer());
     } catch {

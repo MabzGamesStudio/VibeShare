@@ -39,10 +39,21 @@ export function registerAdminRoutes(node: AlgorithmNode): void {
     });
     router.put('/v1/admin/content', async (ctx) => {
       admin(ctx);
-      const body = await readJson<Partial<Entry> & { id: string; thumbnail?: string | boolean }>(ctx.req, 512 * 1024);
-      const { thumbnail, ...rest } = body;
+      const body = await readJson<Partial<Entry> & { id: string; previousId?: string; thumbnail?: string | boolean }>(
+        ctx.req,
+        512 * 1024
+      );
+      const { thumbnail, previousId, ...rest } = body;
       // Whatever the operator touches is theirs: the crawler will not change it again.
-      const entry = node.registry.upsert({ ...rest, origin: rest.origin ?? 'operator' });
+      // `previousId` is the identity the editor loaded; a different id renames the
+      // listing (its votes, lifetime and metadata move with it).
+      let entry: Entry;
+      if (previousId && previousId !== rest.id) {
+        entry = node.registry.rekey(previousId, rest.id);
+        entry = node.registry.upsert({ ...rest, id: entry.id, origin: 'operator' });
+      } else {
+        entry = node.registry.upsert({ ...rest, origin: 'operator' });
+      }
       if (typeof thumbnail === 'string') node.registry.setThumbnail(entry.id, thumbnail);
       else node.cacheThumbnail(entry);
       node.traces.trace('basic', 'algorithm.admin', 'function:saveContent', {

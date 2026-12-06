@@ -293,6 +293,8 @@ export interface PaymentsData {
 export interface ClaimResult {
   credited: number;
   balance: number;
+  /** Ledger version of the balance (earned + spent), so clients can order updates. */
+  version?: number;
   invoice?: Invoice;
 }
 
@@ -445,7 +447,7 @@ export abstract class ExactAmountMethod<C extends EvmConfig | BitcoinConfig | So
 
   async claim(account: Account, body: Record<string, unknown>): Promise<ClaimResult> {
     const invoice = this.ownInvoice(account, body.invoiceId);
-    if (invoice.status === 'paid') return { credited: 0, balance: account.balance, invoice };
+    if (invoice.status === 'paid') return { credited: 0, balance: account.balance, version: account.earned + account.spent, invoice };
     const tx = String(body.txHash ?? body.txid ?? body.signature ?? '').trim();
     if (!tx) throw badRequest('txHash is required');
     const key = `${this.config.type}:${tx.toLowerCase()}`;

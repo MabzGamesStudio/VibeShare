@@ -57,6 +57,12 @@ export interface Entry {
   thumbnail?: boolean;
   providers: string[];
   publishedAt: string;
+  /**
+   * When this listing is deleted unless refreshed. Undefined = indefinite.
+   * YouTube API data gets 30 days (YouTube API Services Developer Policies,
+   * section III.E.4); other listings are indefinite unless the operator sets one.
+   */
+  expiresAt?: string;
   addedAt: string;
   updatedAt: string;
   likes: number;
@@ -110,6 +116,19 @@ export type EntryInput = Partial<Omit<Entry, 'id' | 'likes' | 'dislikes' | 'adde
   /** Legacy input alias: platform tags, folded into topics (tags are redundant of topics). */
   tags?: string[];
 };
+
+/** How long non-authorized YouTube API data may be kept (30 calendar days). */
+export const API_DATA_LIFETIME_DAYS = 30;
+
+function expiryFromNow(days: number): string {
+  return new Date(Date.now() + days * 86_400_000).toISOString();
+}
+
+function validExpiry(value: string): string {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) throw badRequest('expiresAt must be an ISO date');
+  return new Date(time).toISOString();
+}
 
 /** The free-form content data of an entry: short string pairs, bounded in count. */
 export function cleanData(value: unknown): Record<string, string> | undefined {
@@ -224,6 +243,7 @@ export class Registry {
   }
 
   get(id: string): Entry | undefined {
+    this.sweepExpired();
     return this.store.data.entries[baseId(id)];
   }
 
@@ -250,7 +270,35 @@ export class Registry {
     );
   }
 
+  /** Every entry, including expired ones (for administrative views). */
+  allIncludingExpired(): Entry[] {
+    return Object.values(this.store.data.entries);
+  }
+
+  /** Deletes listings whose lifetime elapsed. YouTube API data must not be kept. */
+  sweepExpired(now = Date.now()): number {
+    let removed = 0;
+    for (const [id, entry] of Object.entries(this.store.data.entries)) {
+      if (!entry.expiresAt || Date.parse(entry.expiresAt) > now) continue;
+      delete this.store.data.entries[id];
+      const thumb = this.thumbKey(id);
+      this.thumbs.delete(thumb);
+      if (this.thumbDir) rmSync(join(this.thumbDir, thumb), { force: true });
+      removed++;
+    }
+    if (removed) {
+      this.changed();
+      this.traces?.trace('basic', 'algorithm.registry', 'function:expire', {
+        message: `${removed} listing${removed === 1 ? '' : 's'} expired`,
+        data: { removed },
+      });
+    }
+    return removed;
+  }
+
+  /** Every live entry. Expired ones are removed first. */
   all(): Entry[] {
+    this.sweepExpired();
     return Object.values(this.store.data.entries);
   }
 
@@ -363,6 +411,7 @@ export class Registry {
 
   /** Lists or blocks content, keeping votes and creation time of an existing entry. */
   upsert(input: EntryInput): Entry {
+    this.sweepExpired();
     const { key, contentId, link } = identityOf(input);
     const parsed = input.id ? parseContentId(input.id) : null;
     const existing = this.store.data.entries[key];
@@ -399,6 +448,8 @@ export class Registry {
       thumbnail: input.thumbnail ?? existing?.thumbnail,
       providers: [...new Set([...(existing?.providers ?? []), ...(input.providers ?? [])])].slice(0, 16),
       publishedAt: input.publishedAt ?? existing?.publishedAt ?? now,
+      // An empty value clears the lifetime (indefinite); a missing one keeps it.
+      expiresAt: input.expiresAt !== undefined ? (input.expiresAt ? validExpiry(input.expiresAt) : undefined) : existing?.expiresAt,
       addedAt: existing?.addedAt ?? now,
       updatedAt: now,
       likes: existing?.likes ?? 0,
@@ -423,6 +474,59 @@ export class Registry {
         data: { id: entry.id.slice(0, 32), status: entry.status, created: !existing, reason: entry.reason?.slice(0, 80) },
       });
     }
+    return entry;
+  }
+
+  /**
+   * Moves a listing to a new content id/link, keeping its votes, lifetime and
+   * metadata. The old id becomes unknown; clients that saved it follow their
+   * own copy (the operator is changing the identity of the listing).
+   */
+  rekey(oldId: string, newId: string): Entry {
+    this.sweepExpired();
+    const oldKey = baseId(oldId);
+    const existing = this.store.data.entries[oldKey];
+    if (!existing) throw badRequest('No such entry');
+    const { key, contentId, link } = identityOf({ id: newId });
+    if (key !== oldKey && this.store.data.entries[key]) throw badRequest('An entry with that id already exists');
+    const parsed = parseContentId(newId);
+    const sources = [
+      ...new Set([
+        ...(parsed?.sources.map(formatSource) ?? []),
+        ...(parsed && !parsed.native && parsed.base !== key ? [parsed.base] : []),
+      ]),
+    ].filter((source) => source !== key);
+    const oldThumb = this.thumbKey(oldKey);
+    const newThumb = this.thumbKey(key);
+    if (oldThumb !== newThumb) {
+      const bytes = this.thumbs.get(oldThumb);
+      if (bytes) {
+        this.thumbs.set(newThumb, bytes);
+        this.thumbs.delete(oldThumb);
+      }
+      if (this.thumbDir) {
+        const from = join(this.thumbDir, oldThumb);
+        if (existsSync(from)) {
+          writeFileSync(join(this.thumbDir, newThumb), readFileSync(from));
+          rmSync(from, { force: true });
+        }
+      }
+    }
+    const entry: Entry = {
+      ...existing,
+      id: key,
+      contentId: contentId ?? existing.contentId,
+      link: link ?? existing.link,
+      sources,
+      updatedAt: new Date().toISOString(),
+    };
+    delete this.store.data.entries[oldKey];
+    this.store.data.entries[key] = entry;
+    this.changed();
+    this.traces?.trace('basic', 'algorithm.registry', 'function:rekey', {
+      message: `${oldKey.slice(0, 24)} → ${key.slice(0, 24)}`,
+      data: { from: oldKey.slice(0, 32), to: key.slice(0, 32) },
+    });
     return entry;
   }
 
@@ -451,7 +555,7 @@ export class Registry {
    * the operator's console saves the whole record and may replace them (`replaceKeys`).
    */
   upsertCreator(input: Partial<CreatorRecord> & { id: string }, options?: { replaceKeys?: boolean }): CreatorRecord {
-    if (!input.id || input.id.length > 128) throw badRequest('A creator needs an id');
+    if (!input.id || input.id.length > 5000) throw badRequest('A creator needs an id');
     const existing = this.store.data.creators[input.id];
     const kind = (input.kind ?? existing?.kind ?? 'unknown') as CreatorKind;
     if (!CREATOR_KINDS.includes(kind)) throw badRequest(`Unknown creator kind ${kind}`);
@@ -701,7 +805,9 @@ export class Registry {
       decision('invalid');
       return 'invalid';
     }
+    this.sweepExpired();
     const now = new Date().toISOString();
+    const apiExpiry = item.apiData ? expiryFromNow(API_DATA_LIFETIME_DAYS) : undefined;
     const existing = this.store.data.entries[parsed.base];
     if (existing) {
       if (existing.origin === 'crawler') {
@@ -710,6 +816,8 @@ export class Registry {
         existing.pageUrl = item.pageUrl ?? existing.pageUrl;
         if (item.stats) existing.platformStats = { ...existing.platformStats, ...(item.stats as Record<string, number>) };
         if (item.rating === 'nsfw') existing.rating = 'nsfw';
+        // Re-fetching from the API is the refresh the YouTube policy requires.
+        if (apiExpiry) existing.expiresAt = apiExpiry;
       } else {
         existing.thumbnailUrl ??= item.thumbnailUrl;
         existing.media ??= item.media;
@@ -748,6 +856,7 @@ export class Registry {
       creatorId: item.creator?.id,
       providers: [],
       publishedAt: item.publishedAt ?? now,
+      expiresAt: apiExpiry,
       addedAt: now,
       updatedAt: now,
       likes: 0,

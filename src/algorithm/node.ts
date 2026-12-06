@@ -5,8 +5,9 @@ import { isKeyId } from '../shared/crypto.js';
 // method of the node is kept here, delegating to the module that holds its logic.
 
 import { join } from 'node:path';
-import { type Account } from '../node/ledger.js';
+import { balanceHeaders, type Account } from '../node/ledger.js';
 import { type BaseConfig, BaseNode, DEFAULT_NODE_TOR, type NodeOptions } from '../node/node.js';
+import { defaultEncryptionConfig } from '../shared/encryption.js';
 import { defaultCryptoPaymentConfigs } from '../node/payments.js';
 import { type Ctx, HttpError, badRequest } from '../shared/node/http.js';
 import { log } from '../shared/node/log.js';
@@ -158,6 +159,7 @@ export function algorithmDefaults(): AlgorithmConfig {
     trustProxy: false,
     tor: { ...DEFAULT_NODE_TOR },
     transfers: { minSenderBalance: 1000 },
+    encryption: defaultEncryptionConfig(),
     signup: { grant: 100, powBits: 0, anonymous: true, perIpPerHour: 30 },
     payments: [{ id: 'voucher', type: 'voucher' }, ...defaultCryptoPaymentConfigs()],
     peers: [],
@@ -437,13 +439,13 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
     const account = this.auth.account(ctx);
     if (price <= 0) {
       // Clients learn their balance from the answer instead of asking for it.
-      if (account) ctx.res.setHeader('x-vs-balance', String(account.balance));
+      if (account) for (const [name, value] of Object.entries(balanceHeaders(account))) ctx.res.setHeader(name, value);
       return account;
     }
     if (!account) throw new HttpError(401, 'unauthorized', `This node charges ${price} credits for ${reason}`);
     const updated = this.ledger.debit(account.id, price, reason);
     ctx.res.setHeader('x-vs-charged', String(price));
-    ctx.res.setHeader('x-vs-balance', String(updated.balance));
+    for (const [name, value] of Object.entries(balanceHeaders(updated))) ctx.res.setHeader(name, value);
     return account;
   }
 
@@ -683,7 +685,7 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
   /**
    * A creator id is not an account id: the credits go to the account of the creator's
    * signing key (the key its manifests are signed with). Without a key the creator
-   * cannot receive credits yet — the caller tells the user to use a vk1… id instead.
+   * cannot receive credits yet — the caller tells the user to use a vk2… id instead.
    */
   protected override resolveCreatorAccount(creatorId: string): { id: string; name?: string } | null {
     const creator = this.registry.creator(creatorId);

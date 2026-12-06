@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { admin, clientFor, startAlgorithm, tempDir } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 describe('automatic acceptance', () => {
   it('queues everything when off and accepts it the moment it is on', async () => {
@@ -39,7 +40,7 @@ describe('automatic acceptance', () => {
       assert.equal(applied.status, 'accepted', 'a correction is accepted at once');
 
       // …and the correction went through the existing apply path onto the entry.
-      const view = (await (await fetch(`${node.url()}/v1/content/yt:auto01`)).json()) as { rating: string };
+      const view = (await (await nodeFetch(node.url(), `/v1/content/yt:auto01`)).json()) as { rating: string };
       assert.equal(view.rating, '13+', 'the correction was applied');
 
       // Turning it off puts the queueing back.

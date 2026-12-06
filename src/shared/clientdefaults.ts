@@ -6,6 +6,7 @@ import { BLOOM_EXPECTED_ITEMS, BLOOM_EXPECTED_MAX } from './bloom.js';
 import type { Preferences } from './protocol.js';
 import { baseLanguage } from './language.js';
 import { RATINGS, topicIdOf, type Rating } from './taxonomy.js';
+import { defaultEncryptionConfig, normalizeEncryptionConfig, validateEncryptionConfig, type EncryptionConfig } from './encryption.js';
 
 /** Where shared links point unless the user (or the web build) configures another hosted client. */
 export const DEFAULT_SHARE_BASE_URL = 'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/web';
@@ -117,6 +118,7 @@ export function defaultSettings(): Settings {
     historyMode: 'pages',
     debugLogs: false,
     tracing: defaultTraceSettings(),
+    encryption: defaultEncryptionConfig(),
     ipfsGateway: 'https://ipfs.io',
     profile: { name: '', kind: 'person' },
     storageService: { enabled: false, quotaGiB: 5, providers: [], perProvider: {} },
@@ -182,6 +184,7 @@ export function normalizeSettings(saved: Partial<Settings> | undefined, base: Se
     previewBloom: { ...base.previewBloom, ...saved?.previewBloom },
     searchBloom: { ...base.searchBloom, ...saved?.searchBloom },
     accountBloom: { ...base.accountBloom, ...saved?.accountBloom },
+    encryption: normalizeEncryptionConfig(saved?.encryption, base.encryption),
   };
   // The old default home page (a 2D canvas) is gone: the video page is the home page now.
   const goneHome = (page: { id: string; preset?: string }) => page.id === 'home' || page.preset === 'home';
@@ -433,6 +436,7 @@ export function applySettingsPatch(current: Settings, patch: Partial<Settings>):
     previewBloom: { ...current.previewBloom, ...(patch.previewBloom ?? {}) },
     searchBloom: { ...current.searchBloom, ...(patch.searchBloom ?? {}) },
     accountBloom: { ...current.accountBloom, ...(patch.accountBloom ?? {}) },
+    encryption: normalizeEncryptionConfig(patch.encryption, current.encryption),
     pages: patch.pages ?? current.pages,
   });
   if (!['off', 'onion', 'all'].includes(next.tor.mode)) throw new Error('Tor mode is off, onion or all');
@@ -450,6 +454,8 @@ export function applySettingsPatch(current: Settings, patch: Partial<Settings>):
   next.toastHistory = Boolean(next.toastHistory);
   next.logContributions = Boolean(next.logContributions);
   next.tracing = normalizeTraceSettings(next.tracing);
+  const encryptionProblem = validateEncryptionConfig(next.encryption);
+  if (encryptionProblem) throw new Error(encryptionProblem);
   next.toastIcon = next.toastIcon !== false;
   // Seen-content bloom filters: the size is one of 1, 10, 100, … bits; the preview filter
   // either hides what was previewed or only pushes it down among the other previews.

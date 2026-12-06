@@ -1,6 +1,6 @@
 // Parsing the "send credits to …" field. Browser-safe: no Node imports.
 //
-// A recipient is either a VibeShare key id (`vk1…`, the account id on every node) or a
+// A recipient is either a VibeShare key id (`vk2…`, the account id on every node) or a
 // creator id such as `yt:UCX6OQ3DkcsbYNE6H8uQQuVA`. People paste both in different shapes:
 // the raw id, a percent-encoded id (`youtube%3AUCX…`), or a link to a creator page. This
 // module turns all of them into one canonical form; resolving a creator id to the account
@@ -10,7 +10,7 @@ import { isKeyId } from './crypto.js';
 
 export interface CreditRecipient {
   kind: 'key' | 'creator';
-  /** The canonical id: a `vk1…` key or a creator id (`yt:…`, `name:…`). */
+  /** The canonical id: a `vk2…`/`vk1…` key or a creator id (`yt:…`, `name:…`). */
   id: string;
 }
 

@@ -35,7 +35,8 @@ bar (some tabs carry hover menus with further pages):
 | Tracing (the node's local trace log) | Payments |
 | Settings (hover: every settings group) | Tracing · Settings |
 
-*Settings* groups: **General**, **Logging and tracing** (both kinds), then
+*Settings* groups: **General**, **Encryption** (both kinds), **Logging and
+tracing**, then
 provider: *Prices and storage*, *Rewards*, *Content URLs*, *Storage service*;
 algorithm: *Ranking*, *Prices*, *Rewards*, *Policy and creators*, *Discovery*,
 *Peering*, *Seen-content filters*, *Comments*, *Console*. Everything lives in
@@ -59,6 +60,17 @@ port changes need a restart.
   Details: [OPERATORS.md](OPERATORS.md#payment-methods).
 - **Moderation** — bans, temporary bans and rate limits for accounts, IPs and
   peer nodes, synced with peers so one operator's ban reaches the network.
+- **Encryption** — *Settings → Encryption* picks the schemes a node accepts:
+  post-quantum ML-KEM-512/768/1024 (FIPS 203), NIST-allowed ML-KEM + ECDH
+  hybrids, and pre-shared-key suites, with AES-GCM/CBC/CTR, ChaCha20-Poly1305
+  and HKDF-SHA-2/SHA-3 variations. RSA, pure ECDH and plaintext are not offered
+  (NIST IR 8547 deprecates classical public-key crypto after 2030; the
+  Anthropic/OpenAI statement of December 2026 supports moving to post-quantum
+  standards). The defaults are the NIST-recommended ML-KEM-768/1024 suites with
+  256-bit ciphers, and encryption is always required. The node generates and
+  keeps its encryption key pairs in `encryption-keys.json` and publishes the
+  public keys with its allowed list in the signed `/v1/info`. Peers and clients
+  only connect when they share one of these schemes.
 - **Tor onion services** — with Tor running (and its `ControlPort` on),
   `--onion` publishes the node at a `.onion` address that stays the same across
   restarts; clients with Tor reach it without a public address or open port.

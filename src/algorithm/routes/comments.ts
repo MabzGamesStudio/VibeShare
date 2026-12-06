@@ -535,6 +535,7 @@ export function commentProviderClient(node: AlgorithmNode, url: string): NodeCli
     auth: 'identity',
     identity: node.identity,
     transport: () => node.transport(url),
+    encryption: () => node.encryptionPolicy(),
   });
 }
 /** Sends a section's comment data to the content provider and keeps only headers here. */

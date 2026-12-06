@@ -8,6 +8,7 @@ import { generateIdentity, signData } from '../../src/shared/crypto.js';
 import { BloomFilter } from '../../src/shared/bloom.js';
 import { claimSigningPayload, type ContentItem, type LookupResult, type Page } from '../../src/shared/protocol.js';
 import { ADMIN, admin, clientFor, startAlgorithm, tempDir, waitFor } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 const HOUR = 3600_000;
 const ago = (hours: number) => new Date(Date.now() - hours * HOUR).toISOString();
@@ -141,7 +142,7 @@ describe('algorithm node', async () => {
     assert.equal(item.creator?.id, creator.id);
     assert.equal(item.creator?.name, 'Ada');
     assert.ok(item.thumbnail);
-    const thumb = await fetch(url + item.thumbnail);
+    const thumb = await nodeFetch(url, item.thumbnail);
     assert.equal(thumb.headers.get('content-type'), 'image/png');
     // the subscription feed returns the creator's newest content
     const latest = await client.json<Page<ContentItem>>('/v1/creators/latest', { body: { creators: [creator.id] } });
@@ -283,7 +284,7 @@ describe('preview images are kept on the algorithm node', async () => {
     });
     const item = node.registry.view(entry);
     assert.match(item.thumbnail!, /^\/v1\/thumbnails\//);
-    const served = await fetch(node.url() + item.thumbnail!);
+    const served = await nodeFetch(node.url(), item.thumbnail!);
     assert.equal(served.headers.get('content-type'), 'image/png');
     assert.deepEqual(Buffer.from(await served.arrayBuffer()), png);
   });

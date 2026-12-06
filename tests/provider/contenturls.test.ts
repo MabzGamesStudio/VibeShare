@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { after, describe, it } from 'node:test';
 import { bytesCid, bytesMatchCid, bytesMatchManifest, chunkIdOf, contentIdOf, type Manifest } from '../../src/shared/content.js';
 import { clientFor, randomBytesOf, startClient, startProvider, tempDir } from '../helpers.js';
+import { nodeFetch } from '../helpers.js';
 
 describe('downloadable content copies (URLs and base URLs)', async () => {
   // The client's own endpoint serving downloadable copies, at a single URL and at a base.
@@ -52,11 +53,11 @@ describe('downloadable content copies (URLs and base URLs)', async () => {
     assert.equal(after, before + 5, 'credited for the download');
 
     // The kept copy is served back.
-    const bytes = Buffer.from(await (await fetch(`${url}/v1/downloads/${cid}`)).arrayBuffer());
+    const bytes = Buffer.from(await (await nodeFetch(url, `/v1/downloads/${cid}`)).arrayBuffer());
     assert.ok(bytes.equals(data));
 
     // And offered first when the node is asked for the cid: the kept copy lives here now.
-    const answer = await fetch(`${url}/v1/content/${cid}`);
+    const answer = await nodeFetch(url, `/v1/content/${cid}`);
     const body = (await answer.json()) as { missing?: boolean; links?: { cid: string; url: string }[] };
     assert.equal(body.missing, true);
     assert.equal(body.links?.[0]?.url, `${url}/v1/downloads/${cid}`, 'the node’s own kept copy is the first link');
@@ -71,7 +72,7 @@ describe('downloadable content copies (URLs and base URLs)', async () => {
     await client.json('/v1/content-urls', { body: { baseUrl: `${origin}/base` } });
 
     // Feature 8: this node does not hold the cid, so it sends the link instead.
-    const answer = await fetch(`${url}/v1/content/${cid}`);
+    const answer = await nodeFetch(url, `/v1/content/${cid}`);
     assert.equal(answer.status, 200);
     const body = (await answer.json()) as { missing?: boolean; links?: { cid: string; url: string }[] };
     assert.equal(body.missing, true);

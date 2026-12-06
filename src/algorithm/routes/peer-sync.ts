@@ -76,6 +76,7 @@ export function syncEntries(node: AlgorithmNode): { key: string; record: PeerCat
         creatorId: entry.creatorId,
         providers: entry.providers.length ? entry.providers : undefined,
         publishedAt: entry.publishedAt,
+        expiresAt: entry.expiresAt,
         pageUrl: entry.pageUrl,
         thumbnailUrl: entry.thumbnailUrl,
         media: entry.media,
@@ -328,7 +329,7 @@ export function importPeerTopic(node: AlgorithmNode, raw: PeerTopicRecord): void
  */
 export function importPeerCreator(node: AlgorithmNode, raw: PeerCreatorRecord, group: boolean): void {
   const id = String(raw?.id ?? '').trim();
-  if (!id || id.length > 128) throw badRequest('a creator needs an id of at most 128 characters');
+  if (!id || id.length > 5000) throw badRequest('a creator needs an id of at most 5000 characters');
   const kind = String(raw?.kind ?? '') as CreatorKind;
   if (!CREATOR_KINDS.includes(kind)) throw badRequest('unknown creator kind');
   if (group !== (kind === 'group')) throw badRequest(group ? 'a group record needs kind group' : 'a creator record is not a group');
@@ -374,9 +375,10 @@ export function importPeerEntry(node: AlgorithmNode, raw: PeerCatalogEntry): voi
     language: raw.language === undefined ? undefined : String(raw.language).slice(0, 35) || undefined,
     durationSeconds: Number.isFinite(raw.durationSeconds) ? Math.max(0, Math.round(Number(raw.durationSeconds))) : undefined,
     gallery: cleanMediaList(raw.gallery),
-    creatorId: raw.creatorId === undefined ? undefined : String(raw.creatorId).slice(0, 128) || undefined,
+    creatorId: raw.creatorId === undefined ? undefined : String(raw.creatorId).slice(0, 5000) || undefined,
     providers: asArray<string>(raw.providers, 16).map(String).filter((provider) => parseNodeRef(provider)),
     publishedAt: raw.publishedAt ? String(raw.publishedAt).slice(0, 40) : undefined,
+    expiresAt: raw.expiresAt ? String(raw.expiresAt).slice(0, 40) : undefined,
     pageUrl: raw.pageUrl === undefined ? undefined : String(raw.pageUrl).slice(0, 2048) || undefined,
     // Thumbnails are images and do not travel in a catalog; a remote URL does.
     thumbnailUrl: raw.thumbnailUrl === undefined ? undefined : String(raw.thumbnailUrl).slice(0, 2048) || undefined,

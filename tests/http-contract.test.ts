@@ -6,6 +6,7 @@ import { after, describe, it } from 'node:test';
 import { clientRoutes } from '../src/client/api.js';
 import { API_VERSION } from '../src/shared/api-version.js';
 import { randomBytesOf, startClient, startProvider, tempDir } from './helpers.js';
+import { nodeFetch } from './helpers.js';
 
 describe('http caching of content-addressed reads', async () => {
   const provider = await startProvider({ pricing: { perMiB: 0 } });
@@ -16,34 +17,34 @@ describe('http caching of content-addressed reads', async () => {
   it('tags manifests and chunks with their id and answers 304 to revalidations', async () => {
     const { cid, manifest } = await provider.importBuffer(randomBytesOf(2048, 3), { name: 'cache.bin' });
 
-    // The manifest: the content id is its strong validator, and free reads may sit in
-    // shared caches.
-    const first = await fetch(`${provider.url()}/v1/content/${cid}`);
+    // The manifest: the content id is its strong validator. The body itself is
+    // encrypted per request, so the reply is not cacheable.
+    const first = await nodeFetch(provider.url(), `/v1/content/${cid}`);
     assert.equal(first.status, 200);
     assert.equal(first.headers.get('etag'), `"${cid}"`);
-    assert.equal(first.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(first.headers.get('cache-control'), 'no-store');
     const body = (await first.json()) as { name: string };
     assert.equal(body.name, 'cache.bin');
 
     // A revalidation gets 304 with no body instead of the manifest again.
-    const again = await fetch(`${provider.url()}/v1/content/${cid}`, { headers: { 'if-none-match': `"${cid}"` } });
+    const again = await nodeFetch(provider.url(), `/v1/content/${cid}`, { headers: { 'if-none-match': `"${cid}"` } });
     assert.equal(again.status, 304);
     assert.equal(again.headers.get('etag'), `"${cid}"`);
     assert.equal(await again.text(), '');
 
     // A stale validator still gets the whole body.
-    const stale = await fetch(`${provider.url()}/v1/content/${cid}`, { headers: { 'if-none-match': '"something-else"' } });
+    const stale = await nodeFetch(provider.url(), `/v1/content/${cid}`, { headers: { 'if-none-match': '"something-else"' } });
     assert.equal(stale.status, 200);
     await stale.arrayBuffer();
 
     // Chunks are content-addressed the same way.
     const chunkId = manifest.chunks[0].id;
-    const chunk = await fetch(`${provider.url()}/v1/chunks/${chunkId}`);
+    const chunk = await nodeFetch(provider.url(), `/v1/chunks/${chunkId}`);
     assert.equal(chunk.status, 200);
     assert.equal(chunk.headers.get('etag'), `"${chunkId}"`);
-    assert.equal(chunk.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(chunk.headers.get('cache-control'), 'no-store');
     await chunk.arrayBuffer();
-    const chunkAgain = await fetch(`${provider.url()}/v1/chunks/${chunkId}`, { headers: { 'if-none-match': `"${chunkId}"` } });
+    const chunkAgain = await nodeFetch(provider.url(), `/v1/chunks/${chunkId}`, { headers: { 'if-none-match': `"${chunkId}"` } });
     assert.equal(chunkAgain.status, 304);
     assert.equal(await chunkAgain.text(), '');
   });

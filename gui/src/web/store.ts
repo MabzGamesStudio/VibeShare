@@ -6,7 +6,7 @@ import type { StoredReceipt } from '../../../src/client/receipts';
 import {
   emptyClientData,
   formatSeed,
-  parseSeed,
+  parseSeedInfo,
   type ChunkStore,
   type ClientData,
   type ClientStoreLike,
@@ -101,21 +101,26 @@ export class WebStore implements ClientStoreLike {
   ) {}
 
   static async open(kv: KeyValue): Promise<WebStore> {
-    const saved = await kv.get<{ seed: string }>('identity');
+    const saved = await kv.get<{ seed: string; algorithm?: 'ed25519' | 'ml-dsa-87' }>('identity');
     let identity: Identity;
-    if (saved?.seed) identity = identityFromSeed(parseSeed(saved.seed));
-    else {
+    if (saved?.seed) {
+      const parsed = parseSeedInfo(saved.seed);
+      identity = identityFromSeed(parsed.seed, saved.algorithm ?? parsed.algorithm);
+    } else {
       identity = generateIdentity();
-      await kv.set('identity', { seed: formatSeed(identity.seed), id: identity.id });
+      await kv.set('identity', { seed: formatSeed(identity.seed, identity.algorithm), id: identity.id, algorithm: identity.algorithm });
     }
     const client = (await kv.get<ClientData>('client')) ?? null;
     const data = { ...emptyClientData(), ...client };
     data.settings = normalizeSettings(data.settings);
+    const doc = new SavedDoc(kv, 'client', data);
+    // Persist defaults (including the generated pre-shared key) on first run.
+    doc.changed();
     const accounts = (await kv.get<{ accounts: Record<string, StoredAccount> }>('accounts')) ?? { accounts: {} };
     const receipts = (await kv.get<{ receipts: StoredReceipt[] }>('receipts')) ?? { receipts: [] };
     return new WebStore(
       kv,
-      new SavedDoc(kv, 'client', data),
+      doc,
       new SavedDoc(kv, 'accounts', accounts),
       new SavedDoc(kv, 'receipts', receipts),
       identity,
@@ -127,9 +132,13 @@ export class WebStore implements ClientStoreLike {
     this.data.changed();
   }
 
-  replaceIdentity(seed: Uint8Array): Identity {
-    this.identity = identityFromSeed(seed);
-    void this.kv.set('identity', { seed: formatSeed(this.identity.seed), id: this.identity.id });
+  replaceIdentity(seed: Uint8Array, algorithm?: 'ed25519' | 'ml-dsa-87'): Identity {
+    this.identity = identityFromSeed(seed, algorithm ?? this.identity.algorithm);
+    void this.kv.set('identity', {
+      seed: formatSeed(this.identity.seed, this.identity.algorithm),
+      id: this.identity.id,
+      algorithm: this.identity.algorithm,
+    });
     return this.identity;
   }
 

@@ -1,4 +1,13 @@
 import { derivePseudonym, randomHex, signData, solveProofOfWork, verifySignature, type Identity } from './crypto.js';
+import {
+  commonEncryptionSchemes,
+  createRequestCipher,
+  defaultEncryptionConfig,
+  EncryptionError,
+  selectEncryptionScheme,
+  type EncryptionChoice,
+  type EncryptionPolicy,
+} from './encryption.js';
 import { canonicalJson } from './encoding.js';
 import { request as send, RemoteError, type RequestOptions, type Transport } from './remote.js';
 import type { NodeType } from './noderef.js';
@@ -21,6 +30,20 @@ import {
 export class ProtocolMismatchError extends RemoteError {
   constructor(readonly verdict: ProtocolVerdict) {
     super(0, 'protocol_incompatible', verdict.message ?? 'Incompatible protocol versions', verdict);
+  }
+}
+
+/**
+ * The two sides have no encryption scheme in common (or one of them refuses
+ * plaintext). Nodes only communicate when they share an allowed scheme.
+ */
+export class EncryptionMismatchError extends RemoteError {
+  constructor(
+    message: string,
+    readonly localSchemes: string[],
+    readonly remoteSchemes: string[]
+  ) {
+    super(0, 'encryption_mismatch', message, { localSchemes, remoteSchemes });
   }
 }
 
@@ -57,6 +80,11 @@ export interface NodeClientOptions {
   timeoutMs?: number;
   /** How requests are sent, asked before each one (settings can change): Tor, or plain fetch when undefined. */
   transport?: () => Transport | undefined;
+  /**
+   * The encryption schemes this client allows, asked before each request so a
+   * settings change applies at once. Undefined = the built-in defaults.
+   */
+  encryption?: () => EncryptionPolicy | undefined;
 }
 
 export interface RequestResult {
@@ -65,12 +93,20 @@ export interface RequestResult {
   latencyMs?: number;
   error?: string;
   balance?: number;
+  /** The ledger version (earned + spent) of that balance, when the node sends it. */
+  balanceVersion?: number;
 }
 
 function balanceOf(response: Response): number | undefined {
   const header = response.headers.get('x-vs-balance');
   const value = header === null ? NaN : Number(header);
   return Number.isFinite(value) ? value : undefined;
+}
+
+function balanceVersionOf(response: Response): number | undefined {
+  const header = response.headers.get('x-vs-balance-version');
+  const value = header === null ? NaN : Number(header);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 export function verifySignedInfo(signed: SignedInfo): boolean {
@@ -83,6 +119,7 @@ export class NodeClient {
   info: NodeInfo | null = null;
   private session: { token: string; expires: number } | null = null;
   private pending: Promise<string> | null = null;
+  private negotiated: EncryptionChoice | null | undefined;
 
   constructor(public options: NodeClientOptions) {}
 
@@ -90,12 +127,83 @@ export class NodeClient {
     return this.options.url;
   }
 
-  private request(url: string, options: RequestOptions = {}): Promise<Response> {
+  /** The scheme chosen for this node, once its info has been read. */
+  get encryptionScheme(): string | undefined {
+    return this.negotiated?.scheme.id;
+  }
+
+  private encryptionPolicy(): EncryptionPolicy {
+    return this.options.encryption?.() ?? defaultEncryptionConfig();
+  }
+
+  /**
+   * Picks the strongest scheme both sides allow. Undefined means a node from
+   * before encryption (plaintext, no header); null means no common scheme, which
+   * throws. A node that requires encryption never falls back to plaintext.
+   */
+  private negotiate(): EncryptionChoice | null | undefined {
+    const info = this.info;
+    if (!info) return undefined;
+    const policy = this.encryptionPolicy();
+    if (!info.encryption) {
+      // There is no plaintext fallback: a node that cannot negotiate one of our
+      // encrypted schemes cannot be used.
+      throw new EncryptionMismatchError(`Node ${info.name} does not support encrypted traffic`, policy.allowed, []);
+    }
+    const choice = selectEncryptionScheme(policy, info.encryption);
+    if (!choice) {
+      throw new EncryptionMismatchError(
+        `No encryption scheme shared with ${info.name}: this client allows ${policy.allowed.join(', ') || 'none'}; the node allows ${info.encryption.schemes.join(', ') || 'none'}`,
+        policy.allowed,
+        info.encryption.schemes
+      );
+    }
+    return choice;
+  }
+
+  private async request(url: string, options: RequestOptions = {}, skipEncryption = false): Promise<Response> {
+    // A caller that has not read the node info yet still gets an encrypted
+    // request: /v1/info is the one public endpoint, so negotiate first. Info
+    // cached before the node supported encryption is refreshed the same way.
+    if (!skipEncryption && !this.info?.encryption && new URL(url).pathname !== '/v1/info') await this.fetchInfo();
+    let cipher: Awaited<ReturnType<typeof createRequestCipher>> | undefined;
+    if (!skipEncryption && this.info) {
+      const choice = this.negotiate();
+      this.negotiated = choice;
+      if (choice) {
+        const policy = this.encryptionPolicy();
+        // A runtime can lack an algorithm the registry lists (X448 in a browser,
+        // for example). Try the shared schemes in preference order until one works.
+        const choices = commonEncryptionSchemes(policy, this.info.encryption);
+        let lastError: unknown;
+        for (const candidate of choices) {
+          try {
+            cipher = await createRequestCipher({
+              schemeId: candidate.scheme.id,
+              publicKeys: this.info.encryption?.keys,
+              preSharedKeys: policy.preSharedKeys,
+              remoteKeyIds: this.info.encryption?.keyIds,
+              keyId: candidate.keyId ?? policy.keyId,
+            });
+            this.negotiated = candidate;
+            break;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        if (!cipher) {
+          throw lastError instanceof Error
+            ? lastError
+            : new EncryptionError('unavailable', 'No shared encryption scheme is usable here');
+        }
+      }
+    }
     // Every request carries the protocol version this build speaks (v2): servers may
     // serve an older shape because of it; old servers simply ignore the header.
     return send(url, {
       ...options,
       headers: { 'x-vs-protocol': String(PROTOCOL_VERSION), ...options.headers },
+      cipher,
       transport: this.options.transport?.(),
     });
   }
@@ -106,7 +214,12 @@ export class NodeClient {
     const started = Date.now();
     try {
       const response = await send();
-      this.options.onResult?.({ reachable: true, latencyMs: Date.now() - started, balance: balanceOf(response) });
+      this.options.onResult?.({
+        reachable: true,
+        latencyMs: Date.now() - started,
+        balance: balanceOf(response),
+        balanceVersion: balanceVersionOf(response),
+      });
       return response;
     } catch (error) {
       const unreachable = !(error instanceof RemoteError) || error.status === 0;
@@ -118,7 +231,9 @@ export class NodeClient {
   }
 
   async fetchInfo(): Promise<NodeInfo> {
-    const response = await this.observed(() => this.request(`${this.url}/v1/info`, { timeoutMs: this.options.timeoutMs ?? 10000 }));
+    const response = await this.observed(() =>
+      this.request(`${this.url}/v1/info`, { timeoutMs: this.options.timeoutMs ?? 10000 }, true)
+    );
     const signed = (await response.json()) as SignedInfo;
     if (!verifySignedInfo(signed)) throw new RemoteError(0, 'bad_signature', 'The node info is not signed by its key');
     if (this.options.expectedId && signed.info.id !== this.options.expectedId) {
@@ -133,6 +248,9 @@ export class NodeClient {
     const verdict = negotiateProtocol(signed.info.protocol, signed.info.v);
     if (!verdict.ok) throw new ProtocolMismatchError(verdict);
     this.info = signed.info;
+    // Refuse a node with no scheme in common right away, rather than on the first
+    // account or content request.
+    this.negotiated = this.negotiate();
     return signed.info;
   }
 

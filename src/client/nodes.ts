@@ -1,9 +1,10 @@
 import type { AccountResponse, AuthMode, NodeEntry } from '../shared/clientapi.js';
 import { RemoteError, type Transport } from '../shared/remote.js';
 import { log } from '../shared/node/log.js';
-import { NodeClient, type RequestResult } from '../shared/nodeclient.js';
+import { EncryptionMismatchError, NodeClient, ProtocolMismatchError, type RequestResult } from '../shared/nodeclient.js';
 import { formatNodeRef, parseNodeRef, parseNodeRefs, type NodeType } from '../shared/noderef.js';
-import type { ProviderInfo, AlgorithmInfo } from '../shared/protocol.js';
+import type { ProviderInfo, AlgorithmInfo, NodeInfo } from '../shared/protocol.js';
+import { selectEncryptionScheme } from '../shared/encryption.js';
 import type { ClientStoreLike } from './model.js';
 import { NO_TRACES, type TraceLog } from './trace.js';
 import type { ClientCore } from './core.js';
@@ -20,6 +21,8 @@ export function errorText(error: unknown): string {
  */
 export class NodeManager {
   private clients = new Map<string, { auth: AuthMode; client: NodeClient }>();
+  /** Highest ledger version (earned + spent) applied per node. */
+  private balanceVersions = new Map<string, number>();
 
   private listeners = new Set<(nodes: NodeEntry[]) => void>();
   private announcing: ReturnType<typeof setTimeout> | null = null;
@@ -36,6 +39,16 @@ export class NodeManager {
    * (the GUI shows credits live this way). Returns the function that stops it.
    */
   subscribe(listener: (nodes: NodeEntry[]) => void): () => void {
+    // A burst of changes is announced once, on a short timer. A new listener has
+    // just been sent the current list by the caller, so a timer left over from
+    // before it connected would only deliver a stale duplicate: cancel it, and
+    // bring the listeners that were already here up to date instead.
+    if (this.announcing) {
+      clearTimeout(this.announcing);
+      this.announcing = null;
+      const nodes = this.list();
+      for (const existing of this.listeners) existing(nodes);
+    }
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
@@ -96,10 +109,30 @@ export class NodeManager {
       },
       onResult: (result) => this.observe(node.id, result),
       transport: () => this.transport?.({ url: node.url, onion: node.info?.onion }),
+      encryption: () => this.store.data.data.settings.encryption,
     });
     if (node.info) client.info = node.info;
     this.clients.set(node.id, { auth: node.auth, client });
     return client;
+  }
+
+  /** The strongest scheme this client and the node both allow. */
+  private encryptionFor(info: NodeInfo): string | undefined {
+    return selectEncryptionScheme(this.store.data.data.settings.encryption, info.encryption)?.scheme.id;
+  }
+
+  /** Recomputes the negotiated scheme shown for every node after a settings change. */
+  refreshEncryption(): void {
+    let changed = false;
+    for (const node of this.nodes) {
+      if (!node.info) continue;
+      const scheme = this.encryptionFor(node.info);
+      if (node.encryption !== scheme) {
+        node.encryption = scheme;
+        changed = true;
+      }
+    }
+    if (changed) this.changed();
   }
 
   /**
@@ -118,16 +151,64 @@ export class NodeManager {
       material = node.status.online !== false;
       node.status = { online: false, checkedAt, error: result.error };
     }
-    if (result.balance !== undefined && result.balance !== node.balance) {
-      node.balance = result.balance;
-      material = true;
-    }
+    if (this.applyBalance(id, result.balance, result.balanceVersion)) material = true;
     if (material) this.changed();
+  }
+
+  /**
+   * Applies a balance when its ledger version (earned + spent) is at least as new
+   * as the last one applied. Requests finish out of order; the version is what
+   * makes an old answer recognisable instead of the order it happened to arrive in.
+   */
+  private applyBalance(id: string, balance: number | undefined, version: number | undefined): boolean {
+    if (balance === undefined) return false;
+    const node = this.get(id);
+    if (!node) return false;
+    const known = version !== undefined && Number.isFinite(version) ? version : undefined;
+    const last = this.balanceVersions.get(id);
+    if (known !== undefined && last !== undefined && known < last) return false;
+    const changed = node.balance !== balance;
+    node.balance = balance;
+    if (known !== undefined) this.balanceVersions.set(id, known);
+    return changed;
+  }
+
+  /**
+   * Fetches a URL that may be a VibeShare node (a client's hosted copy, a
+   * provider's dev host) or an ordinary web server. /v1/ URLs are tried through
+   * the encrypted NodeClient first; anything else uses plain fetch.
+   */
+  async fetchExternal(rawUrl: string, timeoutMs: number): Promise<Response> {
+    let url: URL;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      throw new Error('Not a URL');
+    }
+    if (url.pathname.startsWith('/v1/')) {
+      const client = new NodeClient({
+        url: url.origin,
+        auth: 'anonymous',
+        identity: this.store.identity,
+        timeoutMs: Math.min(timeoutMs, 5000),
+        transport: () => this.transport?.({ url: url.origin }),
+        encryption: () => this.store.data.data.settings.encryption,
+      });
+      try {
+        await client.fetchInfo();
+      } catch (error) {
+        // A real node that cannot negotiate is an error, not a plaintext fallback.
+        if (error instanceof EncryptionMismatchError || error instanceof ProtocolMismatchError) throw error;
+      }
+      if (client.info) return client.fetch(`${url.pathname}${url.search}`, { auth: false, timeoutMs });
+    }
+    return fetch(rawUrl, { signal: AbortSignal.timeout(timeoutMs) });
   }
 
   /** Forgets cached sessions (after the identity changed). */
   resetSessions(): void {
     this.clients.clear();
+    this.balanceVersions.clear();
   }
 
   async add(text: string): Promise<{ added: NodeEntry[]; errors: { ref: string; error: string }[] }> {
@@ -146,6 +227,7 @@ export class NodeManager {
             auth: 'anonymous',
             identity: this.store.identity,
             transport: () => this.transport?.({ url: ref.url }),
+            encryption: () => this.store.data.data.settings.encryption,
           });
           const started = Date.now();
           const info = await probe.fetchInfo();
@@ -178,6 +260,7 @@ export class NodeManager {
         info,
         status: { online: true, latencyMs, checkedAt: new Date().toISOString() },
         ref: formatNodeRef({ type: info.type, id: info.id, url: ref.url }),
+        encryption: this.encryptionFor(info),
       };
       this.nodes.push(entry);
       added.push(entry);
@@ -193,6 +276,7 @@ export class NodeManager {
     if (index < 0) return;
     this.nodes.splice(index, 1);
     this.clients.delete(id);
+    this.balanceVersions.delete(id);
     this.changed();
     this.traces.trace('basic', 'nodes', 'node removed', { message: id });
   }
@@ -205,6 +289,7 @@ export class NodeManager {
       node.auth = patch.auth;
       node.balance = undefined;
       node.accountId = undefined;
+      this.balanceVersions.delete(id);
     }
     if ('maxPrice' in patch) {
       const value = patch.maxPrice;
@@ -231,6 +316,7 @@ export class NodeManager {
     const started = Date.now();
     try {
       node.info = await client.fetchInfo();
+      node.encryption = this.encryptionFor(node.info);
       node.name = node.name || node.info.name;
       node.description = node.info.description;
       node.status = { online: true, latencyMs: Date.now() - started, checkedAt: new Date().toISOString() };
@@ -251,20 +337,32 @@ export class NodeManager {
 
   async refreshBalance(node: NodeEntry): Promise<void> {
     try {
-      const response = await this.client(node).json<AccountResponse>('/v1/account');
-      node.balance = response.account.balance;
-      node.accountId = response.account.id;
-      this.changed();
+      const client = this.client(node);
+      const response = await client.fetch('/v1/account');
+      const body = (await response.json()) as AccountResponse;
+      const accountChanged = node.accountId !== body.account.id;
+      node.accountId = body.account.id;
+      // The same request is observed by `observe`; applying the body here too is
+      // for nodes that do not send x-vs-balance on /v1/account. The ledger version
+      // (earned + spent) keeps a slow refresh from overwriting a newer balance.
+      const version = Number(body.account.earned) + Number(body.account.spent);
+      if (accountChanged || this.applyBalance(node.id, body.account.balance, Number.isFinite(version) ? version : undefined)) this.changed();
     } catch (error) {
       log.debug(`Balance of ${node.name}: ${errorText(error)}`);
     }
   }
 
-  setBalance(nodeId: string, balance: number | undefined): void {
-    const node = this.get(nodeId);
-    if (node && balance !== undefined && node.balance !== balance) {
-      node.balance = balance;
-      this.changed();
+  /**
+   * Applies a balance learned outside a NodeClient response (a storage task, an
+   * API answer). `announce: false` is for background jobs: the state is saved, but
+   * no live nodes event is emitted, so a background earning cannot push a stale
+   * snapshot of every other node into the GUI's event stream.
+   */
+  setBalance(nodeId: string, balance: number | undefined, options: { version?: number; announce?: boolean } = {}): void {
+    if (balance === undefined) return;
+    if (this.applyBalance(nodeId, balance, options.version)) {
+      if (options.announce === false) this.store.changed();
+      else this.changed();
     }
   }
 
@@ -328,7 +426,7 @@ export class NodeManager {
     const algorithms: string[] = [];
     for (const answer of answers) {
       for (const candidate of answer.candidates.slice(0, 100)) {
-        if (typeof candidate !== 'string' || candidate.length > 2048) continue;
+        if (typeof candidate !== 'string' || candidate.length > 16384) continue;
         const ref = candidate.trim();
         const parsed = parseNodeRef(ref);
         if (!parsed?.id || seen.has(parsed.id)) continue;

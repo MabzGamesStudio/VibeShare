@@ -13,7 +13,7 @@ import { describe, it } from 'node:test';
 import type { AlgorithmConfig } from '../../src/algorithm/node.js';
 import type { DeepPartial } from '../../src/node/node.js';
 import { startFakeWeb } from '../fakeweb.js';
-import { startAlgorithm, tempDir, waitFor } from '../helpers.js';
+import { nodeFetch, startAlgorithm, tempDir, waitFor } from '../helpers.js';
 
 type SubsNode = Awaited<ReturnType<typeof startAlgorithm>>;
 
@@ -26,7 +26,7 @@ async function nodeWith(crawler: DeepPartial<AlgorithmConfig>['crawler'], dir: s
 }
 
 function latest(node: SubsNode, creators: string[]): Promise<Response> {
-  return fetch(`${node.url()}/v1/creators/latest`, {
+  return nodeFetch(node.url(), '/v1/creators/latest', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ creators }),

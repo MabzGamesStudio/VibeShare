@@ -360,7 +360,7 @@ export class Fetcher {
     const attempts: { node: string; name: string; error: string }[] = [];
     for (const link of links) {
       try {
-        const response = await fetch(link.url, { signal: AbortSignal.timeout(60_000) });
+        const response = await this.nodes.fetchExternal(link.url, 60_000);
         if (!response.ok) {
           attempts.push({ node: 'link', name: link.url, error: `The link answered ${response.status}` });
           continue;

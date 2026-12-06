@@ -35,6 +35,7 @@
   },
   "dependencies": {
     "@mediabunny/server": "1.62.1",
+    "@noble/post-quantum": "^0.7.1",
     "mediabunny": "1.62.1"
   }
 }

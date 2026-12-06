@@ -2,6 +2,7 @@
 // vouchers and routes, and the same exports payments.ts always had. The individual
 // methods live in their own modules behind the PaymentMethod contract.
 import { randomId, sha256hex } from '../../shared/crypto.js';
+import { balanceVersion } from '../ledger.js';
 import { badRequest, HttpError, notFound, readBody, readJson, type Ctx, type Router } from '../../shared/node/http.js';
 import { log } from '../../shared/node/log.js';
 import { receiptSigningPayload, type Invoice, type PaymentMethodInfo, type PaymentReceipt, type PaymentType } from '../../shared/protocol.js';
@@ -121,7 +122,7 @@ export class Payments {
     invoice.settledAt = new Date().toISOString();
     this.changed();
     const account = this.ledger.credit(invoice.accountId, credits, `payment ${invoice.method}`, invoice.id);
-    return { credited: credits, balance: account.balance, invoice: publicInvoice(invoice) };
+    return { credited: credits, balance: account.balance, version: balanceVersion(account), invoice: publicInvoice(invoice) };
   }
 
   /** The payment type behind a method id (also for methods that are switched off). */
