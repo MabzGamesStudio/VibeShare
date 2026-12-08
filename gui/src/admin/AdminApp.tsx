@@ -2,6 +2,7 @@ import { LogOut, Sparkles } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import type { NodeInfo } from '../../../src/shared/protocol';
 import { CodeBox, Loading, Modal, Spinner } from '../components/ui';
+import { FoldableId } from '../components/FoldableId';
 import { CryptoSafetyNotice } from '../components/CryptoSafetyNotice';
 import { postToast, ToastArea } from './toasts';
 import { formatBytes, timeAgo } from '../util';
@@ -89,7 +90,7 @@ function Overview({ status }: { status: Status }) {
         <p className="small" style={{ margin: '4px 0 12px' }}>
           Share it: clients paste it into Nodes → Add nodes. Set <code>publicUrl</code> in Settings if clients reach this node under another address.
         </p>
-        <CodeBox text={status.reference} />
+        <FoldableId id={status.reference} label="Node reference" previewLength={40} />
         {info.onion && (
           <p className="small" style={{ marginTop: 12 }}>
             Tor onion address: <code>{info.onion}</code>

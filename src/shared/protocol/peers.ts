@@ -112,6 +112,7 @@ export interface PeerCreatorRecord {
   description?: string;
   links?: string[];
   accounts?: CreatorAccount[];
+  supports?: import('./content.js').SupportOption[];
   icon?: string;
   /** Groups only: the creator ids that are members. */
   members?: string[];

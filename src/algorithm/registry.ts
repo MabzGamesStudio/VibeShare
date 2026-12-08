@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { sha256hex } from '../shared/crypto.js';
 import { badRequest } from '../shared/node/http.js';
-import type { ContentItem, ContentMedia, ContentOrigin, CreatorInfo, LookupResult, Preferences, SearchSort, TagNote } from '../shared/protocol.js';
+import type { ContentItem, ContentMedia, ContentOrigin, CreatorInfo, LookupResult, Preferences, SearchSort, SupportOption, TagNote } from '../shared/protocol.js';
 import type { Discovered } from './crawler/types.js';
 import { baseId, formatSource, isNativeId, parseContentId, parseSource, sourceFromUrl } from '../shared/sources.js';
 import { JsonFile } from '../shared/node/store.js';
@@ -213,6 +213,23 @@ function ageRatingWithinMaxima(maxima: { system: string; category: string }[] | 
 function categoryMatches(category: { slug: string; label: string }, value: string): boolean {
   const wanted = String(value ?? '').trim().toLowerCase();
   return Boolean(wanted) && (category.slug === wanted || category.label.toLowerCase() === wanted);
+}
+
+/** Validates and cleans a creator's support options list. */
+function cleanSupports(raw: SupportOption[] | undefined): SupportOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const types = new Set(['bitcoin', 'lightning', 'eth', 'monero', 'url']);
+  const out: SupportOption[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const type = String(item.type ?? '').trim();
+    const value = String(item.value ?? '').trim().slice(0, 500);
+    if (!types.has(type) || !value) continue;
+    const label = String(item.label ?? '').trim().slice(0, 100) || undefined;
+    out.push({ type: type as SupportOption['type'], value, label });
+    if (out.length >= 10) break;
+  }
+  return out.length ? out : undefined;
 }
 
 export class Registry {
@@ -567,6 +584,7 @@ export class Registry {
       keys: [...new Set(options?.replaceKeys ? (input.keys ?? existing?.keys ?? []) : [...(existing?.keys ?? []), ...(input.keys ?? [])])],
       links: input.links ?? existing?.links,
       accounts: input.accounts ?? existing?.accounts,
+      supports: input.supports !== undefined ? cleanSupports(input.supports) : existing?.supports,
       icon: (input.icon !== undefined ? input.icon : existing?.icon) || undefined,
       // Only groups have members; other creators keep none.
       members: kind === 'group' ? [...new Set((input.members ?? existing?.members ?? []).filter(Boolean))].slice(0, 500) : undefined,
@@ -641,7 +659,7 @@ export class Registry {
       durationSeconds: entry.durationSeconds,
       gallery: entry.gallery,
       creator: creator
-        ? { id: creator.id, name: creator.name, kind: creator.kind, description: creator.description, keys: creator.keys, links: creator.links, icon: creator.icon }
+        ? { id: creator.id, name: creator.name, kind: creator.kind, description: creator.description, keys: creator.keys, links: creator.links, icon: creator.icon, supports: creator.supports }
         : entry.creatorId
           ? { id: entry.creatorId, name: entry.creatorId.slice(0, 12), kind: 'unknown' }
           : undefined,

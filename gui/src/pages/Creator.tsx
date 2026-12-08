@@ -10,11 +10,12 @@ import { GridLayout } from '../components/feed/Cards';
 import { compact } from '../components/feed/Fields';
 import { CARD_PAGE } from '../components/Feed';
 import { Avatar, CopyButton, Empty, Loading, Modal, Switch } from '../components/ui';
+import { SupportCreatorModal } from '../components/SupportCreator';
 import { useApp } from '../state';
 import { creatorPath, groupPath } from '../util';
 
 /** Only VibeShare key ids (vk1…) can receive credits; platform ids cannot. */
-const canReceiveCredits = (id: string) => /^vk1[a-z2-7]{52}$/i.test(id);
+const canReceiveCredits = (id: string) => /^vk[12][a-z2-7]{20,}$/i.test(id);
 
 // The page a platform gives a creator, for the id shapes the crawler writes into creator
 // ids (`youtube:UC3…`, `bluesky:handle`). The source registry's pageFor builds content
@@ -574,6 +575,8 @@ export function CreatorPage() {
   const [view, setView] = useState<CreatorView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [suggesting, setSuggesting] = useState(false);
+  const [supporting, setSupporting] = useState(false);
+  const [creatorSupports, setCreatorSupports] = useState<import('../../../src/shared/protocol').SupportOption[] | undefined>(undefined);
 
   const load = useCallback(() => {
     api<CreatorView>(`/api/creators/${encodeURIComponent(id)}`)
@@ -650,12 +653,23 @@ export function CreatorPage() {
             </button>
             <CopyButton text={creator.id} label="Copy creator id" small={false} />
             {/* Only a VibeShare key id can receive credits — a platform id cannot. */}
-            {canReceiveCredits(creator.id) && (
+            {(canReceiveCredits(creator.id) || (creator.supports?.length ?? 0) > 0) && (
               <button
-                onClick={() => navigate(`/wallet?tab=send&to=${encodeURIComponent(creator.id)}`)}
-                title="Send credits to this creator from your wallet"
+                onClick={async () => {
+                  // Fetch the creator's support options from the algorithm node on click.
+                  try {
+                    const result = await api<{ creator: { supports?: import('../../../src/shared/protocol').SupportOption[] } }>(
+                      `/api/creators/${encodeURIComponent(creator.id)}`
+                    );
+                    setCreatorSupports(result.creator.supports);
+                  } catch {
+                    setCreatorSupports(creator.supports);
+                  }
+                  setSupporting(true);
+                }}
+                title="Support this creator"
               >
-                <Coins size={15} /> Send credits
+                <Coins size={15} /> Support creator
               </button>
             )}
             {view.via && (
@@ -682,6 +696,15 @@ export function CreatorPage() {
       <RelatedAccounts accounts={creator.accounts ?? []} creatorName={creator.name} shown={seenUrls} />
       {/* The account linking, icon and content suggestions moved into one modal (opened
           from the action row) so the page itself stays short. */}
+      {supporting && (
+        <SupportCreatorModal
+          creatorId={creator.id}
+          creatorName={creator.name}
+          supports={creatorSupports ?? creator.supports}
+          canReceiveCredits={canReceiveCredits(creator.id)}
+          onClose={() => setSupporting(false)}
+        />
+      )}
       {view.via && suggesting && (
         <Modal title="Creator suggestions" onClose={() => setSuggesting(false)} wide>
           <SuggestName creator={creator} nodeId={view.via} />

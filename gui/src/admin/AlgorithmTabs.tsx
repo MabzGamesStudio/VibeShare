@@ -1336,6 +1336,43 @@ function Catalog() {
   );
 }
 
+function SupportOptionsField({ value, onChange }: { value: { type: string; value: string; label?: string }[]; onChange: (supports: { type: string; value: string; label?: string }[]) => void }) {
+  const [text, setText] = useState(() => (value ?? []).map((sp) => [sp.type, sp.value, sp.label].filter(Boolean).join(' ')).join('\n'));
+  // Parse on blur so typing is never interrupted by round-tripping through the model.
+  const commit = () => {
+    const supports = text
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        // Format: type:value or type value [label]
+        const colonMatch = line.match(/^(bitcoin|lightning|eth|xmr|url):(.+)$/i);
+        if (colonMatch) {
+          return { type: colonMatch[1].toLowerCase(), value: colonMatch[2].trim() };
+        }
+        const parts = line.split(/\s+/);
+        const type = parts[0] ?? '';
+        const val = parts[1] ?? '';
+        const label = parts.slice(2).join(' ') || undefined;
+        return { type: type.toLowerCase(), value: val, ...(label ? { label } : {}) };
+      })
+      .filter((sp) => sp.type && sp.value);
+    onChange(supports);
+  };
+  return (
+    <label className="field">
+      Support options <span className="hint">One per line: bitcoin:addr, lightning:addr, eth:addr, monero:addr, or url:https://… (or &quot;type value label&quot;)</span>
+      <textarea
+        rows={3}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        placeholder={'bitcoin:bc1q…\nlightning:user@domain\nurl:https://shop.example'}
+      />
+    </label>
+  );
+}
+
 interface Creator {
   id: string;
   name: string;
@@ -1345,6 +1382,7 @@ interface Creator {
   links?: string[];
   icon?: string;
   accounts?: { platform: string; handle: string; url?: string }[];
+  supports?: { type: string; value: string; label?: string }[];
   status: 'listed' | 'blocked';
   addedAt?: string;
 }
@@ -1547,6 +1585,10 @@ function Creators() {
                 }}
               />
             </label>
+            <SupportOptionsField
+              value={editing.supports ?? []}
+              onChange={(supports) => setEditing({ ...editing, supports })}
+            />
           </div>
         </Modal>
       )}

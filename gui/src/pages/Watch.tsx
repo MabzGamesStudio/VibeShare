@@ -53,6 +53,7 @@ import { SaveCidButton } from '../components/SaveCid';
 import { ShareButton } from '../components/Share';
 import { StorageTierCard } from '../components/StorageTier';
 import { Avatar, CopyButton, Loading, Modal, Spinner, WatchedBadge } from '../components/ui';
+import { SupportCreatorModal } from '../components/SupportCreator';
 import { useApp } from '../state';
 import { creatorPath, formatBytes, formatDuration, groupPath, profilePath, timeAgo, topicPath } from '../util';
 
@@ -1111,7 +1112,7 @@ function InfoDialog({ view, embedIndex, onClose }: { view: ContentView; embedInd
 }
 
 /** Only VibeShare key ids (vk1…) can receive credits; platform ids cannot. */
-const canReceiveCredits = (id: string) => /^vk1[a-z2-7]{52}$/i.test(id);
+const canReceiveCredits = (id: string) => /^vk[12][a-z2-7]{20,}$/i.test(id);
 
 export function WatchPage() {
   const { id = '' } = useParams();
@@ -1124,6 +1125,8 @@ export function WatchPage() {
   const [vote, setVote] = useState(0);
   const [stats, setStats] = useState({ likes: 0, dislikes: 0 });
   const [suggesting, setSuggesting] = useState(false);
+  const [supporting, setSupporting] = useState(false);
+  const [creatorSupports, setCreatorSupports] = useState<import('../../../src/shared/protocol').SupportOption[] | undefined>(undefined);
   const [claiming, setClaiming] = useState(false);
   const [info, setInfo] = useState(false);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
@@ -1328,13 +1331,36 @@ export function WatchPage() {
             <ShareButton target={{ id: view.id, title }} className="" label="Share" />
             {/* Only a VibeShare key id can receive credits — a content whose creator is
                 known only by a platform id (yt:…) hides this. */}
-            {creator && canReceiveCredits(creator.id) && (
-              <button onClick={() => navigate(`/wallet?tab=send&to=${encodeURIComponent(creator.id)}`)} title="Send credits to this content's creator">
-                <Coins size={16} /> Send credits
+            {creator && (canReceiveCredits(creator.id) || (item?.creator?.supports?.length ?? 0) > 0) && (
+              <button
+                onClick={async () => {
+                  // Fetch the creator's support options from the algorithm node on click.
+                  try {
+                    const result = await api<{ creator: { supports?: import('../../../src/shared/protocol').SupportOption[] } }>(
+                      `/api/creators/${encodeURIComponent(creator.id)}`
+                    );
+                    setCreatorSupports(result.creator.supports);
+                  } catch {
+                    setCreatorSupports(item?.creator?.supports);
+                  }
+                  setSupporting(true);
+                }}
+                title="Support this content's creator"
+              >
+                <Coins size={16} /> Support creator
               </button>
             )}
             <CopyButton text={view.id} label="Copy id" small={false} />
           </div>
+          {creator && supporting && (
+            <SupportCreatorModal
+              creatorId={creator.id}
+              creatorName={creator.name}
+              supports={creatorSupports ?? item?.creator?.supports}
+              canReceiveCredits={canReceiveCredits(creator.id)}
+              onClose={() => setSupporting(false)}
+            />
+          )}
 
           {item && (
             <div className="row" style={{ marginTop: 14 }}>

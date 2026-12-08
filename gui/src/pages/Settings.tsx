@@ -21,6 +21,7 @@ import { pageShareBase } from '../components/Share';
 import { normalizeEncryptionConfig } from '../../../src/shared/encryption';
 import { TraceSettingsForm } from '../components/Tracing';
 import { CodeBox, Modal, Switch } from '../components/ui';
+import { FoldableId } from '../components/FoldableId';
 import { HOSTING_PLATFORMS } from '../earn/hosting';
 import { useApp } from '../state';
 import { chooseConsent, choosePlatform, loadConsent, platformChoices } from '../consent';
@@ -415,7 +416,7 @@ function IdentityCard() {
       </p>
       <div>
         <div className="hint">Public key</div>
-        <CodeBox text={state.identity.id} />
+        <FoldableId id={state.identity.id} label="Public key" previewLength={20} />
       </div>
       {seed ? (
         <div className="banner warn">

@@ -30,6 +30,7 @@ export function memberInfo(node: AlgorithmNode, id: string): CreatorInfo {
     description: creator.description,
     links: creator.links,
     icon: creator.icon,
+    supports: creator.supports,
   };
 }
 /**
@@ -127,13 +128,14 @@ export function acceptGroupSuggestion(node: AlgorithmNode, suggestion: GroupSugg
   const group = node.registry.creator(suggestion.groupId);
   if (group) {
     node.registry.setMembers(group.id, suggestion.add ?? [], suggestion.remove ?? []);
-    if (suggestion.name || suggestion.description || suggestion.links?.length || suggestion.icon) {
+    if (suggestion.name || suggestion.description || suggestion.links?.length || suggestion.icon || suggestion.supports?.length) {
       node.registry.upsertCreator({
         id: group.id,
         kind: 'group',
         name: suggestion.name,
         description: suggestion.description,
         links: suggestion.links?.length ? suggestion.links : undefined,
+        supports: suggestion.supports?.length ? suggestion.supports : undefined,
         icon: suggestion.icon,
       });
     }
@@ -349,7 +351,7 @@ export function registerCreatorsRoutes(node: AlgorithmNode): void {
     });
     router.put('/v1/admin/creators', async (ctx) => {
       admin(ctx);
-      const body = await readJson<{ id: string; accounts?: { platform: string; handle: string; url?: string }[] }>(ctx.req);
+      const body = await readJson<{ id: string; accounts?: { platform: string; handle: string; url?: string }[]; supports?: import('../../shared/protocol.js').SupportOption[] }>(ctx.req);
       if (Array.isArray(body.accounts) && body.accounts.length > Math.max(0, node.config.maxCreatorAccounts)) {
         throw badRequest(`A creator may link at most ${node.config.maxCreatorAccounts} accounts`);
       }
@@ -381,6 +383,7 @@ export function registerCreatorsRoutes(node: AlgorithmNode): void {
         description?: string;
         icon?: string;
         links?: string[];
+        supports?: import('../../shared/protocol.js').SupportOption[];
         members?: string[];
         status?: 'listed' | 'blocked';
       }>(ctx.req, 1024 * 1024);
@@ -396,6 +399,7 @@ export function registerCreatorsRoutes(node: AlgorithmNode): void {
         description: body.description,
         icon: body.icon === undefined ? undefined : (icon ?? ''),
         links: body.links,
+        supports: body.supports,
         members: body.members ?? existing?.members ?? [],
         status: body.status,
       });

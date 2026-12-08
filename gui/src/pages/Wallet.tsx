@@ -5,6 +5,7 @@ import type { AccountResponse, CreatorView, NodeEntry } from '../../../src/share
 import type { Invoice, PaymentMethodInfo } from '../../../src/shared/protocol';
 import type { StoredReceipt } from '../../../src/client/receipts';
 import { api, errorMessage } from '../api';
+import { FoldableId } from '../components/FoldableId';
 import { CodeBox, Empty, Loading, Spinner, StatusDot } from '../components/ui';
 import { CryptoSafetyNotice } from '../components/CryptoSafetyNotice';
 import { useApp } from '../state';
@@ -361,7 +362,7 @@ function NodeWallet({ node }: { node: NodeEntry }) {
           <div className="row small muted" style={{ marginTop: 10 }}>
             <span>Earned {account.account.earned}</span>
             <span>Spent {account.account.spent}</span>
-            <span className="mono tiny">{account.account.id}</span>
+            <FoldableId id={account.account.id} label="Account" previewLength={12} />
           </div>
         )}
       </div>

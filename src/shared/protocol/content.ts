@@ -32,6 +32,17 @@ export interface CreatorAccount {
   icon?: string;
 }
 
+/** One way to support a creator: a crypto address or an external link. */
+export type SupportOptionType = 'bitcoin' | 'lightning' | 'eth' | 'monero' | 'url';
+
+export interface SupportOption {
+  type: SupportOptionType;
+  /** The address (bitcoin/eth/xmr), lightning address (user@domain), or URL. */
+  value: string;
+  /** Optional label shown in the UI (e.g. "My shop"). */
+  label?: string;
+}
+
 export interface CreatorInfo {
   id: string;
   name: string;
@@ -44,6 +55,8 @@ export interface CreatorInfo {
   accounts?: CreatorAccount[];
   /** The creator's icon: a data: URL of a small image (≤ 200 kB). */
   icon?: string;
+  /** Ways to support the creator: crypto addresses and external links. */
+  supports?: SupportOption[];
   /**
    * Groups only (kind `group`): the content creators that are members. Membership is
    * binary — a creator is in the group or not — with no linking between creators.
@@ -95,6 +108,7 @@ export interface GroupSuggestionRequest {
   name?: string;
   description?: string;
   links?: string[];
+  supports?: SupportOption[];
   /** A data: URL of a small image (≤ 200 kB). */
   icon?: string;
   reason?: string;
