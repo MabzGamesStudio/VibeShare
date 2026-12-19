@@ -17,6 +17,7 @@ RUN npm --prefix gui ci
 COPY tsconfig.json ./
 COPY src ./src
 COPY gui ./gui
+COPY scripts ./scripts
 RUN npm run build
 
 FROM ${NODE_IMAGE}
