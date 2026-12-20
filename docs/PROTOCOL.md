@@ -226,6 +226,7 @@ On-chain invoices ask for an exact amount: the price plus a small unique tail, s
 |---|---|---|
 | `HEAD /v1/content/:cid` | — | 200 if the node has the content |
 | `GET /v1/content/:cid` | if `pricing.manifest > 0` | The manifest |
+| `POST /v1/content/fetch` | yes | `{ url, name?, title?, meta?, createdAt?, vvsh? }` — download an http(s) URL and save it under a content id that includes its `url:` source; readable videos also get a `.vvsh` (parsed duration + node VVSH defaults, overridable via `vvsh.config`). Costs download (after the daily free allowance), paid storage and conversion, prechecked before storing; retries reuse the saved records. Returns `{ id, cid, source, costs, status, vvsh: { status, id, cid, … }, announcements, … }`. Private/local targets and redirects to them are refused unless `contentFetch.allowPrivateAddresses` is on |
 | `POST /v1/has` `{ ids }` | — | `{ has: { id: bool } }` |
 | `GET /v1/quote/:cid` | optional | `{ size, perMiB, manifest, total, freeBytesLeft, balance }` |
 | `GET /v1/chunks/:chunkId?cid=` | if the price is > 0 | Chunk bytes. Headers `x-vs-charged`, `x-vs-balance`. `cid` selects per-content prices and the creator share. |
@@ -411,6 +412,7 @@ Both node types expose `/v1/admin/*` to the operator, authenticated with `x-admi
 | POST | `/v1/admin/content/:cid/price` | Per-content price override |
 | POST | `/v1/admin/content/:cid/verify` | Re-check the stored chunks against their hashes |
 | POST | `/v1/admin/content/:cid/details` | Update the content's metadata |
+| POST | `/v1/admin/content/:cid/compression` | `{ compression: gzip\|vvsh\|none }` — set and apply the content's at-rest compression (rewrites only objects it exclusively owns) |
 | GET | `/v1/admin/suggestions` | → client suggestions awaiting review (links, duplicates, missing data) |
 | POST | `/v1/admin/suggestions/:id/:action` | `accept` (merges into the record and pays the account) or `reject` |
 | GET | `/v1/admin/content-urls` | → `{ items, config }` — client-submitted content URLs |
@@ -422,7 +424,9 @@ Both node types expose `/v1/admin/*` to the operator, authenticated with `x-admi
 | POST | `/v1/admin/peers/fetch` | Pull a content's missing chunks from the peers |
 | POST | `/v1/admin/peers/sync` | Run one automatic content-sync round now |
 | POST | `/v1/admin/peers/sync/config` | Configure the automatic content sync |
-| GET | `/v1/admin/storage/backends` | → the configured backends, their state and check results |
+| GET | `/v1/admin/storage/backends` | → the configured backends, their resolved `location`, state, check results and logical/stored/gzip byte counts; also the default `compression` |
+| GET | `/v1/admin/encoder` | → the FFmpeg/GPU encoder probe for the configured path and mode |
+| POST | `/v1/admin/encoder/test` | Probe unsaved `{ ffmpegPath?, mode? }` draft settings; never persists them |
 | GET | `/v1/admin/storage/jobs` | → the storage-service jobs |
 | POST | `/v1/admin/storage/jobs` | Open a job (content, copies, duration, rewards) |
 | POST | `/v1/admin/storage/jobs/:id` | Update a job |

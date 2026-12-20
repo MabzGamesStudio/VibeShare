@@ -6,12 +6,14 @@ import { useEffect, useState } from 'react';
 import type { FeedItem } from '../../../../src/shared/clientapi';
 import { parseContentId } from '../../../../src/shared/sources';
 import { ImageListView, UnverifiedImage, useVerified } from '../ImageList';
-import { imageFor, useMediaSrc } from '../../media';
+import { imageFor, useDisplaySrc } from '../../media';
 
 /** One image filling the screen: click outside or press Escape to come back. */
 export function ImageLightbox({ item, src, onClose }: { item: FeedItem; src?: string; onClose: () => void }) {
-  const image = useMediaSrc(src ?? imageFor(item));
-  const [loaded, setLoaded] = useState(false);
+  const media = useDisplaySrc(src ?? imageFor(item));
+  const image = media.src;
+  const [observed, setObserved] = useState<{ src: string; state: 'loaded' | 'failed' } | null>(null);
+  const loadState = image && observed?.src === image ? observed.state : 'loading';
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
@@ -27,40 +29,50 @@ export function ImageLightbox({ item, src, onClose }: { item: FeedItem; src?: st
   }, [onClose]);
   return (
     <div className="image-lightbox" role="dialog" aria-modal="true" aria-label={item.title} onClick={onClose}>
-      {!loaded && <span className="image-skeleton" />}
-      {image && (
+      {(media.loading || (image && loadState === 'loading')) && <span className="image-skeleton" />}
+      {image && loadState !== 'failed' && (
         <img
           className="image-lightbox-img"
           src={image}
           alt={item.title}
-          onLoad={() => setLoaded(true)}
-          onError={() => setLoaded(true)}
+          onLoad={() => setObserved({ src: image, state: 'loaded' })}
+          onError={() => setObserved({ src: image, state: 'failed' })}
         />
       )}
+      {(!image && !media.loading) || loadState === 'failed' ? (
+        <span className="small" style={{ position: 'relative', zIndex: 1, color: 'rgba(255,255,255,0.75)' }}>
+          {item.title} could not be loaded
+        </span>
+      ) : null}
     </div>
   );
 }
 
 /** One picture filling its frame; a click opens it fullscreen. */
 function ImageFrame({ src, alt, onOpen }: { src?: string; alt: string; onOpen: (src: string) => void }) {
-  const image = useMediaSrc(src);
-  const [loaded, setLoaded] = useState(false);
+  const media = useDisplaySrc(src);
+  const image = media.src;
+  const [observed, setObserved] = useState<{ src: string; state: 'loaded' | 'failed' } | null>(null);
+  const loadState = image && observed?.src === image ? observed.state : 'loading';
+  const loaded = loadState === 'loaded';
+  const failed = media.failed || loadState === 'failed';
   return (
-    <button type="button" className="image-frame" onClick={() => image && onOpen(image)} aria-label={`View ${alt} fullscreen`}>
-      {!loaded && <span className="image-skeleton" />}
-      {image ? (
+    // The lightbox gets the original URL and resolves its own object URL; this frame's
+    // copy is revoked when the frame unmounts, so it must not escape upward.
+    <button type="button" className="image-frame" onClick={() => image && !failed && src && onOpen(src)} aria-label={`View ${alt} fullscreen`}>
+      {(media.loading || (image && loadState === 'loading')) && <span className="image-skeleton" />}
+      {image && loadState !== 'failed' ? (
         <img
           className="image-full"
           src={image}
           alt={alt}
           loading="lazy"
           style={{ opacity: loaded ? 1 : 0 }}
-          onLoad={() => setLoaded(true)}
-          onError={() => setLoaded(true)}
+          onLoad={() => setObserved({ src: image, state: 'loaded' })}
+          onError={() => setObserved({ src: image, state: 'failed' })}
         />
-      ) : (
-        <span className="image-full image-missing small faint">{alt}</span>
-      )}
+      ) : null}
+      {failed || (!image && !media.loading) ? <span className="image-full image-missing small faint">{alt}</span> : null}
     </button>
   );
 }

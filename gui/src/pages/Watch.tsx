@@ -21,7 +21,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { claimSourceMetrics } from '../../../src/algorithm/metrics';
 import { SOURCE_CATALOG, sourceKeyOf } from '../../../src/algorithm/sources';
-import type { ContentView, Job, NodeEntry, PublishPreview } from '../../../src/shared/clientapi';
+import type { ContentView, FeedItem, Job, NodeEntry, PublishPreview } from '../../../src/shared/clientapi';
 import { VvshPlayer } from '../components/VvshPlayer';
 import { parseNodeRef } from '../../../src/shared/noderef';
 import { SUGGESTION_KINDS, type SuggestionKind } from '../../../src/shared/protocol';
@@ -46,7 +46,7 @@ import { AgeRatingPicker } from '../components/AgeRatingPicker';
 import { api, errorMessage, uploadFile } from '../api';
 import { FormatIcon } from '../components/ContentCard';
 import { Comments } from '../components/Comments';
-import { nodePreviewOf, useMediaSrc } from '../media';
+import { nodePreviewOf, useDisplaySrc, useMediaSrc } from '../media';
 import { Markdown } from '../markdown';
 import { DownloadButton } from '../components/Download';
 import { SaveCidButton } from '../components/SaveCid';
@@ -77,6 +77,20 @@ const KIND_LABELS: Partial<Record<SuggestionKind, string>> = {
 /** A few of the standard topics to offer as picks in the editor — never the whole list. */
 function suggestedTopics(shown: string[]): string[] {
   return TOPICS.filter((name) => !shown.includes(name)).slice(0, 6);
+}
+
+/** The node's own preview of a hidden third-party embed, decrypted for the browser. */
+function WatchPreview({ item }: { item: FeedItem }) {
+  const media = useDisplaySrc(nodePreviewOf(item));
+  const [failed, setFailed] = useState(false);
+  if (!media.src || media.failed || failed) {
+    return (
+      <div className="embed-placeholder-icon" aria-busy={media.loading || undefined} title={media.failed || failed ? 'Preview unavailable' : undefined}>
+        <FormatIcon format={item.format} size={54} />
+      </div>
+    );
+  }
+  return <img className="watch-preview" src={media.src} alt="" onError={() => setFailed(true)} />;
 }
 
 function TextViewer({ url: src, markdown }: { url: string; markdown: boolean }) {
@@ -1261,7 +1275,7 @@ export function WatchPage({ id = '' }: { id?: string }) {
                 {/* Cookies off: the preview the algorithm node keeps of the content is
                     ours, and stands in for the platform's picture of the video. */}
                 {view.item && nodePreviewOf(view.item) ? (
-                  <img className="watch-preview" src={nodePreviewOf(view.item)} alt="" />
+                  <WatchPreview item={view.item} />
                 ) : (
                   <div className="embed-placeholder-icon">
                     <FormatIcon format={view.item?.format ?? 'video'} size={54} />

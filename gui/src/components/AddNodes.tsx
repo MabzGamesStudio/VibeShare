@@ -35,9 +35,14 @@ export function AddNodes({ compact }: { compact?: boolean }) {
       <textarea
         value={text}
         onChange={(e) => setText(e.target.value)}
-        placeholder={'vs:provider:vk1…@https://cdn.example.org\nvs:algorithm:vk1…@https://feed.example.org\nhttps://another-node.example.net'}
+        placeholder={'cdn.example.org\nvs:provider:vk1…@cdn.example.org\nvs:algorithm:vk1…@feed.example.org:7702\nhttps://another-node.example.net'}
         rows={compact ? 3 : 4}
         className="mono"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+        autoComplete="off"
+        inputMode="url"
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void add();
         }}
@@ -46,7 +51,7 @@ export function AddNodes({ compact }: { compact?: boolean }) {
         <button className="primary" onClick={add} disabled={busy || !text.trim()}>
           {busy ? <Spinner /> : <Plus size={16} />} Add nodes
         </button>
-        <span className="hint">One reference per line. The node's type and key are checked before it is added.</span>
+        <span className="hint">One reference per line. https:// is optional. The node's type and key are checked before it is added.</span>
       </div>
       {errors.length > 0 && (
         <div className="banner danger small">

@@ -1,6 +1,7 @@
 import { MessageCircle } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { DEFAULT_SHORT_BUTTONS, type FeedItem, type PageConfig, type ShortButton } from '../../../../src/shared/clientapi';
+import { safeViewOf } from '../../../../src/shared/clientdefaults';
 import { usePreviewSeen } from '../../bloom';
 import { Comments, useCommentsResize, useScrollLock } from '../Comments';
 import { PostDownload } from '../Download';
@@ -78,6 +79,7 @@ function ImagePost({ item, page, onOpenImage }: { item: FeedItem; page: PageConf
   // the other way around).
   const mode = page.options.shortsComments === 'cover' ? 'cover' : 'shrink';
   const share = Math.min(90, Math.max(10, Number(page.options.shortsCommentsSize) || 50));
+  const safe = safeViewOf(page.options);
   const panel = useCommentsResize(() => setComments(false));
   useScrollLock(comments);
   const stage = useRef<HTMLDivElement | null>(null);
@@ -92,10 +94,19 @@ function ImagePost({ item, page, onOpenImage }: { item: FeedItem; page: PageConf
       return;
     }
     const fit = () => {
-      const topbar = document.querySelector('.topbar');
-      const inset = topbar && getComputedStyle(topbar).position === 'sticky' ? topbar.getBoundingClientRect().height : 0;
-      setFocused(Math.max(240, window.innerHeight - inset));
-      window.scrollTo({ top: Math.max(0, window.scrollY + box.getBoundingClientRect().top - inset) });
+      const topbar = document.querySelector<HTMLElement>('.topbar');
+      const bar = topbar && getComputedStyle(topbar).position === 'sticky' ? topbar.getBoundingClientRect().height : 0;
+      // The page header sticks under the site bar, so leave room for it (and for the
+      // chosen safe viewing area) above and below the focused picture.
+      const header = document.querySelector<HTMLElement>('.page-header.is-sticky');
+      let headerInset = 0;
+      if (header && getComputedStyle(header).position === 'sticky') {
+        headerInset = (Number.parseFloat(getComputedStyle(header).top) || 0) + header.getBoundingClientRect().height;
+      }
+      const top = Math.max(bar, headerInset) + (safe.startHeight / 100) * window.innerHeight;
+      const bottom = ((100 - safe.endHeight) / 100) * window.innerHeight;
+      setFocused(Math.max(240, window.innerHeight - top - bottom));
+      window.scrollTo({ top: Math.max(0, window.scrollY + box.getBoundingClientRect().top - top) });
     };
     fit();
     window.addEventListener('resize', fit);
@@ -154,10 +165,19 @@ export function StreamLayout({ items, page, ipfsGateway }: { items: FeedItem[]; 
   const [open, setOpen] = useState<{ item: FeedItem; src?: string } | null>(null);
   // The tallest each picture gets, as a share of the screen height (10–100 percent).
   const height = Math.min(100, Math.max(10, Number(page.options.imageHeight) || 72));
+  const safe = safeViewOf(page.options);
   return (
     <div
       className={`stream stream-${page.options.size} ${items.some((item) => item.format === 'image' || item.format === 'image-list') ? 'stream-images' : ''}`}
-      style={{ '--image-height': `${height}vh` } as React.CSSProperties}
+      style={
+        {
+          '--image-height': `${height}vh`,
+          '--safe-start-w': safe.startWidth,
+          '--safe-end-w': safe.endWidth,
+          '--safe-start-h': safe.startHeight,
+          '--safe-end-h': safe.endHeight,
+        } as React.CSSProperties
+      }
     >
       {items.map((item) => (
         <StreamPost key={item.id} item={item} page={page} ipfsGateway={ipfsGateway} onOpenImage={(item, src) => setOpen({ item, src })} />

@@ -124,15 +124,40 @@ export interface NodeRef {
   url: string;
 }
 
+// `http:`/`https:` may be written without `//` (`http:host`), and the URL parser
+// already treats those as hosts, so keep handing them to it as-is. Any other
+// `scheme://` is explicit too (and then rejected below unless http(s)).
+const EXPLICIT_HTTP_SCHEME_RE = /^https?:/i;
+const SLASHED_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+// A scheme-less paste is only treated as a host when it unambiguously looks like
+// one: a dotted name, localhost, or an IP literal. A lone word such as `garbage`
+// must stay invalid instead of turning into a request to https://garbage.
+function isBareHost(hostname: string): boolean {
+  if (hostname.startsWith('[') && hostname.endsWith(']')) return true; // IPv6 literal
+  const host = hostname.replace(/\.$/, '');
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return true;
+  const labels = host.split('.');
+  return labels.length > 1 && labels.every((label) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label));
+}
+
 export function normalizeNodeUrl(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const hasScheme = EXPLICIT_HTTP_SCHEME_RE.test(trimmed) || SLASHED_SCHEME_RE.test(trimmed);
+  // A host pasted on its own (or after the `@` of a `vs:` ref) defaults to https.
+  const candidate = hasScheme ? trimmed : `https://${trimmed}`;
   let url: URL;
   try {
-    url = new URL(text.trim());
+    url = new URL(candidate);
   } catch {
     return null;
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
   if (url.username || url.password) return null;
+  if (!hasScheme && !isBareHost(url.hostname)) return null;
   return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`;
 }
 

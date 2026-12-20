@@ -1,7 +1,8 @@
 import { AlertTriangle, Compass, RefreshCw, Settings2, Sparkles, Users } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import type { FeedResponse, PageConfig } from '../../../../src/shared/clientapi';
+import { stickyHeaderEnabled } from '../../../../src/shared/clientdefaults';
 import { FORMAT_LABELS, type Format } from '../../../../src/shared/taxonomy';
 import { api } from '../../api';
 import { useApp } from '../../state';
@@ -10,6 +11,7 @@ import { AddNodes } from '../AddNodes';
 import { Chips, Empty, Spinner } from '../ui';
 import { GridLayout, ListLayout, MasonryLayout } from './Cards';
 import { PageIconView } from './icons';
+import { emptyStateVisible, mixToken } from './feedLoad';
 import { PageEditor } from './PageEditor';
 import { ShortsLayout } from './Shorts';
 import { StreamLayout } from './Stream';
@@ -43,7 +45,15 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
   const { state, algorithms, providers } = useApp();
   const [format, setFormat] = useState<Format | null>(null);
   const [seed, setSeed] = useState(() => Math.random().toString(36).slice(2));
+  // Counts refreshes: even if the new seed were to repeat, the refresh count makes the
+  // mix a new key, so the button always asks the nodes for a fresh mix and never reuses
+  // a kept list (a refresh is never answered from memory).
+  const [refresh, setRefresh] = useState(0);
   const [editing, setEditing] = useState(false);
+  const newMix = () => {
+    setSeed(Math.random().toString(36).slice(2));
+    setRefresh((count) => count + 1);
+  };
 
   const settings = state?.settings;
   // While the customize modal is open the feed keeps showing what it already loaded —
@@ -71,7 +81,7 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
     feedPage.source,
     feedPage.query,
     filters,
-    seed,
+    mixToken(seed, refresh),
     settings?.preferences,
     settings?.feedMode,
     enabled.map((node) => node.id),
@@ -88,10 +98,27 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
   // the scroll position with them.
   useFeedScroll(page.id, paged.items.length > 0);
 
+  // The page header sticks just under the site bar, which is itself sticky on wide
+  // screens (and scrolls away on a phone, so the header then sticks to the top edge).
+  const [topbarInset, setTopbarInset] = useState(0);
+  useLayoutEffect(() => {
+    const measure = () => {
+      const topbar = document.querySelector<HTMLElement>('.topbar');
+      const inset = topbar && getComputedStyle(topbar).position === 'sticky' ? Math.round(topbar.getBoundingClientRect().height) : 0;
+      setTopbarInset((current) => (current === inset ? current : inset));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+
   if (!state || !settings) return null;
   if (!algorithms.length) return <Welcome />;
 
   const ipfsGateway = settings.ipfsGateway;
+  const stickyHeader = stickyHeaderEnabled(page.options);
+  const stickyStyle = { '--page-sticky-top': `${topbarInset}px` } as CSSProperties;
+  const headerClass = `page-header${stickyHeader ? ' is-sticky' : ''}`;
   const quick = page.filters.formats.length === 0 && page.layout !== 'shorts';
 
   const empty: ReactNode =
@@ -111,7 +138,7 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
   const actions = (
     <div className="row">
       {page.source === 'feed' && (
-        <button className="ghost icon" title="New mix" aria-label="New mix" onClick={() => setSeed(Math.random().toString(36).slice(2))}>
+        <button className="ghost icon" title="New mix" aria-label="New mix" onClick={newMix}>
           <RefreshCw size={17} />
         </button>
       )}
@@ -136,16 +163,19 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
     ) : null;
 
   const editor = editing && <PageEditor page={page} onClose={closeEditor} />;
+  // "Nothing here yet" is only true once the first request for this mix has settled;
+  // while a page (or a refresh) is loading, the reader sees the loading state instead.
+  const showEmpty = emptyStateVisible({ loaded: paged.loaded, loading: paged.loading, items: paged.items.length, failure: paged.failure });
 
   if (page.layout === 'shorts') {
     // The same wrapper the Videos and Images pages use: its padding and header spacing
     // are the page padding, so the shorts page sits in the page exactly like they do.
     return (
-      <div className="page page-shorts">
+      <div className="page page-shorts" style={stickyStyle}>
         {/* The same header the Videos and Images pages use: the title on the left and
             the refresh and Customize buttons on the right of one normal page row. */}
         {!embedded && (
-          <div className="page-header">
+          <div className={headerClass}>
             <div>
               <h1 className="row" style={{ gap: 10 }}>
                 <PageIconView icon={page.icon} size={24} /> {page.title}
@@ -158,7 +188,7 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
           paged={paged}
           page={page}
           ipfsGateway={ipfsGateway}
-          empty={paged.failure ? <div className="banner danger">{paged.failure}</div> : empty}
+          empty={paged.failure ? <div className="banner danger">{paged.failure}</div> : showEmpty ? empty : null}
         />
         {editor}
       </div>
@@ -168,9 +198,9 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
   const Layout = page.layout === 'list' ? ListLayout : page.layout === 'masonry' ? MasonryLayout : page.layout === 'stream' ? null : GridLayout;
 
   return (
-    <div className={`page ${page.layout === 'stream' ? 'page-stream' : ''}`}>
+    <div className={`page ${page.layout === 'stream' ? 'page-stream' : ''}`} style={stickyStyle}>
       {!embedded && (
-        <div className="page-header">
+        <div className={headerClass}>
           <div>
             <h1 className="row" style={{ gap: 10 }}>
               <PageIconView icon={page.icon} size={24} /> {page.title}
@@ -201,8 +231,10 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
       {errors}
       {paged.failure && paged.items.length === 0 ? (
         <div className="banner danger">{paged.failure}</div>
-      ) : paged.items.length === 0 && !paged.loading ? (
-        empty
+      ) : paged.items.length === 0 ? (
+        showEmpty ? (
+          empty
+        ) : null
       ) : Layout ? (
         <Layout items={paged.items} page={page} inline={embedded} />
       ) : (
@@ -211,7 +243,7 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
       <div ref={sentinel} className="sentinel">
         {paged.loading && (
           <span className="row faint small">
-            <Spinner /> Loading more…
+            <Spinner /> {paged.loaded ? 'Loading more…' : 'Loading…'}
           </span>
         )}
         {paged.done && paged.items.length > 8 && <span className="faint small">That is everything for now</span>}

@@ -278,13 +278,17 @@ export class Registry {
     } catch {
       wanted.add(ref);
     }
-    return this.all().find(
+    const matches = this.all().filter(
       (entry) =>
         wanted.has(entry.id) ||
         (entry.contentId !== undefined && wanted.has(entry.contentId)) ||
         (entry.link !== undefined && wanted.has(entry.link)) ||
         entry.sources.some((source) => wanted.has(source))
     );
+    // One URL can point at both a raw video and its derived .vvsh. A pending entry must
+    // never shadow a listed one, and among listed ones the first inserted wins (the
+    // provider announces the .vvsh before the raw file so the URL opens the chunked stream).
+    return matches.find((entry) => entry.status === 'listed') ?? matches.find((entry) => entry.status === 'blocked') ?? matches[0];
   }
 
   /** Every entry, including expired ones (for administrative views). */
@@ -682,7 +686,10 @@ export class Registry {
   }
 
   lookup(id: string): LookupResult {
-    const entry = this.get(id);
+    // A native entry can be found through one of its sources too: a URL a viewer
+    // pasted (url:…) resolves to the listed content that carries it, so the client can
+    // then open the native manifest under that source-inclusive id.
+    const entry = this.findByRef(id);
     const creatorBlocked = entry && entry.status !== 'pending' && entry.status !== 'blocked' && this.creator(entry.creatorId)?.status === 'blocked';
     const result: LookupResult =
       !entry || entry.status === 'pending'

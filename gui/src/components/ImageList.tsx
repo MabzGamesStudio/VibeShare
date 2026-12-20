@@ -6,7 +6,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { parseImageList, type ImageListImage } from '../../../src/shared/image-list';
 import { parseContentId } from '../../../src/shared/sources';
-import { api, needsResolving, resolveStream, streamUrl } from '../api';
+import { api, needsResolving, resolveStream, resolveStreamSource, streamUrl } from '../api';
 
 /** Session cache: one `/api/lookup` per content id, shared by every image on screen. */
 const verified = new Map<string, Promise<boolean>>();
@@ -77,7 +77,7 @@ export function ImageListView({ id, url, title, variant = 'watch' }: { id?: stri
     (async () => {
       try {
         const target = url ?? streamUrl(base!);
-        const resolved = needsResolving(target) ? await resolveStream(target) : target;
+        const resolved = needsResolving(target) ? await resolveStream(target) : resolveStreamSource(target);
         const bytes = new Uint8Array(await (await fetch(resolved)).arrayBuffer());
         const parsed = parseImageList(bytes);
         if (!alive) return;

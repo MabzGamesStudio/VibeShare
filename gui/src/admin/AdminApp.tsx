@@ -1,4 +1,4 @@
-import { LogOut, Sparkles } from 'lucide-react';
+import { LogOut, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import type { NodeInfo } from '../../../src/shared/protocol';
 import { CodeBox, Loading, Modal, Spinner } from '../components/ui';
@@ -81,6 +81,305 @@ function Login({ onLogin }: { onLogin: () => void }) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// VVSH encoding: FFmpeg/GPU visibility and configuration. The node probes its
+// configured FFmpeg on /v1/admin/encoder; the same server-side validation as the
+// rest of the config applies to the modal's save.
+
+type EncoderMode = 'auto' | 'cpu' | 'gpu';
+
+interface EncoderHardwareInfo {
+  name: string;
+  supported: boolean;
+  listed: boolean;
+  tested: boolean;
+  usable: boolean;
+  device?: string;
+  error?: string;
+}
+
+interface EncoderStatus {
+  settings: { ffmpegPath: string; mode: EncoderMode };
+  executable: { setting: string; path: string; origin: 'config' | 'env' | 'PATH'; exists: boolean };
+  version: string | null;
+  codecs: { vp9: boolean; opus: boolean };
+  usable: boolean;
+  error: string | null;
+  gpu: {
+    available: boolean;
+    selected: string | null;
+    reason: string;
+    hwaccels: string[];
+    devices: string[];
+    encoders: EncoderHardwareInfo[];
+  };
+  effective: { backend: 'ffmpeg' | 'mediabunny'; codec: string | null; gpu: boolean; reason?: string };
+  probedAt: string;
+  testedDraft?: boolean;
+}
+
+const ENCODER_MODE_LABELS: Record<EncoderMode, string> = { auto: 'Auto', cpu: 'CPU', gpu: 'GPU' };
+
+function encoderOriginLabel(origin: EncoderStatus['executable']['origin']): string {
+  return origin === 'config' ? 'configured path' : origin === 'env' ? 'VIBESHARE_FFMPEG' : 'PATH';
+}
+
+function encoderBackendLabel(status: EncoderStatus): string {
+  if (status.effective.backend === 'mediabunny') return 'Mediabunny fallback';
+  return status.effective.gpu ? `FFmpeg · GPU (${status.effective.codec})` : 'FFmpeg · CPU (libvpx-vp9)';
+}
+
+function encoderBackendBadge(status: EncoderStatus): string {
+  if (status.effective.backend !== 'ffmpeg') return 'warn';
+  return status.effective.gpu ? 'accent' : 'ok';
+}
+
+/** Read-only probe result, shared by the Overview card and the configure modal's test. */
+function EncoderStatusView({ status }: { status: EncoderStatus }) {
+  const gpu = status.gpu;
+  return (
+    <div className="form-stack">
+      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+        <span className={`badge ${encoderBackendBadge(status)}`}>{encoderBackendLabel(status)}</span>
+        <span className="small muted">Configured mode: {ENCODER_MODE_LABELS[status.settings.mode]}</span>
+        <span className="tiny faint">probed {timeAgo(status.probedAt)}</span>
+      </div>
+      {status.effective.reason && <div className="banner info small">{status.effective.reason}</div>}
+      {status.error && <div className="banner danger small">{status.error}</div>}
+      <div className="form-grid">
+        <div>
+          <div className="tiny faint">FFmpeg executable</div>
+          <div className="mono small" style={{ wordBreak: 'break-all' }}>
+            {status.executable.path}
+          </div>
+          <div className="tiny faint">
+            from {encoderOriginLabel(status.executable.origin)}
+            {status.executable.exists ? '' : ' · not found'}
+          </div>
+        </div>
+        <div>
+          <div className="tiny faint">Version</div>
+          <div className="small">{status.version ?? 'Not available'}</div>
+        </div>
+        <div>
+          <div className="tiny faint">Required encoders</div>
+          <div className="small">
+            VP9 (libvpx-vp9): <span className={`badge ${status.codecs.vp9 ? 'ok' : 'danger'}`}>{status.codecs.vp9 ? 'present' : 'missing'}</span>{' '}
+            Opus (libopus): <span className={`badge ${status.codecs.opus ? 'ok' : 'danger'}`}>{status.codecs.opus ? 'present' : 'missing'}</span>
+          </div>
+        </div>
+      </div>
+      <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }} className="form-stack">
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <strong className="small">GPU acceleration</strong>
+          <span className={`badge ${gpu.available ? 'ok' : 'warn'}`}>{gpu.available ? `Usable: ${gpu.selected}` : 'Not usable'}</span>
+          {gpu.available && !status.effective.gpu && <span className="tiny faint">usable, but the configured mode is CPU</span>}
+        </div>
+        <div className="small muted">{gpu.reason}</div>
+        <div className="tiny faint">
+          FFmpeg hwaccels: {gpu.hwaccels.length ? gpu.hwaccels.join(', ') : 'none reported'} · Devices:{' '}
+          {gpu.devices.length ? gpu.devices.join(', ') : 'none found'}
+        </div>
+        {gpu.encoders.length > 0 && (
+          <div className="form-stack" style={{ gap: 4 }}>
+            {gpu.encoders.map((encoder) => (
+              <div key={encoder.name} className="small">
+                <span className="mono">{encoder.name}</span>{' '}
+                <span className={`badge ${encoder.usable ? 'ok' : 'warn'}`}>
+                  {encoder.usable ? 'usable' : encoder.supported ? (encoder.tested ? 'failed test' : 'not tested') : 'unsupported'}
+                </span>
+                {encoder.device && <span className="tiny faint"> on {encoder.device}</span>}
+                {encoder.error && <div className="tiny faint">{encoder.error}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="tiny faint">
+          Hardware VP9 is experimental: a candidate must pass a real test encode before the node will use it, and a hardware failure during a
+          conversion automatically falls back to CPU libvpx-vp9. VAAPI/QSV need a Linux DRM render node; NVENC needs NVIDIA drivers.
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EncoderConfigModal({
+  status,
+  onClose,
+  onSaved,
+}: {
+  status: EncoderStatus;
+  onClose: () => void;
+  onSaved: (status: EncoderStatus) => void;
+}) {
+  const [ffmpegPath, setFfmpegPath] = useState(status.settings.ffmpegPath);
+  const [mode, setMode] = useState<EncoderMode>(status.settings.mode);
+  const [tested, setTested] = useState<EncoderStatus | null>(null);
+  const [busy, setBusy] = useState<'test' | 'save' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const draft = { ffmpegPath: ffmpegPath.trim(), mode };
+  const edit = () => setTested(null);
+
+  const test = async () => {
+    setBusy('test');
+    setError(null);
+    try {
+      setTested(await admin<EncoderStatus>('/v1/admin/encoder/test', { body: draft }));
+    } catch (e) {
+      setTested(null);
+      setError(message(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const save = async () => {
+    setBusy('save');
+    setError(null);
+    try {
+      await admin('/v1/admin/config', { method: 'PUT', body: { encoder: draft } });
+      onSaved(await admin<EncoderStatus>('/v1/admin/encoder'));
+      onClose();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Modal
+      title="Configure VVSH encoder"
+      onClose={onClose}
+      wide
+      actions={
+        <>
+          <button onClick={onClose} disabled={busy !== null}>
+            Cancel
+          </button>
+          <button onClick={() => void test()} disabled={busy !== null}>
+            {busy === 'test' ? <Spinner /> : <RefreshCw size={14} />} Test settings
+          </button>
+          <button className="primary" onClick={() => void save()} disabled={busy !== null}>
+            {busy === 'save' ? <Spinner /> : 'Save'}
+          </button>
+        </>
+      }
+    >
+      <div className="form-stack">
+        {error && <div className="banner danger small">{error}</div>}
+        <label className="field">
+          FFmpeg executable
+          <input
+            value={ffmpegPath}
+            onChange={(e) => {
+              setFfmpegPath(e.target.value);
+              edit();
+            }}
+            placeholder="ffmpeg (from PATH)"
+            spellCheck={false}
+          />
+          <span className="hint">
+            An absolute path or a command name. Leave empty to use <code>VIBESHARE_FFMPEG</code>, then <code>ffmpeg</code> on PATH. Currently
+            effective: <code>{status.executable.path}</code> from {encoderOriginLabel(status.executable.origin)}.
+          </span>
+        </label>
+        <label className="field">
+          Encoder mode
+          <select
+            value={mode}
+            onChange={(e) => {
+              setMode(e.target.value as EncoderMode);
+              edit();
+            }}
+          >
+            <option value="auto">Auto — use GPU when a hardware VP9 encoder passes the probe, otherwise CPU</option>
+            <option value="cpu">CPU — always libvpx-vp9</option>
+            <option value="gpu">GPU — prefer hardware VP9; fall back to CPU when it is not usable</option>
+          </select>
+          <span className="hint">
+            Auto and GPU only select a hardware encoder when its test encode passes; GPU encodes are experimental and a hardware failure during a
+            conversion automatically retries on CPU. Mediabunny stays the fallback when FFmpeg is not usable.
+          </span>
+        </label>
+        {tested && (
+          <div className="card form-stack" style={{ padding: 12 }}>
+            <strong className="small">{tested.testedDraft ? 'Test result (draft settings — not saved)' : 'Test result'}</strong>
+            <EncoderStatusView status={tested} />
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/** VVSH encoding card: used in the provider Overview and the Settings group. */
+function EncoderPanel() {
+  const [status, setStatus] = useState<EncoderStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [configuring, setConfiguring] = useState(false);
+  const [, show] = useToast();
+
+  const load = useCallback(async (force = false) => {
+    setBusy(true);
+    try {
+      const next = force
+        ? await admin<EncoderStatus>('/v1/admin/encoder/test', { body: {} })
+        : await admin<EncoderStatus>('/v1/admin/encoder');
+      setStatus(next);
+      setError(null);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  return (
+    <div className="card form-stack">
+      <div className="row between" style={{ alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+        <div>
+          <h3>Video encoding</h3>
+          <p className="small muted" style={{ margin: '4px 0 0' }}>
+            VVSH conversions use FFmpeg when it is usable, otherwise the Mediabunny fallback. Settings apply to the next conversion without a
+            restart.
+          </p>
+        </div>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <button className="small" disabled={busy} onClick={() => void load(true)} title="Run the FFmpeg/GPU probe again">
+            {busy ? <Spinner /> : <RefreshCw size={14} />} Re-probe
+          </button>
+          <button className="small primary" disabled={!status || busy} onClick={() => setConfiguring(true)}>
+            <SlidersHorizontal size={14} /> Configure encoder
+          </button>
+        </div>
+      </div>
+      {error && <div className="banner danger small">{error}</div>}
+      {!status && !error && (
+        <div className="small muted">
+          <Spinner /> Probing FFmpeg and GPU encoding…
+        </div>
+      )}
+      {status && <EncoderStatusView status={status} />}
+      {configuring && status && (
+        <EncoderConfigModal
+          status={status}
+          onClose={() => setConfiguring(false)}
+          onSaved={(next) => {
+            setStatus(next);
+            show('Encoder settings saved — they apply to the next conversion.');
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
 function Overview({ status }: { status: Status }) {
   const info = status.info;
   return (
@@ -98,6 +397,7 @@ function Overview({ status }: { status: Status }) {
           </p>
         )}
       </div>
+      {info.type === 'provider' && <EncoderPanel />}
       <div className="stat-grid">
         <div className="stat">
           <div className="label">Accounts</div>
@@ -1778,6 +2078,12 @@ const PROVIDER_GROUPS: FieldGroup[] = [
         hint: 'Pushed content (uploads, peer pushes, vvsh manifests) goes straight into the catalog and is served. Off — the default — keeps it in the Review queue until you accept it or a trusted algorithm search node lists it.',
       },
     ],
+  },
+  {
+    id: 'encoder',
+    label: 'Video encoding',
+    fields: [],
+    extra: () => <EncoderPanel />,
   },
   {
     id: 'prices',

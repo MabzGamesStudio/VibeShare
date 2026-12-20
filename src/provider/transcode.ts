@@ -4,7 +4,8 @@ import { log } from '../shared/node/log.js';
 import type { TraceStore } from '../shared/node/tracing-node.js';
 import type { VvshBuildConfig } from '../shared/vvsh-encode.js';
 import { transcodeVvshChunks } from '../shared/vvsh-transcode.js';
-import { ffmpegAvailable, transcodeVvshFfmpeg } from './ffmpeg.js';
+import { currentEncoderConfig, probeEncoder } from './encoder.js';
+import { transcodeVvshFfmpeg } from './ffmpeg.js';
 
 let registered = false;
 let warned = false;
@@ -37,7 +38,7 @@ export { ffmpegAvailable } from './ffmpeg.js';
 
 /** Which implementation this Node-side converter will actually use. */
 export async function vvshEncoderBackend(): Promise<'ffmpeg' | 'mediabunny'> {
-  return (await ffmpegAvailable(traces)) ? 'ffmpeg' : 'mediabunny';
+  return (await probeEncoder(currentEncoderConfig(), { traces })).effective.backend;
 }
 
 export async function transcodeVvshWebm(
@@ -54,7 +55,8 @@ export async function transcodeVvshWebm(
   try {
     let webm: Record<string, Uint8Array[]>;
     let encoder: 'ffmpeg' | 'mediabunny';
-    if (await ffmpegAvailable(traces)) {
+    const plan = await probeEncoder(currentEncoderConfig(), { traces });
+    if (plan.effective.backend === 'ffmpeg') {
       encoder = 'ffmpeg';
       webm = await transcodeVvshFfmpeg(source, config, totalSeconds, onProgress, traces);
     } else {

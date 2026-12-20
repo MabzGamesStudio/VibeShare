@@ -1,6 +1,6 @@
 // Default client settings, preset pages and helpers shared by the desktop/CLI client
 // and the static web client. Browser-safe: no Node imports.
-import { DEFAULT_SHORT_BUTTONS, SHORT_BUTTONS, type BloomFilterSettings, type PageConfig, type PageFilters, type PagePreset, type Settings } from './clientapi.js';
+import { DEFAULT_SHORT_BUTTONS, SHORT_BUTTONS, type BloomFilterSettings, type PageConfig, type PageFilters, type PagePreset, type SafeViewArea, type Settings } from './clientapi.js';
 import { defaultTraceSettings, normalizeTraceSettings } from './tracing.js';
 import { BLOOM_EXPECTED_ITEMS, BLOOM_EXPECTED_MAX } from './bloom.js';
 import type { Preferences } from './protocol.js';
@@ -30,6 +30,59 @@ const NO_FILTERS: PageFilters = {
   creatorKinds: [],
   blockedTopicIds: DEFAULT_BLOCKED_TOPICS.map(topicIdOf),
 };
+
+/** The option fields that hold a page's safe viewing area. */
+export const SAFE_VIEW_FIELDS = ['safeStartWidth', 'safeEndWidth', 'safeStartHeight', 'safeEndHeight'] as const;
+/** The narrowest a safe viewing area may get, as a percentage of the screen. */
+export const SAFE_VIEW_MIN_SPAN = 10;
+/** The safe viewing area of a page that never set one: the whole screen. */
+export const FULL_SAFE_VIEW: SafeViewArea = { startWidth: 0, endWidth: 100, startHeight: 0, endHeight: 100 };
+
+/** One edge of a safe viewing area: a whole percentage of the screen, 0–100. */
+function safeEdge(value: unknown, fallback: number): number {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(100, Math.max(0, Math.round(number)));
+}
+
+/** Keeps a start/end pair in order with at least {@link SAFE_VIEW_MIN_SPAN} between them. */
+function safePair(start: unknown, end: unknown, fallbackStart: number, fallbackEnd: number): [number, number] {
+  let from = safeEdge(start, fallbackStart);
+  let to = safeEdge(end, fallbackEnd);
+  if (to < from + SAFE_VIEW_MIN_SPAN) to = Math.min(100, from + SAFE_VIEW_MIN_SPAN);
+  if (to < from + SAFE_VIEW_MIN_SPAN) from = Math.max(0, to - SAFE_VIEW_MIN_SPAN);
+  return [from, to];
+}
+
+/**
+ * Snaps a safe viewing area's edges onto the screen and keeps it at least
+ * {@link SAFE_VIEW_MIN_SPAN} wide and tall, so the media can never vanish.
+ */
+export function clampSafeView(area: Partial<SafeViewArea> | undefined): SafeViewArea {
+  const [startWidth, endWidth] = safePair(area?.startWidth, area?.endWidth, FULL_SAFE_VIEW.startWidth, FULL_SAFE_VIEW.endWidth);
+  const [startHeight, endHeight] = safePair(area?.startHeight, area?.endHeight, FULL_SAFE_VIEW.startHeight, FULL_SAFE_VIEW.endHeight);
+  return { startWidth, endWidth, startHeight, endHeight };
+}
+
+/** The safe viewing area a page's options describe; edges they leave out stay full screen. */
+export function safeViewOf(options: Partial<PageConfig['options']> | undefined): SafeViewArea {
+  return clampSafeView({
+    startWidth: options?.safeStartWidth,
+    endWidth: options?.safeEndWidth,
+    startHeight: options?.safeStartHeight,
+    endHeight: options?.safeEndHeight,
+  });
+}
+
+/** Whether a page keeps its header at the top while scrolling: on unless turned off. */
+export function stickyHeaderEnabled(options: Partial<PageConfig['options']> | undefined): boolean {
+  return options?.stickyHeader !== false;
+}
+
+/** Whether a page's layout shows media in a safe viewing area (shorts, and the image stream). */
+export function usesSafeView(layout: PageConfig['layout']): boolean {
+  return layout === 'shorts' || layout === 'stream';
+}
 
 export function presetPage(preset: PagePreset): PageConfig {
   switch (preset) {
@@ -301,6 +354,17 @@ export function normalizePage(page: Partial<PageConfig> & { id: string }): PageC
   } as PageConfig;
   // The 2D canvas layout is gone: pages that used it fall back to the grid.
   if ((normalized.layout as string) === 'canvas') normalized.layout = 'grid';
+  // The header sticks by default — also on pages saved before the option existed (unset).
+  normalized.options.stickyHeader = stickyHeaderEnabled(normalized.options);
+  // A safe viewing area is always whole-screen until the page narrows it, and is kept
+  // for any page that uses it or ever saved one (so changing layout does not lose it).
+  if (usesSafeView(normalized.layout) || SAFE_VIEW_FIELDS.some((field) => page.options?.[field] !== undefined)) {
+    const safe = safeViewOf(normalized.options);
+    normalized.options.safeStartWidth = safe.startWidth;
+    normalized.options.safeEndWidth = safe.endWidth;
+    normalized.options.safeStartHeight = safe.startHeight;
+    normalized.options.safeEndHeight = safe.endHeight;
+  }
   return normalized;
 }
 
@@ -547,6 +611,14 @@ export function applySettingsPatch(current: Settings, patch: Partial<Settings>):
     page.options.columns = Math.min(8, Math.max(0, Math.round(Number(page.options.columns) || 0)));
     if (!['small', 'medium', 'large'].includes(page.options.size)) page.options.size = 'medium';
     if (page.options.imageHeight !== undefined) page.options.imageHeight = Math.min(100, Math.max(10, Math.round(Number(page.options.imageHeight) || 72)));
+    page.options.stickyHeader = stickyHeaderEnabled(page.options);
+    if (usesSafeView(page.layout) || SAFE_VIEW_FIELDS.some((field) => page.options[field] !== undefined)) {
+      const safe = safeViewOf(page.options);
+      page.options.safeStartWidth = safe.startWidth;
+      page.options.safeEndWidth = safe.endWidth;
+      page.options.safeStartHeight = safe.startHeight;
+      page.options.safeEndHeight = safe.endHeight;
+    }
     if (page.filters.maxRating && !RATINGS.includes(page.filters.maxRating)) delete page.filters.maxRating;
   }
   return next;

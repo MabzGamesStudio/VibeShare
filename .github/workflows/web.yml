@@ -68,8 +68,15 @@ jobs:
         run: |
           mkdir -p "pages/$DIRECTORY"
           rsync -a --delete site/ "pages/$DIRECTORY/"
+          # GitHub Pages reads a project site's 404 page only from the repository root.
+          # The built 404.html walks up to the folder that holds sw.js and boots the
+          # client there, so old deep links (`…/vibeShare/watch/<id>`) keep opening the
+          # app and are rewritten to query routes. Leave an existing root 404 alone.
+          if [ ! -f pages/404.html ]; then
+            cp "pages/$DIRECTORY/404.html" pages/404.html
+          fi
           cd pages
-          git add -A "$DIRECTORY"
+          git add -A "$DIRECTORY" 404.html
           if git diff --cached --quiet; then
             echo "Nothing changed."
             exit 0

@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { FeedItem } from '../../../../src/shared/clientapi';
 import { platformOf } from '../../../../src/shared/sources';
-import { controlEmbed, nodePreviewOf, placeholderFor, playableFor, previewsEnabled, useMediaSrc, type Playable } from '../../media';
+import { controlEmbed, nodePreviewOf, placeholderFor, playableFor, previewsEnabled, useDisplaySrc, useMediaSrc, useThumbnailSrc, type Playable } from '../../media';
 import { gradientFor, viewPath } from '../../util';
 import { FormatIcon } from '../ContentCard';
 
@@ -13,10 +13,12 @@ export function Poster({ item, src, fit = 'cover' }: { item: FeedItem; src?: str
   const blocked = placeholderFor(item);
   // Cookies off: nothing loads from the platform, but the preview the algorithm node
   // keeps of the content is ours and still stands in for the video's preview.
-  const image = useMediaSrc(previewsEnabled() ? (blocked ? nodePreviewOf(item) : (src ?? item.thumbnailUrl)) : undefined);
-  if (!image || failed) {
+  const media = useDisplaySrc(previewsEnabled() ? (blocked ? nodePreviewOf(item) : (src ?? item.thumbnailUrl)) : undefined);
+  const image = failed ? undefined : media.src;
+  if (!image || media.failed) {
     return (
-      <div className="poster poster-empty" style={{ background: gradientFor(item.id) }}>
+      <div className="poster poster-empty" style={{ background: gradientFor(item.id) }} aria-busy={media.loading || undefined}>
+        {media.loading && <div className="image-skeleton" />}
         <FormatIcon format={item.format} size={46} />
         {blocked && (
           <div className="poster-placeholder">
@@ -63,6 +65,9 @@ export function MediaView({ item, active, paused = false, muted, loop = true, co
   const media = useRef<HTMLVideoElement | null>(null);
   const frame = useRef<HTMLIFrameElement | null>(null);
   const mediaSrc = useMediaSrc(playable && playable.kind !== 'iframe' && playable.kind !== 'none' ? playable.src : undefined);
+  // A native video's poster is a node thumbnail just like a card's preview: it has
+  // to be decrypted into a blob URL, never handed to the browser as a raw /v1 link.
+  const poster = useThumbnailSrc(playable?.kind === 'video' && previewsEnabled() ? (posterSrc ?? item.thumbnailUrl) : undefined);
 
   useEffect(() => setFailed(0), [item.id]);
 
@@ -150,7 +155,7 @@ export function MediaView({ item, active, paused = false, muted, loop = true, co
         key={playable.src}
         className={`media-${fit} ${playable.kind === 'audio' ? 'media-audio' : ''}`}
         src={mediaSrc}
-        poster={playable.kind === 'video' && previewsEnabled() ? (posterSrc ?? item.thumbnailUrl) : undefined}
+        poster={poster.failed ? undefined : poster.src}
         muted={muted}
         loop={loop}
         playsInline

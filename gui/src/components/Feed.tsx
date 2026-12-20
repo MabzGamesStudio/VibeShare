@@ -4,6 +4,7 @@ import type { FeedResponse, PageConfig } from '../../../src/shared/clientapi';
 import { presetPage } from '../../../src/shared/clientdefaults';
 import { useApp } from '../state';
 import { GridLayout } from './feed/Cards';
+import { emptyStateVisible } from './feed/feedLoad';
 import { usePaged, useSentinel } from './feed/usePaged';
 import { Empty, Spinner } from './ui';
 
@@ -37,19 +38,19 @@ export function Feed({ load, deps, empty }: { load: (cursor?: string) => Promise
       )}
       {paged.failure && !paged.items.length ? (
         <div className="banner danger">{paged.failure}</div>
-      ) : paged.items.length === 0 && !paged.loading ? (
+      ) : emptyStateVisible({ loaded: paged.loaded, loading: paged.loading, items: paged.items.length, failure: paged.failure }) ? (
         (empty ?? (
           <Empty icon={<Compass size={42} />} title="Nothing here yet">
             <p>Your algorithm nodes returned no content for these filters.</p>
           </Empty>
         ))
-      ) : (
+      ) : paged.items.length > 0 ? (
         <GridLayout items={paged.items} page={CARD_PAGE} />
-      )}
+      ) : null}
       <div ref={sentinel} className="sentinel">
         {paged.loading && (
           <span className="row faint small">
-            <Spinner /> Loading more…
+            <Spinner /> {paged.loaded ? 'Loading more…' : 'Loading…'}
           </span>
         )}
       </div>

@@ -126,7 +126,11 @@ function GridCard({ item, page, inline }: { item: FeedItem; page: PageConfig; in
 
 export function GridLayout({ items, page, inline = false }: { items: FeedItem[]; page: PageConfig; inline?: boolean }) {
   const { columns, size } = page.options;
-  const style = { gridTemplateColumns: columns ? `repeat(${columns}, minmax(0, 1fr))` : `repeat(auto-fill, minmax(${MIN_WIDTH[size]}px, 1fr))` };
+  // The preferred width is a floor for "auto-fill", but never wider than the grid itself:
+  // a "large" card on a phone takes the whole row instead of pushing the page sideways.
+  const style = {
+    gridTemplateColumns: columns ? `repeat(${columns}, minmax(0, 1fr))` : `repeat(auto-fill, minmax(min(100%, ${MIN_WIDTH[size]}px), 1fr))`,
+  };
   return (
     <div className="grid" style={style}>
       {items.map((item) => (

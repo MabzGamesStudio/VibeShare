@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, statfs, writeFile } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { request, RemoteError } from '../../shared/node/http.js';
 import type { TraceStore } from '../../shared/node/tracing-node.js';
 import { signS3Request } from './s3sign.js';
@@ -14,10 +14,14 @@ export interface BlobBackend {
   readonly id: string;
   readonly type: string;
   readonly writable: boolean;
+  /** Exact resolved location for the dashboard: an absolute directory, bucket, or endpoint. */
+  readonly location: string;
   /** Stores a blob; returns a locator when the backend names blobs itself (IPFS CIDs). */
   put(key: string, data: Buffer): Promise<string | undefined>;
   get(key: string, locator?: string): Promise<Buffer | null>;
   delete(key: string, locator?: string): Promise<void>;
+  /** Replaces an already-stored blob in place (used when changing at-rest compression). */
+  replace?(key: string, data: Buffer, locator?: string): Promise<string | undefined>;
   check(): Promise<{ ok: boolean; detail: string }>;
 }
 
@@ -120,6 +124,7 @@ function backendTrace(
 export class MemoryBackend implements BlobBackend {
   readonly type = 'memory';
   readonly writable: boolean;
+  readonly location = 'memory (process-local; cleared on restart)';
   private blobs = new Map<string, Buffer>();
   constructor(
     readonly id: string,
@@ -138,6 +143,11 @@ export class MemoryBackend implements BlobBackend {
     backendTrace(this.traces, this.id, 'dependency', 'get', key, { found: Boolean(data), bytes: data?.length ?? 0 });
     return data;
   }
+  async replace(key: string, data: Buffer) {
+    this.blobs.set(key, Buffer.from(data));
+    backendTrace(this.traces, this.id, 'dependency', 'replace', key, { bytes: data.length });
+    return undefined;
+  }
   async delete(key: string) {
     this.blobs.delete(key);
     backendTrace(this.traces, this.id, 'dependency', 'delete', key);
@@ -150,6 +160,8 @@ export class MemoryBackend implements BlobBackend {
 export class LocalBackend implements BlobBackend {
   readonly type = 'local';
   readonly writable: boolean;
+  /** Absolute directory the operator's relative path resolves to. */
+  readonly location: string;
   private dir: string;
   constructor(
     readonly id: string,
@@ -157,7 +169,8 @@ export class LocalBackend implements BlobBackend {
     dataDir: string | null,
     private readonly traces?: TraceStore
   ) {
-    this.dir = isAbsolute(config.path) || !dataDir ? config.path : join(dataDir, config.path);
+    this.dir = resolve(isAbsolute(config.path) || !dataDir ? config.path : join(dataDir, config.path));
+    this.location = this.dir;
     this.writable = config.write !== false;
   }
   private file(key: string) {
@@ -174,6 +187,15 @@ export class LocalBackend implements BlobBackend {
     await writeFile(temp, data);
     await rename(temp, file);
     backendTrace(this.traces, this.id, 'dependency', 'put', key, { bytes: data.length });
+    return undefined;
+  }
+  async replace(key: string, data: Buffer) {
+    const file = this.file(key);
+    await mkdir(join(this.dir, shard(key)), { recursive: true });
+    const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    await writeFile(temp, data);
+    await rename(temp, file);
+    backendTrace(this.traces, this.id, 'dependency', 'replace', key, { bytes: data.length });
     return undefined;
   }
   async get(key: string) {
@@ -208,11 +230,13 @@ export class LocalBackend implements BlobBackend {
 export class S3Backend implements BlobBackend {
   readonly type = 's3';
   readonly writable: boolean;
+  readonly location: string;
   constructor(
     readonly id: string,
     private config: S3BackendConfig,
     private readonly traces?: TraceStore
   ) {
+    this.location = `s3://${config.bucket}${config.prefix ? `/${config.prefix.replace(/^\/+/, '')}` : ''} (${config.endpoint})`;
     this.writable = config.write !== false;
   }
 
@@ -260,6 +284,9 @@ export class S3Backend implements BlobBackend {
     this.traceCall('put', key, 'PUT', url, started, response.status, { bytes: data.length });
     return undefined;
   }
+  async replace(key: string, data: Buffer) {
+    return this.put(key, data);
+  }
   async get(key: string) {
     const url = this.url(key);
     const started = Date.now();
@@ -305,12 +332,14 @@ export class S3Backend implements BlobBackend {
 export class WebDavBackend implements BlobBackend {
   readonly type = 'webdav';
   readonly writable: boolean;
+  readonly location: string;
   private madeDirs = new Set<string>();
   constructor(
     readonly id: string,
     private config: WebDavBackendConfig,
     private readonly traces?: TraceStore
   ) {
+    this.location = config.url;
     this.writable = config.write !== false;
   }
   private headers(): Record<string, string> {
@@ -342,6 +371,9 @@ export class WebDavBackend implements BlobBackend {
     }
     backendTrace(this.traces, this.id, 'dependency', 'put', key, { url: target, method: 'PUT', ms: Date.now() - started, status: response.status, bytes: data.length });
     return undefined;
+  }
+  async replace(key: string, data: Buffer) {
+    return this.put(key, data);
   }
   async get(key: string) {
     const target = `${this.base()}/${shard(key)}/${key}`;
@@ -382,11 +414,13 @@ export class WebDavBackend implements BlobBackend {
 export class IpfsBackend implements BlobBackend {
   readonly type = 'ipfs';
   readonly writable: boolean;
+  readonly location: string;
   constructor(
     readonly id: string,
     private config: IpfsBackendConfig,
     private readonly traces?: TraceStore
   ) {
+    this.location = `IPFS API ${config.apiUrl}`;
     this.writable = config.write !== false;
   }
   private api(path: string): string {
@@ -418,6 +452,11 @@ export class IpfsBackend implements BlobBackend {
     }
     backendTrace(this.traces, this.id, 'dependency', 'put', key, { url: target, method: 'POST', ms: Date.now() - started, status: response.status, bytes: data.length });
     return result.Hash;
+  }
+  async replace(key: string, data: Buffer, locator?: string) {
+    const next = await this.put(key, data);
+    if (locator && locator !== next) await this.delete(key, locator);
+    return next;
   }
   async get(_key: string, locator?: string) {
     if (!locator) {
@@ -463,11 +502,14 @@ export class IpfsBackend implements BlobBackend {
 export class HttpBackend implements BlobBackend {
   readonly type = 'http';
   readonly writable = false;
+  readonly location: string;
   constructor(
     readonly id: string,
     private config: HttpBackendConfig,
     private readonly traces?: TraceStore
-  ) {}
+  ) {
+    this.location = config.baseUrl;
+  }
   async put(): Promise<string | undefined> {
     throw new Error('HTTP mirrors are read-only');
   }
@@ -507,6 +549,7 @@ export class ProviderBackend implements BlobBackend {
     readonly id: string,
     private fetchChunk: (key: string) => Promise<Buffer | null>,
     private describe: () => Promise<{ ok: boolean; detail: string }>,
+    readonly location: string,
     private readonly traces?: TraceStore
   ) {}
   async put(): Promise<string | undefined> {

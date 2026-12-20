@@ -1,6 +1,32 @@
 // Starts the web client's backend: a service worker when the browser has them, the page
 // itself otherwise.
+import { APP_BASE } from '../util';
+
 export type BackendMode = 'worker' | 'page';
+
+/** The app folder as a URL ending in `/`; the base is always a folder, never a document. */
+function appFolder(base: URL): URL {
+  const folder = new URL(base.href);
+  if (!folder.pathname.endsWith('/')) folder.pathname += '/';
+  folder.search = '';
+  folder.hash = '';
+  return folder;
+}
+
+/**
+ * The worker script is beside the app's assets, resolved from the script's own folder
+ * rather than from the document. A slash-less in-app URL (for example
+ * `…/vibeShare?watch=…`) would otherwise register `…/pages/sw.js` for scope
+ * `…/pages/`, leaving the worker unable to intercept `…/vibeShare/api/…` requests.
+ */
+export function workerScriptUrl(base: URL = APP_BASE): string {
+  return new URL('sw.js', appFolder(base)).href;
+}
+
+/** The scope of the worker: the whole app folder, including its trailing slash. */
+export function workerScope(base: URL = APP_BASE): string {
+  return appFolder(base).pathname;
+}
 
 function controllerChange(timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -17,7 +43,7 @@ function controllerChange(timeoutMs: number): Promise<boolean> {
 }
 
 async function startWorker(): Promise<boolean> {
-  await navigator.serviceWorker.register('sw.js', { scope: './' });
+  await navigator.serviceWorker.register(workerScriptUrl(), { scope: workerScope() });
   const registration = await navigator.serviceWorker.ready;
   if (navigator.serviceWorker.controller) return true;
   // First visit (the worker takes over open pages when it activates) or a hard reload.

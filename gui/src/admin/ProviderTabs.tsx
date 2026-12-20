@@ -12,6 +12,21 @@ import { ManualContentSync } from './ManualContentSync';
 import { StorageJobs } from './StorageJobs';
 import { freeSlots, holderState, jobOutcomeLong, jobTags } from './job-state';
 
+type CompressionMode = 'gzip' | 'vvsh' | 'none';
+
+interface CompressionReport {
+  mode: CompressionMode;
+  effective: 'gzip' | 'none';
+  objects: number;
+  rewritten: number;
+  unchanged: number;
+  shared: number;
+  unknown: number;
+  missing: number;
+  failed: number;
+  errors: string[];
+}
+
 interface ContentRow {
   cid: string;
   name: string;
@@ -308,7 +323,7 @@ function Content() {
 }
 
 export interface ContentDetailsData {
-  record: ContentRow & { chunks: number; creatorEdit?: { id: string; name?: string } };
+  record: ContentRow & { chunks: number; creatorEdit?: { id: string; name?: string }; compression?: CompressionMode };
   manifest?: {
     name: string;
     mime: string;
@@ -320,7 +335,18 @@ export interface ContentDetailsData {
     creator?: { id: string; name?: string; kind?: string };
     vvsh?: VvshFile;
   };
-  chunks?: { id: string; size: number; backends: string[] }[];
+  chunks?: { id: string; size: number; backends: string[]; stored?: Record<string, { bytes: number; compressed: boolean }> }[];
+  compression?: {
+    mode: CompressionMode | null;
+    default: CompressionMode;
+    effective: 'gzip' | 'none';
+    /** Unique stored objects, including the whole VVSH tree; absent if the manifest is unreadable. */
+    objects?: number;
+    complete?: boolean;
+    missing?: number;
+    /** Physical copies by encoding, from the store's per-copy metadata. */
+    copies?: { compressed: number; raw: number; unknown: number };
+  };
   tier?: {
     cid: string;
     tier: string;
@@ -715,7 +741,26 @@ function ContentDetailsTab({ data, cid, reload }: { data: ContentDetailsData; ci
   const [editSources, setEditSources] = useState('');
   const [editDuplicates, setEditDuplicates] = useState('');
   const [showVvsh, setShowVvsh] = useState(false);
+  const [compressionMode, setCompressionMode] = useState<CompressionMode>(data.compression?.mode ?? data.compression?.default ?? 'gzip');
+  const [compressing, setCompressing] = useState(false);
+  const [compressionReport, setCompressionReport] = useState<CompressionReport | null>(null);
   const [toast, show] = useToast();
+
+  const applyCompression = async () => {
+    setCompressing(true);
+    try {
+      const answer = await admin<{ record: unknown; result: CompressionReport }>(
+        `/v1/admin/content/${encodeURIComponent(cid)}/compression`,
+        { body: { compression: compressionMode } }
+      );
+      setCompressionReport(answer.result);
+      reload();
+    } catch (e) {
+      show(message(e));
+    } finally {
+      setCompressing(false);
+    }
+  };
 
   const startEdit = () => {
     setCreatorName(creator?.name ?? '');
@@ -855,6 +900,54 @@ function ContentDetailsTab({ data, cid, reload }: { data: ContentDetailsData; ci
       )}
       {meta.description && <p className="small">{meta.description}</p>}
       {showVvsh && data.manifest?.vvsh && <VvshModal vvsh={data.manifest.vvsh} onClose={() => setShowVvsh(false)} />}
+      <div className="card form-stack">
+        <strong>Storage compression</strong>
+        <p className="hint">
+          Stored data is chunks, not one logical file: raw files, audio/video and .vvsh objects are content-addressed chunks or objects.
+          Compression wraps each owned chunk separately, and only when gzip makes it smaller — chunk ids, hashes, ranges and streaming stay
+          byte-exact. Already-compressed MP4/WebM/VP9 payloads usually gain little (about 0–5%) and stay raw when gzip would grow them.
+          Shared chunks (also used by another content) and objects whose ownership cannot be verified are left as they are. Existing blobs
+          are not rewritten until you apply; applying again is safe and never double-compresses.
+        </p>
+        <div className="row" style={{ gap: 8, alignItems: 'flex-end' }}>
+          <label className="field" style={{ marginBottom: 0 }}>
+            Mode for this content
+            <select value={compressionMode} disabled={compressing} onChange={(e) => setCompressionMode(e.target.value as CompressionMode)}>
+              <option value="gzip">Compress all stored chunks</option>
+              <option value="vvsh">Compress VVSH chunks only</option>
+              <option value="none">No compression</option>
+            </select>
+          </label>
+          <button className="small primary" disabled={compressing} onClick={() => void applyCompression()}>
+            {compressing ? 'Applying…' : 'Apply'}
+          </button>
+        </div>
+        {data.compression?.mode === null && (
+          <p className="hint">
+            This content was stored before compression was recorded. Applying saves the mode and rewrites only objects this content exclusively
+            owns.
+          </p>
+        )}
+        {compressionMode === 'vvsh' && !data.manifest?.vvsh && (
+          <p className="hint">This is not a VVSH stream, so “VVSH chunks only” leaves its chunks as they are stored.</p>
+        )}
+        {data.compression?.copies && (
+          <p className="small">
+            Stored now: {data.compression.objects ?? 0} object{data.compression.objects === 1 ? '' : 's'} · {data.compression.copies.compressed}{' '}
+            gzip · {data.compression.copies.raw} raw · {data.compression.copies.unknown} untracked
+            {data.compression.missing ? ` · ${data.compression.missing} missing` : ''}
+            {data.compression.complete === false ? ' · VVSH tree partly unreadable' : ''}
+          </p>
+        )}
+        {compressionReport && (
+          <div className="banner info small">
+            Rewrote {compressionReport.rewritten} of {compressionReport.objects} object{compressionReport.objects === 1 ? '' : 's'} ·{' '}
+            {compressionReport.unchanged} already in that form · {compressionReport.shared} shared/left alone · {compressionReport.unknown}{' '}
+            ownership unknown · {compressionReport.missing} missing · {compressionReport.failed} failed.
+            {compressionReport.errors.length > 0 && <div className="tiny">{compressionReport.errors.join(' · ')}</div>}
+          </div>
+        )}
+      </div>
       <div className="row">
         <button
           className="small"
@@ -1176,8 +1269,16 @@ interface Backend {
   writable: boolean;
   priority: number;
   status: { ok: boolean; detail: string };
+  /** Exact resolved location: an absolute directory for local, a bucket/endpoint/note otherwise. */
+  location: string;
   items: number;
+  /** Logical (pre-compression) chunk bytes. */
   bytes: number;
+  /** Actual bytes written, after keeping gzip only where it made the blob smaller. */
+  storedBytes: number;
+  compressed: number;
+  raw: number;
+  unknown: number;
 }
 
 /**
@@ -1188,18 +1289,40 @@ interface Backend {
 function Storage() {
   const [data, setData] = useState<{
     backends: Backend[];
+    compression: CompressionMode;
     media: { id: string; label: string; backends: string[] }[];
     urls: { items: number; bytes: number };
   } | null>(null);
+  const [savingCompression, setSavingCompression] = useState(false);
   const [toast, show] = useToast();
   const load = useCallback(() => {
-    admin<{ backends: Backend[]; media: { id: string; label: string; backends: string[] }[]; urls: { items: number; bytes: number } }>(
-      '/v1/admin/storage/backends'
-    )
+    admin<{
+      backends: Backend[];
+      compression: CompressionMode;
+      media: { id: string; label: string; backends: string[] }[];
+      urls: { items: number; bytes: number };
+    }>('/v1/admin/storage/backends')
       .then(setData)
       .catch((e) => show(message(e)));
   }, [show]);
   useEffect(load, [load]);
+
+  const saveCompression = async (compression: CompressionMode) => {
+    setSavingCompression(true);
+    try {
+      await admin('/v1/admin/config', { method: 'PUT', body: { storage: { compression } } });
+      show(
+        `Default compression for new content: ${
+          compression === 'gzip' ? 'compress all stored chunks' : compression === 'vvsh' ? 'compress VVSH chunks only' : 'no compression'
+        }`
+      );
+      load();
+    } catch (e) {
+      show(message(e));
+    } finally {
+      setSavingCompression(false);
+    }
+  };
 
   if (!data) return <Loading />;
   const claimed = new Set(data.media.flatMap((medium) => medium.backends ?? []));
@@ -1220,6 +1343,9 @@ function Storage() {
   // Anything the sections above did not claim still gets a home.
   const leftover = data.backends.filter((backend) => !groups.some((group) => group.rows.includes(backend)));
   if (leftover.length) groups[1].rows.push(...leftover);
+  const totalStored = data.backends.reduce((sum, row) => sum + row.storedBytes, 0) + data.urls.bytes;
+  const totalLogical = data.backends.reduce((sum, row) => sum + row.bytes, 0) + data.urls.bytes;
+  const totalCompressed = data.backends.reduce((sum, row) => sum + row.compressed, 0);
 
   return (
     <div className="form-stack">
@@ -1231,14 +1357,18 @@ function Storage() {
           Settings → storage.backends.
         </p>
         {groups.map((group) => {
-          const bytes = group.rows.reduce((sum, row) => sum + row.bytes, 0) + (group.label === 'User job urls' ? data.urls.bytes : 0);
+          const stored = group.rows.reduce((sum, row) => sum + row.storedBytes, 0) + (group.label === 'User job urls' ? data.urls.bytes : 0);
+          const logical = group.rows.reduce((sum, row) => sum + row.bytes, 0) + (group.label === 'User job urls' ? data.urls.bytes : 0);
           const items = group.rows.reduce((sum, row) => sum + row.items, 0) + (group.label === 'User job urls' ? data.urls.items : 0);
+          const compressed = group.rows.reduce((sum, row) => sum + row.compressed, 0);
           return (
             <div key={group.label}>
               <div className="row between small" style={{ marginBottom: 4 }}>
                 <strong>{group.label}</strong>
                 <span className="muted">
-                  {formatBytes(bytes)} · {items} item{items === 1 ? '' : 's'}
+                  {formatBytes(stored)} stored{stored !== logical ? ` · ${formatBytes(logical)} logical` : ''} · {items} item
+                  {items === 1 ? '' : 's'}
+                  {compressed > 0 ? ` · ${compressed} gzip` : ''}
                 </span>
               </div>
               {group.rows.length === 0 ? (
@@ -1257,10 +1387,22 @@ function Storage() {
                         </td>
                         <td className="small">{backend.type}</td>
                         <td className="small">
-                          {formatBytes(backend.bytes)} · {backend.items} item{backend.items === 1 ? '' : 's'}
+                          {formatBytes(backend.storedBytes)} stored
+                          {backend.storedBytes !== backend.bytes && (
+                            <span className="faint"> of {formatBytes(backend.bytes)} logical</span>
+                          )}
+                          <div className="tiny faint">
+                            {backend.compressed} gzip · {backend.raw} raw
+                            {backend.unknown ? ` · ${backend.unknown} untracked` : ''} · {backend.items} item
+                            {backend.items === 1 ? '' : 's'}
+                          </div>
                         </td>
                         <td className="small">priority {backend.priority}</td>
                         <td className="small">{backend.writable ? 'read/write' : 'read only'}</td>
+                        <td className="mono tiny" style={{ overflowWrap: 'anywhere' }}>
+                          {backend.location}
+                        </td>
+                        <td className="small">{backend.type === 'local' ? <CopyButton text={backend.location} label="Location" /> : null}</td>
                         <td className="small muted">{backend.status.detail}</td>
                       </tr>
                     ))}
@@ -1270,6 +1412,38 @@ function Storage() {
             </div>
           );
         })}
+      </div>
+      <div className="card form-stack">
+        <h3>At-rest compression</h3>
+        <p className="small muted">
+          Stored data is always chunks, not one whole file: raw files, audio/video and .vvsh objects are content-addressed chunks or objects.
+          Compression wraps each stored chunk separately, and only when gzip makes it smaller; chunk ids, hashes, ranges and streaming stay
+          byte-exact. The default is gzip for new content on every backend, including local storage.
+        </p>
+        <label className="field" style={{ maxWidth: 360 }}>
+          Default for new content
+          <select
+            value={data.compression}
+            disabled={savingCompression}
+            onChange={(e) => void saveCompression(e.target.value as CompressionMode)}
+          >
+            <option value="gzip">Compress all stored chunks</option>
+            <option value="vvsh">Compress VVSH chunks only</option>
+            <option value="none">No compression</option>
+          </select>
+        </label>
+        <p className="hint">
+          Applies to content added and chunks cached after this change. Existing content keeps its recorded setting; open a content's
+          Content details tab to choose its mode and apply it to objects it exclusively owns. Shared chunks (also used by another content) and
+          unverified objects are never rewritten here. “Compress VVSH chunks only” wraps each VVSH object separately and leaves raw files and
+          video payloads raw. Already-compressed MP4/WebM/VP9 payloads usually gain only about 0–5% (or nothing), so gzip is skipped when it
+          would make a blob larger.
+        </p>
+        <p className="small">
+          Currently stored: {formatBytes(totalStored)} of {formatBytes(totalLogical)} logical across configured backends
+          {totalCompressed > 0 ? ` · ${totalCompressed} gzip cop${totalCompressed === 1 ? 'y' : 'ies'}` : ''}. Sizes above are actual stored
+          bytes, not the logical content size.
+        </p>
       </div>
     </div>
   );

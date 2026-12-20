@@ -134,9 +134,12 @@ Chunks are written to `replication` writable backends (in priority order, lower 
   "cacheMiB": 128,        // hot chunks in memory
   "cacheFetched": true,   // copy chunks read from read-only backends or clients into writable ones
   "usePeers": true,       // ask client storage for chunks no backend has
+  "compression": "gzip",  // gzip | vvsh | none — default at-rest compression for new content
   "backends": [ … ]
 }
 ```
+
+`compression` wraps stored chunks separately (the content-addressed chunk id always names the original bytes); gzip is kept only when it makes a blob smaller, so already-compressed MP4/WebM/VP9 payloads stay raw and gzip is skipped when it would grow them. `vvsh` wraps only VVSH objects, `none` stores everything raw. The dashboard's Storage page shows each backend's resolved location, logical and actual stored bytes, and lets the operator change the default; a content's Content details tab can override the mode for that content and rewrite only objects it exclusively owns (shared chunks are left alone).
 
 | Type | Settings | Works with |
 |---|---|---|
@@ -149,6 +152,43 @@ Chunks are written to `replication` writable backends (in priority order, lower 
 | `memory` | — | Testing |
 
 All backends take `id`, `priority` (default 10) and `write: false` to make them read-only. A provider pointed at a bucket another provider writes to can serve that content too: it adopts manifests from the backends on first request.
+
+### Fetching content from a URL
+
+`POST /v1/content/fetch` downloads an http(s) URL into the provider. It is authenticated and encrypted like every `/v1` request, so a raw `curl` is refused by the node's encryption guard; the supported command is the bundled NodeClient helper, which performs the handshake and prints the exact request and response:
+
+```bash
+npx tsx scripts/fetch-url.ts \
+  --provider https://cdn.example.org \
+  --url https://example.org/clip.webm \
+  --name clip.webm --title "Demo clip" \
+  --vvsh '{"config":{"chunkSeconds":3,"previewSplits":0,"bitrates":[{"id":"180p12","label":"180p12","height":180,"fps":12,"kbps":400}]}}'
+```
+
+The call waits for the download and, for a video, the automatic `.vvsh` conversion; that can take minutes on a long video. The provider has no HTTP request timeout, but give your own client a long enough timeout (the helper defaults to 15 minutes, `--timeout-seconds`). The body accepts `url` (required), `name`, `title`, `meta`, `createdAt` and `vvsh` (the `{ config: … }` form or its members directly). The node saves the raw response under a data-derived content id that includes the canonical `url:` source; if the bytes are a readable video it also builds a `.vvsh` using the parsed duration and the provider's VVSH defaults, with any supplied settings overriding them. Download (after the daily free allowance), paid-upload storage and VVSH conversion are charged to the requester and prechecked before anything is stored; retries of the same URL, bytes, name, metadata and VVSH settings reuse the saved records and cost nothing.
+
+The response's `id` is the raw content id (with the source), `vvsh.id` is the generated stream (when any), and `announcements` report which configured algorithm peers listed or queued either one. For videos the `.vvsh` is announced first, so opening the URL source resolves to the chunked stream. Both wait for the operator's review unless `review.enabled` is false or a trusted algorithm peer accepts them; accepting the raw video also accepts its derived `.vvsh`.
+
+```jsonc
+"contentFetch": {
+  "allowPrivateAddresses": false, // tests/intranets only; localhost, private and .local targets are refused by default
+  "timeoutMs": 30000,
+  "maxRedirects": 5,
+  "maxBytes": 4294967296           // also capped by pricing.upload.maxBytes
+}
+```
+
+Every redirect is re-validated against the private-address rules. The endpoint is not an open proxy.
+
+### Encoder (FFmpeg and GPU)
+
+The provider converts VVSH with a Node-side FFmpeg when available and falls back to Mediabunny. The dashboard's Overview shows the effective executable, whether the required VP9/Opus encoders exist, and whether a hardware VP9 encoder actually passes a test encode; **Configure** opens a modal to set the FFmpeg path and the mode (`auto`, `cpu`, `gpu`). Hardware encoding is used only after a real test encode succeeds and automatically falls back to CPU if a conversion fails; VAAPI/QSV need a Linux DRM render node and NVENC needs NVIDIA drivers. When FFmpeg is absent the Mediabunny fallback remains.
+
+```jsonc
+"encoder": { "ffmpegPath": "", "mode": "auto" }  // empty path: VIBESHARE_FFMPEG, then ffmpeg on PATH
+```
+
+Conversion progress is reported from FFmpeg's `-progress` stream while each rendition encodes, so the client shows live provider processing rather than waiting for the whole job to finish.
 
 ### Storage service: paying clients to store data
 

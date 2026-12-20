@@ -1,10 +1,11 @@
 // What to show or play for a content item: native content streams through the client
 // backend; discovered content plays from the platform's own media file, or its embed.
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FeedItem } from '../../src/shared/clientapi';
 import { embedFor, parseContentId, sourceSchemeOf } from '../../src/shared/sources';
-import { needsResolving, resolveStream, streamUrl } from './api';
+import { needsResolving, resolveStream, resolveStreamSource, streamUrl } from './api';
 import { embedsAllowed, loadConsent, onConsentChange, platformKeyOf, type ConsentRecord } from './consent';
+import { parseNodeThumbnailUrl, startNodeThumbnailLoad, type ThumbnailLoadedState, type ThumbnailLoadOptions } from './thumbnails';
 
 export interface Playable {
   kind: 'video' | 'audio' | 'image' | 'iframe' | 'none';
@@ -157,26 +158,87 @@ export function controlEmbed(frame: HTMLIFrameElement | null, src: string, comma
   return false;
 }
 
+/** The URL to give a media element, with enough state to show a placeholder. */
+export interface ResolvedSource {
+  src: string | undefined;
+  loading: boolean;
+  failed: boolean;
+}
+
+/**
+ * Resolves stream URLs the way a media element needs them, reporting whether the
+ * work is still in flight and whether it failed so the caller can show a skeleton
+ * or a placeholder instead of an empty element.
+ */
+export function useMediaSource(src: string | undefined): ResolvedSource {
+  const needs = Boolean(src && needsResolving(src));
+  const [state, setState] = useState<{ src: string | undefined; resolved: string | undefined; failed: boolean }>({ src, resolved: undefined, failed: false });
+  useEffect(() => {
+    if (!needs || !src) {
+      setState({ src, resolved: src ? resolveStreamSource(src) : undefined, failed: false });
+      return;
+    }
+    let cancelled = false;
+    setState({ src, resolved: undefined, failed: false });
+    resolveStream(src)
+      .then((url) => !cancelled && setState({ src, resolved: url, failed: false }))
+      .catch(() => !cancelled && setState({ src, resolved: undefined, failed: true }));
+    return () => {
+      cancelled = true;
+    };
+  }, [src, needs]);
+  if (!src) return { src: undefined, loading: false, failed: false };
+  if (!needs) return { src: resolveStreamSource(src), loading: false, failed: false };
+  if (state.src !== src) return { src: undefined, loading: true, failed: false };
+  return { src: state.resolved, loading: state.resolved === undefined && !state.failed, failed: state.failed };
+}
+
 /**
  * The URL to give a media element. Stream URLs work as they are, except in the web
  * client without a service worker, where they become blob URLs (undefined until ready).
  */
 export function useMediaSrc(src: string | undefined): string | undefined {
-  const direct = !src || !needsResolving(src);
-  const [resolved, setResolved] = useState<string | undefined>(direct ? src : undefined);
+  return useMediaSource(src).src;
+}
+
+/**
+ * Loads a node thumbnail through the encrypted NodeClient protocol and returns a
+ * blob URL for <img>. External, data and blob URLs pass straight through. The object
+ * URL belongs to this hook and is revoked when the URL changes or the component
+ * unmounts; a late answer after unmount is dropped without ever being displayed.
+ */
+export function useThumbnailSrc(src: string | undefined, options?: ThumbnailLoadOptions): ResolvedSource {
+  const target = useMemo(() => (src ? parseNodeThumbnailUrl(src) : undefined), [src]);
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const [state, setState] = useState<ThumbnailLoadedState>({ src, resolved: undefined, failed: false });
   useEffect(() => {
-    if (!src || !needsResolving(src)) {
-      setResolved(src);
+    if (!src || !target) {
+      setState({ src, resolved: src, failed: false });
       return;
     }
-    let cancelled = false;
-    setResolved(undefined);
-    resolveStream(src)
-      .then((url) => !cancelled && setResolved(url))
-      .catch(() => !cancelled && setResolved(undefined));
-    return () => {
-      cancelled = true;
-    };
-  }, [src]);
-  return direct ? src : resolved;
+    setState({ src, resolved: undefined, failed: false });
+    // The helper owns the blob URL and the cancellation rules, so cleanup revokes
+    // an URL already shown and drops one that arrives after unmount or a src change.
+    return startNodeThumbnailLoad(src, target, optionsRef.current, setState);
+  }, [src, target]);
+  if (!src) return { src: undefined, loading: false, failed: false };
+  if (!target) return { src, loading: false, failed: false };
+  if (state.src !== src) return { src: undefined, loading: true, failed: false };
+  return { src: state.resolved, loading: state.resolved === undefined && !state.failed, failed: state.failed };
+}
+
+/**
+ * The full display pipeline for an image: first resolve a content stream (when
+ * needed), then load any node thumbnail through encryption. Used by every place
+ * that shows an item's still image.
+ */
+export function useDisplaySrc(src: string | undefined): ResolvedSource {
+  const media = useMediaSource(src);
+  const image = useThumbnailSrc(media.src);
+  return {
+    src: image.src,
+    loading: (media.loading && !media.failed) || image.loading,
+    failed: media.failed || image.failed,
+  };
 }

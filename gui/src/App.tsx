@@ -27,10 +27,10 @@ import { AllSubscriptionsPage } from './pages/SubscriptionsAll';
 import { WalletPage } from './pages/Wallet';
 import { WatchPage } from './pages/Watch';
 import { useApp } from './state';
-import { parseContentId } from '../../src/shared/sources';
 import {
   legacyRoute,
   pagePath,
+  pastedWatchId,
   routeKey,
   routeKeyOf,
   searchPath,
@@ -104,8 +104,9 @@ function TopSearch() {
     const text = (picked ?? query).trim();
     setOpen(false);
     setMobileOpen(false);
-    // Pasting a content id or link opens it directly.
-    if (parseContentId(text)) navigate(watchPath(text));
+    // Pasting a content id or web link opens it directly; anything else searches.
+    const target = pastedWatchId(text);
+    if (target) navigate(watchPath(target));
     else navigate(searchPath(text));
   };
   return (

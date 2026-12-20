@@ -8,6 +8,7 @@ import {
   keyAlgorithms,
   keyAlgorithmOf,
   nodeTypes,
+  normalizeNodeUrl,
   parseNodeRef,
   parseNodeRefs,
   registerKeyAlgorithm,
@@ -35,6 +36,61 @@ describe('node references', () => {
     assert.deepEqual(parseNodeRef('https://cdn.example.org/'), { url: 'https://cdn.example.org' });
     // …and so does the vibeshare:// prefix.
     assert.equal(parseNodeRef(`vibeshare://vs:algorithm:${KEY}@http://203.0.113.7:7702`)?.url, 'http://203.0.113.7:7702');
+  });
+
+  it('defaults a missing scheme to https for bare hosts', () => {
+    assert.deepEqual(parseNodeRef('cdn.example.org'), { url: 'https://cdn.example.org' });
+    assert.deepEqual(parseNodeRef('feed.example.org:7702/path/'), { url: 'https://feed.example.org:7702/path' });
+    assert.deepEqual(parseNodeRef('CDN.Example.ORG'), { url: 'https://cdn.example.org' });
+    assert.deepEqual(parseNodeRef('localhost:7702'), { url: 'https://localhost:7702' });
+    assert.deepEqual(parseNodeRef('127.0.0.1:7702'), { url: 'https://127.0.0.1:7702' });
+    assert.deepEqual(parseNodeRef('[::1]:7702'), { url: 'https://[::1]:7702' });
+    assert.equal(normalizeNodeUrl('  cdn.example.org/  '), 'https://cdn.example.org');
+    // Explicit schemes, ports and paths keep their existing meaning.
+    assert.equal(normalizeNodeUrl('http://10.0.0.5:7702/'), 'http://10.0.0.5:7702');
+    assert.equal(normalizeNodeUrl('https://cdn.example.org/path/'), 'https://cdn.example.org/path');
+    assert.equal(normalizeNodeUrl('ftp://cdn.example.org'), null);
+    assert.equal(normalizeNodeUrl('user:pass@cdn.example.org'), null);
+    // The URL after the `@` of a vs: reference takes the same path.
+    assert.deepEqual(parseNodeRef(`vs:provider:${KEY}@cdn.example.org`), {
+      type: 'provider',
+      id: KEY,
+      url: 'https://cdn.example.org',
+    });
+    assert.equal(parseNodeRef(`vs:algorithm:${KEY}@feed.example.org:7702`)?.url, 'https://feed.example.org:7702');
+  });
+
+  it('keeps ambiguous or invalid scheme-less input invalid', () => {
+    const invalid = [
+      'garbage',
+      'not-a-url',
+      'cdn.example.org:bad',
+      'cdn.example.org:99999',
+      'http://',
+      'ftp://x',
+      'https://user:pass@example.org',
+      'user@example.org',
+    ];
+    for (const text of invalid) assert.equal(parseNodeRef(text), null, text);
+  });
+
+  it('mixes bare hosts with full references when parsing pasted text', () => {
+    const { refs, invalid } = parseNodeRefs(
+      [
+        'cdn.example.org',
+        `  vs:provider:${KEY}@feed.example.org`,
+        'http://10.0.0.5:7702/',
+        'https://another-node.example.net',
+        'garbage',
+      ].join('\n')
+    );
+    assert.deepEqual(refs, [
+      { url: 'https://cdn.example.org' },
+      { type: 'provider', id: KEY, url: 'https://feed.example.org' },
+      { url: 'http://10.0.0.5:7702' },
+      { url: 'https://another-node.example.net' },
+    ]);
+    assert.deepEqual(invalid, ['garbage']);
   });
 
   it('rejects references of unregistered kinds and malformed keys', () => {

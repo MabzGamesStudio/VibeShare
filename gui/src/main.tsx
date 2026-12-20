@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
 import { App } from './App';
 import { AppProvider } from './state';
-import { APP_BASE_PATH, legacyRoute } from './util';
+import { APP_BASE_PATH, canonicalAppFolder, legacyRoute } from './util';
 import './styles.css';
 
 const root = createRoot(document.getElementById('root')!);
@@ -16,6 +16,7 @@ const root = createRoot(document.getElementById('root')!);
  * another /p on each visit.
  */
 const base = APP_BASE_PATH;
+const routeBase = base === '/' ? '/' : `${base}/`;
 
 // Links made before the routes moved to the query string (`…/#/watch/x`) still open.
 if (/^#\//.test(location.hash)) {
@@ -23,10 +24,18 @@ if (/^#\//.test(location.hash)) {
   history.replaceState(null, '', `${base === '/' ? '' : base}${target}`);
 }
 
+// A static host may hand the app folder over without its trailing slash (GitHub Pages
+// redirects that URL, but an in-app history entry or a shared link can still be slash-less).
+// Canonicalize the exact folder to `…/` before rendering: the router's basename is the
+// folder with its slash, and every relative URL then resolves inside the folder. The query
+// and hash are kept, so the destination itself does not change.
+const canonical = canonicalAppFolder(base, location.pathname, location.search, location.hash);
+if (canonical) history.replaceState(history.state, '', canonical);
+
 function render() {
   root.render(
     <StrictMode>
-      <BrowserRouter basename={base}>
+      <BrowserRouter basename={routeBase}>
         <AppProvider>
           <App />
         </AppProvider>

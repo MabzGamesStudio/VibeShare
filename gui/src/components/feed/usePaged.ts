@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FeedItem, FeedResponse } from '../../../../src/shared/clientapi';
 import { errorMessage } from '../../api';
+import { reusableSnapshot, type PagedSnapshot } from './feedLoad';
 
 export interface Paged {
   items: FeedItem[];
@@ -8,6 +9,11 @@ export interface Paged {
   loading: boolean;
   done: boolean;
   failure: string | null;
+  /**
+   * Whether the current key has finished its first request (or was restored from a kept
+   * feed). Until then the list is still unknown: an empty page is not "nothing here yet".
+   */
+  loaded: boolean;
   loadMore: () => void;
   reload: () => void;
 }
@@ -24,6 +30,9 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
+  // The key whose first request has settled; compared with `key` so a new key can never
+  // inherit "loaded" from the list it replaces.
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const cursor = useRef<string | undefined>(undefined);
   const generation = useRef(0);
   const busy = useRef(false);
@@ -38,8 +47,9 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
   const keyRef = useRef(key);
   keyRef.current = key;
 
-  const save = useCallback(() => {
-    snapshots.set(keyRef.current, {
+  const save = useCallback((at: string) => {
+    if (at !== keyRef.current) return;
+    snapshots.set(at, {
       items: itemsRef.current,
       cursor: cursor.current,
       done: finished.current,
@@ -50,12 +60,15 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
 
   const fetchPage = useCallback(async (first: boolean) => {
     if (busy.current && !first) return;
+    // The key at the start of the request: a response that arrives after the reader has
+    // moved to another page or mix must not be applied to it or kept for it.
+    const at = keyRef.current;
     const mine = first ? ++generation.current : generation.current;
     busy.current = true;
     setLoading(true);
     try {
       const page = await loader.current(first ? undefined : cursor.current);
-      if (mine !== generation.current) return;
+      if (mine !== generation.current || at !== keyRef.current) return;
       cursor.current = page.cursor;
       setErrors(page.errors);
       setFailure(null);
@@ -73,15 +86,19 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
       setDone(finished.current);
       itemsRef.current = first ? fresh : [...itemsRef.current, ...fresh];
       setItems(itemsRef.current);
-      save();
+      save(at);
+      setLoadedKey(at);
     } catch (error) {
-      if (mine === generation.current) {
+      if (mine === generation.current && at === keyRef.current) {
         setFailure(errorMessage(error));
         finished.current = true;
         setDone(true);
+        // A failed first request is a result the reader should see (the error banner),
+        // not a load that never ends; an empty failure is never kept as a snapshot.
+        setLoadedKey(at);
       }
     } finally {
-      if (mine === generation.current) {
+      if (mine === generation.current && at === keyRef.current) {
         busy.current = false;
         setLoading(false);
       }
@@ -89,9 +106,17 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
   }, []);
 
   useEffect(() => {
+    // This effect owns the switch to a new key. Bumping the generation first retires every
+    // response still in flight for the previous list, and clearing busy lets the new list
+    // load more even if the old request never settles.
+    generation.current += 1;
+    busy.current = false;
     // A feed already seen this session is kept: coming back to it shows the same items
     // at once (and the scroll position with them) instead of refetching from the start.
-    const saved = snapshots.get(key);
+    // An empty response is not kept: it may have been a moment when the nodes had nothing
+    // ready, so the next visit (or refresh) asks again rather than repeating the message.
+    const saved = reusableSnapshot(snapshots.get(key));
+    if (!saved) snapshots.delete(key);
     itemsRef.current = saved ? [...saved.items] : [];
     setItems(itemsRef.current);
     cursor.current = saved?.cursor;
@@ -102,8 +127,10 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
     setFailure(null);
     if (saved) {
       setLoading(false);
+      setLoadedKey(key);
       return;
     }
+    setLoadedKey(null);
     void fetchPage(true);
   }, [key, fetchPage]);
 
@@ -119,14 +146,26 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
       void fetchPage(false);
     }, pause.current);
   }, [fetchPage]);
+
+  /** Throw the kept list away and request it again from the first page. */
   const reload = useCallback(() => {
-    snapshots.delete(keyRef.current);
+    const at = keyRef.current;
+    snapshots.delete(at);
+    generation.current += 1;
+    busy.current = false;
+    itemsRef.current = [];
+    setItems([]);
+    cursor.current = undefined;
     empty.current = 0;
     finished.current = false;
+    setDone(false);
+    setErrors([]);
+    setFailure(null);
+    setLoadedKey(null);
     void fetchPage(true);
   }, [fetchPage]);
 
-  return { items, errors, loading, done, failure, loadMore, reload };
+  return { items, errors, loading, done, failure, loaded: loadedKey === key, loadMore, reload };
 }
 
 /**
@@ -166,7 +205,6 @@ export function useInView<T extends Element>(threshold = 0.6): [React.RefObject<
 }
 
 /** One listed feed kept for the session: going back to it shows the same content at once. */
-type PagedSnapshot = { items: FeedItem[]; cursor?: string; done: boolean; empty: number; finished: boolean };
 const snapshots = new Map<string, PagedSnapshot>();
 const feedScroll = new Map<string, number>();
 

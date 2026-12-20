@@ -505,7 +505,7 @@ export function SearchPage() {
           {failure.name}: {failure.error}
         </div>
       ))}
-      {pageRows.length === 0 && !paged.loading ? (
+      {pageRows.length === 0 && paged.loaded && !paged.loading ? (
         <div className="banner info small">
           {query ? 'Nothing matches this search with the current filters.' : 'Search for something, or open Filters to pick creators and topics.'}
         </div>

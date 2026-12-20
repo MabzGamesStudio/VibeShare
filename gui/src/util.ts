@@ -1,3 +1,5 @@
+import { formatSource, parseContentId, sourceFromUrl } from '../../src/shared/sources';
+
 export function formatBytes(bytes: number | undefined): string {
   if (bytes === undefined || !Number.isFinite(bytes)) return '–';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -66,6 +68,18 @@ export const APP_BASE = new URL('..', import.meta.url);
 
 /** The same as a pathname ('/' or '/web'): the base the routes mount under. */
 export const APP_BASE_PATH = APP_BASE.pathname.replace(/(.)\/+$/, '$1');
+
+/**
+ * The trailing-slash folder a slash-less in-app URL should be replaced with, keeping its
+ * query and hash, or null when the document is already the folder (or a folder below it).
+ * Static hosts can serve the folder without its slash; the router's basename is the folder
+ * with its slash, so resolving it there before rendering keeps the same destination while
+ * letting relative URLs (service worker, API, streams) resolve inside the app folder.
+ */
+export function canonicalAppFolder(basePath: string, pathname: string, search: string, hash: string): string | null {
+  if (basePath === '/' || pathname !== basePath) return null;
+  return `${basePath}/${search}${hash}`;
+}
 
 /** The fixed views of the client, all reached through `?view=<name>`. */
 export const CLIENT_VIEWS = [
@@ -267,6 +281,24 @@ export function legacyRoute(pathname: string, search = '', hash = ''): string {
  * The identity of the destination a query string points at. Active navigation compares
  * these keys instead of pathnames, because every client destination shares the `/` path.
  */
+
+/**
+ * What the search box does with pasted text: a content id opens as-is; a plain web URL
+ * becomes its source id (`url:…`, or the platform's own id for a recognized site) so the
+ * nodes can resolve content ingested from it before falling back to an external embed;
+ * anything else is a search. Kept here so the routing contract has a unit test.
+ */
+export function pastedWatchId(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (parseContentId(trimmed)) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    const source = sourceFromUrl(trimmed);
+    return source ? formatSource(source) : null;
+  }
+  return null;
+}
+
 export function routeKey(search: string): string {
   const params = parseQuery(search);
   const get = (key: string) => params.find(([name]) => name === key)?.[1] ?? '';

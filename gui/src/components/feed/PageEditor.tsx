@@ -18,9 +18,17 @@ import {
   type PageFilters,
   type PageLayout,
   type PageSource,
+  type SafeViewArea,
   type ShortButton,
 } from '../../../../src/shared/clientapi';
-import { DEFAULT_BLOCKED_TOPICS, presetPage } from '../../../../src/shared/clientdefaults';
+import {
+  DEFAULT_BLOCKED_TOPICS,
+  SAFE_VIEW_MIN_SPAN,
+  clampSafeView,
+  presetPage,
+  safeViewOf,
+  stickyHeaderEnabled,
+} from '../../../../src/shared/clientdefaults';
 import type { CreatorInfo, TopicInfo } from '../../../../src/shared/protocol';
 import {
   FORMAT_LABELS,
@@ -439,6 +447,26 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
   const layout = draft.layout;
   const usesColumns = layout === 'grid' || layout === 'masonry';
   const plays = layout === 'shorts' || layout === 'stream';
+  const pictures =
+    layout === 'stream' &&
+    draft.filters.formats.length > 0 &&
+    draft.filters.formats.every((format) => format === 'image' || format === 'image-list');
+  const safeNoun = layout === 'shorts' ? 'the shorts' : pictures ? 'the pictures' : 'the content';
+  const safe = safeViewOf(draft.options);
+  const setSafe = (patch: Partial<SafeViewArea>) => {
+    const next = clampSafeView({ ...safe, ...patch });
+    setOptions({
+      safeStartWidth: next.startWidth,
+      safeEndWidth: next.endWidth,
+      safeStartHeight: next.startHeight,
+      safeEndHeight: next.endHeight,
+    });
+  };
+  const setSafeEdge = (key: keyof SafeViewArea, value: number) => {
+    const patch: Partial<SafeViewArea> = {};
+    patch[key] = value;
+    setSafe(patch);
+  };
   const formatLevel: SuggestLevel = draft.filters.formatLevel ?? 'only';
   const topicLevel: SuggestLevel = draft.filters.topicLevel ?? (draft.filters.onlyTopics ? 'only' : 'strongly');
   const creatorLevel: SuggestLevel = draft.filters.creatorLevel ?? (draft.filters.onlyCreators ? 'only' : 'ignore');
@@ -636,6 +664,14 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
               {(layout === 'grid' || layout === 'list') && (
                 <Switch checked={draft.thumbnail} onChange={(thumbnail) => set({ thumbnail })} label="Image preview" />
               )}
+              <div>
+                <Switch
+                  checked={stickyHeaderEnabled(draft.options)}
+                  onChange={(stickyHeader) => setOptions({ stickyHeader })}
+                  label="Keep the page header visible"
+                />
+                <p className="hint">The title, refresh and Customize buttons stay at the top while you scroll.</p>
+              </div>
               <div className="field">
                 <span>
                   Shown with each item <span className="hint">In this order</span>
@@ -751,6 +787,68 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
                   </label>
                 </>
               )}
+            </div>
+          </div>
+        </section>
+      )}
+      {tab === 'display' && plays && (
+        <section className="editor-section safe-view-section">
+          <h3>Safe viewing area</h3>
+          <p className="hint">
+            Keep {safeNoun} inside a box on the screen; everything outside it stays clear. Each edge is a share of the
+            screen — 0% and 100% use the whole screen.
+          </p>
+          <div className="safe-view-editor">
+            <div className="safe-view-preview" aria-hidden="true">
+              <div
+                className="safe-view-box"
+                style={{
+                  left: `${safe.startWidth}%`,
+                  right: `${100 - safe.endWidth}%`,
+                  top: `${safe.startHeight}%`,
+                  bottom: `${100 - safe.endHeight}%`,
+                }}
+              />
+            </div>
+            <div className="safe-view-controls">
+              {(
+                [
+                  ['Start width', 'startWidth', safe.startWidth, 0, safe.endWidth - SAFE_VIEW_MIN_SPAN, 'Left edge of the box'],
+                  ['End width', 'endWidth', safe.endWidth, safe.startWidth + SAFE_VIEW_MIN_SPAN, 100, 'Right edge of the box'],
+                  ['Start height', 'startHeight', safe.startHeight, 0, safe.endHeight - SAFE_VIEW_MIN_SPAN, 'Top edge of the box'],
+                  ['End height', 'endHeight', safe.endHeight, safe.startHeight + SAFE_VIEW_MIN_SPAN, 100, 'Bottom edge of the box'],
+                ] as const
+              ).map(([label, key, value, min, max, hint]) => (
+                <label key={key} className="field safe-view-field">
+                  <span>{label}</span>
+                  <div className="safe-view-row">
+                    <input
+                      type="range"
+                      min={min}
+                      max={max}
+                      step={1}
+                      value={value}
+                      aria-label={`${label} (percent of the screen)`}
+                      onChange={(e) => setSafeEdge(key, Number(e.target.value))}
+                    />
+                    <input
+                      type="number"
+                      className="safe-view-number"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={value}
+                      aria-label={`${label} percent`}
+                      onChange={(e) => {
+                        if (e.target.value === '') return;
+                        setSafeEdge(key, Number(e.target.value));
+                      }}
+                    />
+                    <span className="safe-view-unit">%</span>
+                  </div>
+                  <span className="hint">{hint}</span>
+                </label>
+              ))}
             </div>
           </div>
         </section>

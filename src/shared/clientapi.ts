@@ -271,6 +271,18 @@ export interface PageFilters {
   sort?: 'relevance' | 'new' | 'top';
 }
 
+/** The four edges of a page's safe viewing area, as percentages of the viewport. */
+export interface SafeViewArea {
+  /** Left edge, from the left of the screen (0–100). */
+  startWidth: number;
+  /** Right edge, from the left of the screen (0–100). */
+  endWidth: number;
+  /** Top edge, from the top of the screen (0–100). */
+  startHeight: number;
+  /** Bottom edge, from the top of the screen (0–100). */
+  endHeight: number;
+}
+
 /** A page of the client: a preset (home, videos, shorts, images) or one the user made. */
 export interface PageConfig {
   id: string;
@@ -307,6 +319,20 @@ export interface PageConfig {
     shortsCommentsSize?: number;
     /** Images: the tallest each picture gets, as a share of the screen height (10–100 percent). */
     imageHeight?: number;
+    /**
+     * Keep the page header (title, refresh and Customize) at the top of the screen while
+     * the page scrolls. On by default: pages saved before this option existed stay sticky.
+     */
+    stickyHeader?: boolean;
+    /**
+     * The safe viewing area: the block of the screen the media is fitted into, as
+     * percentages of the viewport. Unset means the whole screen (0/100/0/100).
+     * Shorts, and pages whose content is images (the stream/Image layout), use these.
+     */
+    safeStartWidth?: number;
+    safeEndWidth?: number;
+    safeStartHeight?: number;
+    safeEndHeight?: number;
   };
   /** Show the page in the left panel. */
   sidebar: boolean;

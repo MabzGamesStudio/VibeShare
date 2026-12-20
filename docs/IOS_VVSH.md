@@ -228,6 +228,35 @@ MediaSource.isTypeSupported(type);        // likely false/absent on iPhone
 acceptance. Medium risk because the decisive fact is external. If the probe fails, stop
 and plan a rendition.
 
+
+#### A1 device-test follow-up (implemented)
+
+The first physical-iPhone pass confirmed chunk playback starts through ManagedMediaSource,
+and exposed four usability bugs, now fixed in `gui/src/components/VvshPlayer.tsx` with pure
+decisions in `gui/src/components/vvshPlayback.ts`:
+
+- **Controls covered the native player.** On iPhone/iPad the `<video>` now carries the
+  browser's native `controls` and the VibeShare scrub/buttons are a normal-flow panel
+  *below* the picture; desktop keeps the overlay. The player logs the layout choice at
+  mount (`iPhone/iPad layout — …`).
+- **The custom fullscreen button did nothing.** iPhone WebKit rejects
+  `Element.requestFullscreen()`; fullscreen now calls the video's
+  `webkitEnterFullscreen()`/`webkitExitFullscreen()` (or
+  `webkitSetPresentationMode('fullscreen'|'inline')`) and follows
+  `webkitbeginfullscreen`/`webkitendfullscreen` for its state.
+- **First play restarted after ~0.25 s and pause resumed itself.** The player no longer
+  applies a default-0 target from a late `loadedmetadata` event, and playback intent
+  (`playIntent`) is set only by a play action and cleared by a viewer pause; every
+  `video.play()` goes through that gate. Explicit seeks/quality changes carry a pending
+  position, which is cleared once applied or when the viewer pauses/scrubs.
+- **Already-downloaded chunks resume immediately.** Starting or resuming playback now
+  refreshes the managed-source window and retry queue from the current playhead instead
+  of reopening the source or waiting for a new `startstreaming` event.
+
+Unit tests cover iOS detection, WebKit fullscreen selection and metadata/pause decisions
+(`tests/gui/vvsh-playback.test.ts`); the physical-iPhone probe in §7 still decides how
+WebKit's real native controls and fullscreen events behave.
+
 ### A2. In-app localhost origin to get a service worker
 
 Run a loopback HTTP server, serve the built client from `http://127.0.0.1:<port>/`, and

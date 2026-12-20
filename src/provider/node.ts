@@ -1,4 +1,4 @@
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { createWriteStream } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,7 +7,7 @@ import { BaseNode, DEFAULT_NODE_TOR, type BaseConfig, type NodeOptions } from '.
 import { defaultEncryptionConfig } from '../shared/encryption.js';
 import { defaultCryptoPaymentConfigs } from '../node/payments.js';
 import { balanceHeaders, balanceVersion, type Account } from '../node/ledger.js';
-import { chunkIdOf, contentIdOf, bytesCid, bytesMatchCid, bytesMatchManifest, mimeFromName, MiB, validateManifest, type Manifest } from '../shared/content.js';
+import { buildManifestFromBuffer, chunkIdOf, contentIdOf, bytesCid, bytesMatchCid, bytesMatchManifest, mimeFromName, MiB, validateManifest, type Manifest, type ManifestMeta } from '../shared/content.js';
 import { peerLinkFromProvider } from '../shared/peering.js';
 import { isDevBuild } from '../shared/node/devbuild.js';
 import { buildManifestFromFile } from '../shared/node/contentfile.js';
@@ -42,13 +42,15 @@ import type {
   ReportResponse,
   SourceSuggestion,
   StorageRewards,
+  SubmissionRequest,
 } from '../shared/protocol.js';
 import { randomId } from '../shared/crypto.js';
-import { baseId, isChunkId, isNativeId } from '../shared/sources.js';
+import { baseId, formatSource, isChunkId, isNativeId, parseContentId, parseSource, withSources } from '../shared/sources.js';
 import { JsonFile } from '../shared/node/store.js';
 import { RemoteError } from '../shared/node/http.js';
 import { StorageService, type StorageServiceConfig } from './service.js';
 import { ContentStore } from './store.js';
+import { compressesChunks, isCompressionMode, type CompressionMode } from './compression.js';
 import {
   HttpBackend,
   IpfsBackend,
@@ -64,11 +66,21 @@ import { basename } from 'node:path';
 import { convertVvsh, defaultVvshConfig, quoteVvsh, type VvshConvertPricing } from './vvsh.js';
 import { defaultTiersConfig, TierManager, tierJob, withDefaultTiers, type TierState, type TiersConfig } from './tiers.js';
 import { vvshEncoderBackend, setTranscodeTracing } from './transcode.js';
+import {
+  DEFAULT_ENCODER_CONFIG,
+  encoderAdminSummary,
+  normalizeEncoderConfig,
+  probeEncoder,
+  setEncoderSettingsSource,
+  validateEncoderConfig,
+  type EncoderConfig,
+} from './encoder.js';
 import type { VvshBuildConfig } from '../shared/vvsh-encode.js';
 import { decodeVvshChunk, decodeVvshFrames } from '../shared/vvsh-encode.js';
 import type { VvshConvertQuote, VvshHash } from '../shared/vvsh.js';
 import { parseVvshNode, pathToChunk } from '../shared/vvsh.js';
-import { fromBase64url } from '../shared/encoding.js';
+import { canonicalJson, fromBase64url } from '../shared/encoding.js';
+import { fetchMime, fetchName, fetchTarget, looksLikeVideo, probeVideo, readResponseBytes, safeFetch, vvshNameFor, type FetchTarget } from './ingest.js';
 
 export interface ProviderConfig extends BaseConfig {
   pricing: ProviderPricing & {
@@ -87,6 +99,12 @@ export interface ProviderConfig extends BaseConfig {
     cacheFetched: boolean;
     /** Ask client nodes of the storage service for chunks no backend has. */
     usePeers: boolean;
+    /**
+     * At-rest compression default for new content: `gzip` wraps every stored chunk when
+     * gzip actually shrinks it, `vvsh` only VVSH stream objects, `none` stores raw. The
+     * default is gzip. Each content's persisted choice overrides this for its own chunks.
+     */
+    compression: CompressionMode;
   };
   /** Publish the list of hosted content at /v1/catalog (lets algorithm nodes discover it). */
   catalog: boolean;
@@ -125,6 +143,18 @@ export interface ProviderConfig extends BaseConfig {
     };
   };
   /**
+   * The URL-ingest endpoint (`POST /v1/content/fetch`) and its safe-fetch limits.
+   * Local/private targets are refused unless the operator opts in (tests, intranets);
+   * the fetch is never an open proxy. `maxBytes` is additionally capped by
+   * pricing.upload.maxBytes; 0 in either means no separate cap.
+   */
+  contentFetch: {
+    allowPrivateAddresses: boolean;
+    timeoutMs: number;
+    maxRedirects: number;
+    maxBytes: number;
+  };
+  /**
    * Downloadable content copies that clients point here: a client gives a download URL
    * (and its cid) or a base URL, this node pulls content from it, and pays the client for
    * every download whose bytes hash to the cid exactly.
@@ -149,6 +179,8 @@ export interface ProviderConfig extends BaseConfig {
   };
   /** Content storage tiers: where copies live, how many, and for how long. */
   tiers: TiersConfig;
+  /** VVSH encoding: FFmpeg executable and CPU/GPU preference (edited from the dashboard). */
+  encoder: EncoderConfig;
 }
 
 export function providerDefaults(): ProviderConfig {
@@ -175,14 +207,17 @@ export function providerDefaults(): ProviderConfig {
     rewards: { report: 1, reportDailyCap: 100, suggestion: 1, suggestionDailyCap: 50 },
     peering: { peers: [], acceptPush: true, sync: { enabled: false, intervalMs: 3_600_000, sendRatePerMin: 120, receiveRatePerMin: 120 } },
     contentUrls: { autoAccept: true, maxUrlsPerClient: 16, maxBaseUrlsPerClient: 4, creditPerDownload: 2 },
+    contentFetch: { allowPrivateAddresses: false, timeoutMs: 30_000, maxRedirects: 5, maxBytes: 4 * 1024 * MiB },
     vvsh: { convert: { perMiB: 1, perChunk: 1, perRendition: 2, perPreview: 1 }, chunkPerMiB: 1, defaults: defaultVvshConfig() },
     tiers: defaultTiersConfig(),
+    encoder: { ...DEFAULT_ENCODER_CONFIG },
     storage: {
       backends: [{ id: 'local', type: 'local', path: 'blobs' }],
       replication: 1,
       cacheMiB: 128,
       cacheFetched: true,
       usePeers: true,
+      compression: 'gzip',
     },
     catalog: true,
     review: { enabled: true, syncMinutes: 0 },
@@ -273,6 +308,28 @@ function suggestionSignature(suggestion: { kind: string; sources?: SourceSuggest
 
 const UPLOAD_TTL_MS = 24 * 3600_000;
 
+/** What one announced content looks like in a fetch response. */
+interface FetchAnnouncement {
+  node: string;
+  name?: string;
+  status: 'listed' | 'pending' | 'already_listed' | 'already_submitted' | 'error';
+  submissionId?: string;
+  error?: string;
+}
+
+/** What the automatic .vvsh conversion produced, or why it did not. */
+interface FetchVvshResult {
+  status: 'ready' | 'pending' | 'skipped' | 'error';
+  id?: string;
+  cid?: string;
+  name?: string;
+  quote?: VvshConvertQuote;
+  charged?: number;
+  config?: VvshBuildConfig;
+  announcements?: FetchAnnouncement[];
+  error?: string;
+}
+
 export class ProviderNode extends BaseNode<ProviderConfig> {
   readonly store: ContentStore;
   readonly service: StorageService;
@@ -290,6 +347,10 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
   /** What clients suggest this node is missing (sources, duplicates, absent data). */
   private suggestions: JsonFile<{ items: Record<string, ProviderSuggestion & { signature: string }> }>;
   private backendCache: { key: string; list: BlobBackend[] } = { key: '', list: [] };
+  /** Indirection for the .vvsh build so tests can exercise the fetch flow without a codec. */
+  private vvshConverter: typeof convertVvsh = convertVvsh;
+  /** Automatic .vvsh streams made by URL ingest, keyed by raw cid and build settings. */
+  private fetchedVvsh = new Map<string, { rawCid: string; cid: string; id: string; name: string }>();
   private gcTimer: NodeJS.Timeout;
   private tierTimer: NodeJS.Timeout;
   private endpointTimer: NodeJS.Timeout;
@@ -349,6 +410,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       peerFallback: (id) => (this.config.storage.usePeers ? this.service.retrieve(id) : Promise.resolve(null)),
       chunkPeers: (id) => this.fetchFromPeers(id),
       cacheFetched: () => this.config.storage.cacheFetched,
+      compression: () => this.config.storage.compression,
       traces: this.traces,
     });
     this.gcTimer = setInterval(() => void this.collectGarbage(), 15 * 60_000);
@@ -364,6 +426,9 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     // The vvsh encoder runs outside any instance (it is called through convertVvsh) —
     // install this node's trace hook so its events join the requesting timeline.
     setTranscodeTracing(this.traces);
+    // Encoder settings come from this node's live config (read on every probe), so a
+    // dashboard save applies to the next conversion without a restart.
+    setEncoderSettingsSource(() => this.config.encoder);
     // Tier lifecycles: expired assignments downgrade along their chain or are forgotten.
     this.tierTimer = setInterval(() => void this.tiers.tick().catch((error) => log.warn('tier tick:', error)), 3_600_000);
     this.tierTimer.unref();
@@ -439,6 +504,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
               return { ok: false, detail: (error as Error).message };
             }
           },
+          `provider ${ref.url}`,
           this.traces
         );
       }
@@ -458,6 +524,8 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
   }
 
   protected validateConfig(config: ProviderConfig): void {
+    const encoderProblem = validateEncoderConfig(config.encoder);
+    if (encoderProblem) throw badRequest(encoderProblem);
     if (typeof config.review?.enabled !== 'boolean') throw badRequest('review.enabled must be true or false');
     const syncMinutes = Number(config.review?.syncMinutes);
     if (!Number.isFinite(syncMinutes) || syncMinutes < 0) throw badRequest('review.syncMinutes must be zero or a positive number of minutes');
@@ -465,6 +533,12 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       const parsed = parseNodeRef(String(ref));
       if (!parsed || parsed.type !== 'algorithm') throw badRequest(`algorithmPeers: not an algorithm search node reference: ${String(ref).slice(0, 80)}`);
     }
+    const contentFetch = config.contentFetch;
+    if (!contentFetch || typeof contentFetch.allowPrivateAddresses !== 'boolean') throw badRequest('contentFetch.allowPrivateAddresses must be true or false');
+    if (!(Number(contentFetch.timeoutMs) > 0)) throw badRequest('contentFetch.timeoutMs must be a positive number');
+    if (!Number.isInteger(contentFetch.maxRedirects) || contentFetch.maxRedirects < 0) throw badRequest('contentFetch.maxRedirects must be zero or a positive integer');
+    if (!(Number(contentFetch.maxBytes) >= 0)) throw badRequest('contentFetch.maxBytes must be zero or a positive number');
+    if (!isCompressionMode(config.storage.compression)) throw badRequest("storage.compression must be 'gzip', 'vvsh' or 'none'");
     const ids = new Set<string>();
     for (const backend of config.storage.backends) {
       if (!backend.id || ids.has(backend.id)) throw badRequest('Storage backends need unique ids');
@@ -846,13 +920,18 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     return false;
   }
 
-  /** Where a backend keeps its bytes: a directory on disk, a bucket URL, an API URL. */
+  /** Where a backend keeps its bytes: an absolute directory, a bucket, or an endpoint. */
   private backendLocation(id: string): string {
+    const live = this.backends().find((entry) => entry.id === id);
+    if (live) return live.location;
     const backend = this.config.storage.backends.find((entry) => entry.id === id);
     if (!backend) return id;
-    if (backend.type === 'local') return isAbsolute(backend.path) ? backend.path : (this.path(backend.path) ?? backend.path);
-    const remote = backend as { endpoint?: string; url?: string };
-    return String(remote.endpoint ?? remote.url ?? id);
+    if (backend.type === 'local') {
+      return resolve(isAbsolute(backend.path) || !this.options.dataDir ? backend.path : join(this.options.dataDir, backend.path));
+    }
+    if (backend.type === 'memory') return 'memory (process-local; cleared on restart)';
+    const remote = backend as { endpoint?: string; url?: string; baseUrl?: string; apiUrl?: string; ref?: string };
+    return String(remote.endpoint ?? remote.url ?? remote.baseUrl ?? remote.apiUrl ?? remote.ref ?? id);
   }
 
   /**
@@ -1446,9 +1525,428 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     return { suggestion, newInfo: true, credited };
   }
 
+  /** What a fetch download of `bytes` costs this account after today's free allowance. */
+  private fetchDownloadPrice(account: Account, bytes: number, cid: string): number {
+    const price = this.chunkPrice(bytes, cid);
+    if (price <= 0) return 0;
+    const allowance = this.config.pricing.freeMiBPerDay * MiB;
+    const used = this.ledger.daily(account, 'freeBytes');
+    return used + bytes <= allowance ? 0 : price;
+  }
+
+  /**
+   * Resolves the optional VVSH build settings for one fetched video. Accepts either
+   * `{ config: { ... } }` or the config members directly, merged over the node's
+   * `vvsh.defaults` exactly like the conversion routes do.
+   */
+  private fetchVvshConfig(raw: unknown, bytes: number, totalSeconds: number): VvshBuildConfig {
+    let candidate: unknown = raw;
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate) && 'config' in (candidate as Record<string, unknown>)) {
+      candidate = (candidate as Record<string, unknown>).config;
+    }
+    if (candidate === undefined || candidate === null) candidate = {};
+    if (typeof candidate !== 'object' || Array.isArray(candidate)) throw badRequest('vvsh settings must be an object');
+    const settings = candidate as Partial<VvshBuildConfig>;
+    if (settings.bitrates !== undefined && !Array.isArray(settings.bitrates)) throw badRequest('vvsh.config.bitrates must be a list');
+    if (settings.chunkSeconds !== undefined && !(Number(settings.chunkSeconds) > 0)) throw badRequest('vvsh.config.chunkSeconds must be a positive number');
+    if (settings.previewSplits !== undefined && !(Number(settings.previewSplits) >= 0)) throw badRequest('vvsh.config.previewSplits must be zero or a positive number');
+    if (settings.gop !== undefined && !(Number(settings.gop) >= 1)) throw badRequest('vvsh.config.gop must be at least 1');
+    return this.vvshInput({ bytes, totalSeconds, config: settings as VvshBuildConfig }).config;
+  }
+
+  /**
+   * Finds an earlier fetch of the same URL with the same bytes, name, MIME and metadata.
+   * The first fetch's manifest (and its createdAt) is reused, so retrying a request does
+   * not mint a new content id and never charges download/storage twice. A changed
+   * body, URL, name or metadata does not match and ingests as new content.
+   */
+  private findFetchedRaw(
+    source: string,
+    data: Buffer,
+    name: string,
+    mime: string,
+    meta: ManifestMeta,
+    requestedCreatedAt?: string
+  ): Manifest | undefined {
+    for (const record of this.store.all()) {
+      const manifest = this.store.getManifest(record.cid);
+      if (!manifest || manifest.vvsh || manifest.name !== name || manifest.mime !== mime) continue;
+      if (!manifest.sources?.includes(source)) continue;
+      if (requestedCreatedAt && manifest.createdAt !== requestedCreatedAt) continue;
+      if (canonicalJson(manifest.meta ?? {}) !== canonicalJson(meta)) continue;
+      if (bytesMatchManifest(data, manifest)) return manifest;
+    }
+    return undefined;
+  }
+
+  /**
+   * Finds the automatic .vvsh stream already built for one raw fetch under one build
+   * configuration. VVSH manifests carry the raw cid and the canonical configuration in
+   * meta.x, so a retry (even after a restart) reuses the stream instead of paying for a
+   * second conversion. A different configuration gets its own stream.
+   */
+  private findFetchedVvsh(rawCid: string, configKey: string): { cid: string; manifest: Manifest } | undefined {
+    for (const record of this.store.all()) {
+      const manifest = this.store.getManifest(record.cid);
+      if (!manifest?.vvsh) continue;
+      const x = manifest.meta?.x;
+      if (x?.sourceContentId === rawCid && x?.vvshConfig === configKey) return { cid: record.cid, manifest };
+    }
+    return undefined;
+  }
+
+  /**
+   * Puts fetched content in front of the trusted algorithm nodes through the same
+   * `/v1/submissions` path publishers use. A node that lists it vouches for it; a node
+   * with auto-accept off keeps it pending for its operator. Failures never fail the
+   * fetch: they are returned per node so the caller can see what was reachable.
+   */
+  private async announceFetched(manifest: Manifest, fullId: string, source: string): Promise<FetchAnnouncement[]> {
+    const announcements: FetchAnnouncement[] = [];
+    const meta = manifest.meta;
+    const submission: SubmissionRequest = {
+      id: fullId,
+      link: source,
+      title: (meta?.title ?? manifest.name).slice(0, 300),
+      description: meta?.description,
+      format: meta?.format ?? (manifest.mime.startsWith('video/') ? 'video' : 'other'),
+      rating: meta?.rating,
+      topics: meta?.topics,
+      language: meta?.language,
+      durationSeconds: meta?.durationSeconds,
+      data: meta?.data,
+      providers: [this.reference()],
+      publishedAt: manifest.createdAt,
+    };
+    for (const ref of this.config.algorithmPeers?.refs ?? []) {
+      const parsed = parseNodeRef(ref);
+      if (!parsed || parsed.type !== 'algorithm') continue;
+      const node = parsed.id ?? parsed.url;
+      try {
+        const answer = await this.algorithmPeerClient(parsed).json<{ id?: string; status?: string }>('/v1/submissions', {
+          method: 'POST',
+          body: submission,
+          timeoutMs: 30_000,
+        });
+        announcements.push({
+          node,
+          status: answer.status === 'accepted' ? 'listed' : 'pending',
+          submissionId: answer.id,
+        });
+      } catch (error) {
+        if (error instanceof RemoteError && error.code === 'already_listed') announcements.push({ node, status: 'already_listed' });
+        else if (error instanceof RemoteError && error.code === 'already_submitted') announcements.push({ node, status: 'already_submitted' });
+        else announcements.push({ node, status: 'error', error: (error as Error).message });
+      }
+    }
+    return announcements;
+  }
+
   protected registerRoutes(): void {
     const router = this.router;
     registerRemovalRoutes(this);
+
+    // URL ingest: download http(s) content, save it under the content id derived from
+    // the bytes and the canonical URL source, and build a .vvsh stream when the bytes are
+    // a video. Registered before `/v1/content/:cid`: the static POST path cannot be
+    // shadowed by that GET, but static routes belong before parameter routes.
+    router.post('/v1/content/fetch', async (ctx) => {
+      const account = this.auth.require(ctx);
+      const body = await readJson<{
+        url?: string;
+        name?: string;
+        title?: string;
+        meta?: ManifestMeta;
+        vvsh?: unknown;
+        config?: unknown;
+        createdAt?: string;
+      }>(ctx.req, 1 * MiB);
+      if (body.meta !== undefined && (!body.meta || typeof body.meta !== 'object' || Array.isArray(body.meta))) {
+        throw badRequest('meta must be an object');
+      }
+      const target = fetchTarget(body.url);
+      const fetchConfig = this.config.contentFetch;
+      const upload = this.config.pricing.upload;
+      const maxBytes = Math.min(
+        fetchConfig.maxBytes > 0 ? fetchConfig.maxBytes : Number.MAX_SAFE_INTEGER,
+        upload.maxBytes > 0 ? upload.maxBytes : Number.MAX_SAFE_INTEGER
+      );
+      const fetched = await safeFetch(target, {
+        allowPrivateAddresses: fetchConfig.allowPrivateAddresses,
+        timeoutMs: fetchConfig.timeoutMs,
+        maxRedirects: fetchConfig.maxRedirects,
+      });
+      if (!fetched.response.ok) {
+        await fetched.response.body?.cancel().catch(() => undefined);
+        throw new HttpError(502, 'bad_gateway', `The URL answered HTTP ${fetched.response.status}`);
+      }
+      const data = await readResponseBytes(fetched.response, maxBytes);
+      if (!data.length) throw badRequest('The URL returned no content');
+
+      const name = fetchName(body.name, target.url);
+      const mime = fetchMime(fetched.response.headers.get('content-type'), name);
+      const videoCandidate = looksLikeVideo(mime, name);
+      const probe = videoCandidate ? await probeVideo(new Uint8Array(data)) : null;
+
+      const meta: ManifestMeta = { ...(body.meta ?? {}) };
+      if (typeof body.title === 'string' && body.title.trim() && !meta.title) meta.title = body.title.trim().slice(0, 300);
+      if (probe) {
+        meta.durationSeconds = probe.totalSeconds;
+        meta.format ??= 'video';
+      }
+
+      let requestedCreatedAt: string | undefined;
+      if (typeof body.createdAt === 'string') {
+        const when = Date.parse(body.createdAt);
+        if (Number.isNaN(when)) throw badRequest('createdAt must be an ISO date');
+        requestedCreatedAt = new Date(when).toISOString();
+      } else {
+        const lastModified = fetched.response.headers.get('last-modified');
+        if (lastModified && !Number.isNaN(Date.parse(lastModified))) requestedCreatedAt = new Date(lastModified).toISOString();
+      }
+      const createdAt = requestedCreatedAt ?? new Date().toISOString();
+
+      let vvshConfig: VvshBuildConfig | undefined;
+      let vvshQuote: VvshConvertQuote | undefined;
+      if (probe) {
+        try {
+          vvshConfig = this.fetchVvshConfig(body.vvsh ?? body.config, data.length, probe.totalSeconds);
+          vvshQuote = quoteVvsh(this.config.vvsh.convert, { bytes: data.length, totalSeconds: probe.totalSeconds, config: vvshConfig });
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          throw badRequest(`Invalid vvsh settings: ${(error as Error).message}`);
+        }
+      }
+
+      const source = parseSource(target.source);
+      if (!source) throw badRequest('url could not be represented as a source');
+      // Reuse an earlier ingest of exactly these bytes/name/MIME/metadata from this URL:
+      // its content id is the stable one already published, and a retry costs nothing.
+      let rawManifest = this.findFetchedRaw(target.source, data, name, mime, meta, requestedCreatedAt);
+      if (!rawManifest) {
+        try {
+          rawManifest = await buildManifestFromBuffer(
+            data,
+            { name, mime, meta, sources: [target.source], createdAt },
+            (id, chunk) => this.store.putChunk(id, chunk)
+          );
+          validateManifest(rawManifest);
+        } catch (error) {
+          if ((error as Error).message.startsWith('Invalid manifest')) throw badRequest((error as Error).message);
+          throw error;
+        }
+      }
+      const rawCid = contentIdOf(rawManifest);
+      const rawId = withSources(rawCid, [source]);
+      const existingRaw = Boolean(this.store.getContent(rawCid));
+
+      const vvshName = vvshNameFor(name);
+      const vvshConfigKey = vvshConfig ? canonicalJson(vvshConfig) : '';
+      const vvshMeta: ManifestMeta | undefined =
+        probe && vvshConfig
+          ? {
+              ...meta,
+              durationSeconds: probe.totalSeconds,
+              format: meta.format ?? 'video',
+              x: { ...(meta.x ?? {}), sourceContentId: rawCid, vvshConfig: vvshConfigKey },
+            }
+          : undefined;
+      const vvshKey = vvshConfigKey ? `${rawCid}|${vvshConfigKey}` : '';
+      const cachedVvsh = vvshKey ? this.fetchedVvsh.get(vvshKey) : undefined;
+      const cachedVvshManifest = cachedVvsh ? this.store.getManifest(cachedVvsh.cid) : undefined;
+      const scannedVvsh = !cachedVvshManifest && vvshConfigKey ? this.findFetchedVvsh(rawCid, vvshConfigKey) : undefined;
+      const existingVvsh =
+        cachedVvsh && cachedVvshManifest
+          ? { cid: cachedVvsh.cid, id: cachedVvsh.id, name: cachedVvsh.name, manifest: cachedVvshManifest }
+          : scannedVvsh
+            ? { cid: scannedVvsh.cid, id: withSources(scannedVvsh.cid, [source]), name: scannedVvsh.manifest.name, manifest: scannedVvsh.manifest }
+            : undefined;
+
+      const downloadCost = existingRaw ? 0 : this.fetchDownloadPrice(account, data.length, rawCid);
+      const storageCost = existingRaw || upload.mode !== 'paid' ? 0 : Math.ceil((data.length / MiB) * upload.perMiB);
+      const vvshCost = probe && !existingVvsh ? vvshQuote?.credits ?? 0 : 0;
+      const required = downloadCost + storageCost + vvshCost;
+      const balance = this.ledger.get(account.id)?.balance ?? account.balance;
+      if (required > 0 && balance < required) {
+        throw new HttpError(402, 'payment_required', `Fetching and storing this URL costs ${required} credits`, {
+          price: required,
+          download: downloadCost,
+          storage: storageCost,
+          vvsh: vvshCost,
+        });
+      }
+
+      let downloadCharged = 0;
+      let storageCharged = 0;
+      let rawAdded = false;
+      try {
+        if (!existingRaw) {
+          await this.store.addContent(rawManifest, account.id, this.config.review.enabled ? 'pending' : undefined);
+          rawAdded = true;
+          this.autoJob(rawCid, rawManifest);
+          const charged = this.charge(account, data.length, rawCid, 'content fetch');
+          downloadCharged = charged.charged;
+          if (storageCost > 0) {
+            this.ledger.debit(account.id, storageCost, 'fetch storage', rawCid);
+            storageCharged = storageCost;
+          }
+        }
+      } catch (error) {
+        if (storageCharged > 0) this.ledger.credit(account.id, storageCharged, 'content fetch refund', rawCid);
+        if (downloadCharged > 0) this.ledger.credit(account.id, downloadCharged, 'content fetch refund', rawCid);
+        if (rawAdded) await this.removeContent(rawCid).catch(() => undefined);
+        throw error;
+      }
+
+      let vvshResult: FetchVvshResult;
+      let vvshCid: string | undefined;
+      let vvshManifest: Manifest | undefined;
+      if (!probe || !vvshConfig || !vvshQuote) {
+        vvshResult = {
+          status: 'skipped',
+          name: vvshName,
+          ...(videoCandidate ? { error: 'The response declared a video but its video track could not be parsed' } : {}),
+        };
+      } else if (existingVvsh) {
+        vvshCid = existingVvsh.cid;
+        vvshManifest = existingVvsh.manifest;
+        vvshResult = {
+          status: this.store.isPending(vvshCid) ? 'pending' : 'ready',
+          id: existingVvsh.id,
+          cid: vvshCid,
+          name: existingVvsh.name,
+          quote: vvshQuote,
+          charged: 0,
+          config: vvshConfig,
+        };
+      } else {
+        let vvshCharged = 0;
+        try {
+          const { manifest: built } = await this.vvshConverter(
+            data,
+            {
+              name: vvshName,
+              totalSeconds: probe.totalSeconds,
+              config: vvshConfig,
+              meta: vvshMeta,
+              sourceMime: mime,
+              createdAt: rawManifest.createdAt,
+            },
+            async (hash, bytes) => {
+              await this.store.putChunk(hash, Buffer.from(bytes));
+            }
+          );
+          vvshManifest = { ...built, sources: [target.source] };
+          validateManifest(vvshManifest);
+          vvshCid = contentIdOf(vvshManifest);
+          const already = Boolean(this.store.getContent(vvshCid));
+          if (!already) {
+            if (vvshQuote.credits > 0) {
+              this.ledger.debit(account.id, vvshQuote.credits, 'vvsh convert', vvshName);
+              vvshCharged = vvshQuote.credits;
+            }
+            try {
+              await this.store.addContent(vvshManifest, account.id, this.config.review.enabled ? 'pending' : undefined);
+              this.autoJob(vvshCid, vvshManifest);
+            } catch (error) {
+              if (vvshCharged > 0) {
+                this.ledger.credit(account.id, vvshCharged, 'vvsh convert refund', vvshName);
+                vvshCharged = 0;
+              }
+              throw error;
+            }
+          }
+          const vvshId = withSources(vvshCid, [source]);
+          this.fetchedVvsh.set(vvshKey, { rawCid, cid: vvshCid, id: vvshId, name: vvshName });
+          vvshResult = {
+            status: this.store.isPending(vvshCid) ? 'pending' : 'ready',
+            id: vvshId,
+            cid: vvshCid,
+            name: vvshName,
+            quote: vvshQuote,
+            charged: vvshCharged,
+            config: vvshConfig,
+          };
+        } catch (error) {
+          if (vvshCharged > 0) {
+            this.ledger.credit(account.id, vvshCharged, 'vvsh convert refund', vvshName);
+            vvshCharged = 0;
+          }
+          vvshManifest = undefined;
+          this.traces.trace('error', 'provider.node', 'content fetch vvsh failed', {
+            error: (error as Error).message,
+            data: this.traces.summarize({ url: target.text, cid: rawCid.slice(0, 16), name: vvshName }),
+          });
+          vvshResult = {
+            status: 'error',
+            name: vvshName,
+            quote: vvshQuote,
+            charged: vvshCharged,
+            config: vvshConfig,
+            error: (error as Error).message,
+          };
+        }
+      }
+
+      // For a video the derived .vvsh is announced first: both entries carry the URL
+      // source, and the algorithm resolves a source lookup to the first listed match,
+      // so a viewer following the URL lands on the chunked stream rather than the raw
+      // file. The raw file is still announced and is findable by its own id.
+      if (vvshManifest && vvshResult.id && vvshCid) {
+        vvshResult.announcements = await this.announceFetched(vvshManifest, vvshResult.id, target.source);
+      }
+      const announcements = await this.announceFetched(rawManifest, rawId, target.source);
+      const trusted = Boolean(
+        this.config.review.enabled && this.config.algorithmPeers?.autoAccept && this.config.algorithmPeers?.refs?.length
+      );
+      let rawAcceptedByAlgorithm = false;
+      if (trusted && this.store.isPending(rawCid)) {
+        const checked = await this.reviewWithAlgorithms(rawCid);
+        rawAcceptedByAlgorithm = checked.accepted;
+      }
+      if (vvshCid && !this.store.isPending(rawCid) && this.store.isPending(vvshCid)) await this.publishReviewed(vvshCid);
+      if (vvshCid) vvshResult.status = this.store.isPending(vvshCid) ? 'pending' : 'ready';
+
+      const pending = this.store.isPending(rawCid);
+      this.traces.trace('basic', 'provider.node', 'content fetched from URL', {
+        data: this.traces.summarize({
+          cid: rawCid.slice(0, 16),
+          url: target.text,
+          bytes: data.length,
+          mime,
+          video: Boolean(probe),
+          vvsh: vvshResult.status,
+          download: downloadCharged,
+          storage: storageCharged,
+          vvshCharged: vvshResult.charged ?? 0,
+          review: pending ? 'pending' : 'accepted',
+          announcements: announcements.length,
+          rawAcceptedByAlgorithm,
+        }),
+      });
+      return {
+        id: rawId,
+        cid: rawCid,
+        url: target.text,
+        finalUrl: fetched.url.href,
+        source: target.source,
+        name,
+        mime,
+        size: data.length,
+        dataHash: bytesCid(data),
+        createdAt: rawManifest.createdAt,
+        status: pending ? 'pending' : 'ready',
+        costs: {
+          download: downloadCharged,
+          storage: storageCharged,
+          vvsh: vvshResult.charged ?? 0,
+          total: downloadCharged + storageCharged + (vvshResult.charged ?? 0),
+          balance: this.ledger.get(account.id)?.balance,
+        },
+        vvsh: vvshResult,
+        announcements,
+      };
+    });
 
     router.get('/v1/content/:cid', async (ctx) => {
       const cid = ctx.params.cid;
@@ -2420,12 +2918,18 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       return { items: pending.slice(offset, offset + limit), total: pending.length };
     });
     // Everything the node knows about one content, for the dashboard's details modal.
-    router.get('/v1/admin/content/:cid', (ctx) => {
+    router.get('/v1/admin/content/:cid', async (ctx) => {
       this.requireAdmin(ctx);
       const cid = ctx.params.cid;
       const record = this.store.getContent(cid);
       if (!record) throw notFound('No such content');
       const manifest = this.store.getManifest(cid);
+      const compressionStatus = (await this.store.contentCompressionStatus(cid)) ?? {
+        objects: 0,
+        complete: false,
+        missing: 0,
+        copies: { compressed: 0, raw: 0, unknown: 0 },
+      };
       return {
         record,
         manifest: manifest
@@ -2445,8 +2949,15 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
           : undefined,
         chunks: manifest?.chunks.map((chunk) => {
           const stored = this.store.chunkRecord(chunk.id);
-          return { id: chunk.id, size: chunk.size, backends: stored ? Object.keys(stored.locations) : [] };
+          return { id: chunk.id, size: chunk.size, backends: stored ? Object.keys(stored.locations) : [], stored: stored?.stored };
         }),
+        compression: {
+          mode: record.compression ?? null,
+          default: this.config.storage.compression,
+          /** What the mode resolves to for this content; shared objects keep their old encoding. */
+          effective: compressesChunks(record.compression ?? this.config.storage.compression, Boolean(manifest?.vvsh)) ? 'gzip' : 'none',
+          ...compressionStatus,
+        },
         // The storage picture of this content: its tier and lifecycle, every job made for
         // it (with the accounts holding copies and the links those accounts offer), and
         // the media its bytes sit on.
@@ -2722,8 +3233,16 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
           writable: backend.writable,
           priority: priorities[backend.id] ?? 10,
           status: await backend.check(),
+          /** Exact resolved location: absolute directory for local, explicit string for remote/memory. */
+          location: backend.location,
           items: stats[backend.id]?.items ?? 0,
+          /** Logical (uncompressed) chunk bytes. */
           bytes: stats[backend.id]?.bytes ?? 0,
+          /** Bytes actually written, including compression containers where they shrank the blob. */
+          storedBytes: stats[backend.id]?.storedBytes ?? 0,
+          compressed: stats[backend.id]?.compressed ?? 0,
+          raw: stats[backend.id]?.raw ?? 0,
+          unknown: stats[backend.id]?.unknown ?? 0,
         }))
       );
       // The URL backups ("user job urls") keep copies outside every backend.
@@ -2733,6 +3252,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       for (const cid of urlCids) urlBytes += this.store.getContent(cid)?.size ?? 0;
       return {
         backends,
+        compression: this.config.storage.compression,
         replication: this.config.storage.replication,
         media: this.config.tiers.media,
         urls: { items: urls.length, bytes: urlBytes },
@@ -2855,6 +3375,20 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       });
       return { record: this.store.getContent(cid) };
     });
+    // Set and apply one content's at-rest compression. Only chunks owned exclusively by
+    // this content are rewritten; shared objects and unreadable-ownership objects are
+    // reported and left untouched, and reads stay byte-exact through the gzip marker.
+    router.post('/v1/admin/content/:cid/compression', async (ctx) => {
+      this.requireAdmin(ctx);
+      const cid = String(ctx.params.cid).split('~')[0];
+      if (!this.store.getContent(cid) || !this.store.getManifest(cid)) throw notFound('No such content');
+      const body = await readJson<{ compression?: unknown; mode?: unknown }>(ctx.req);
+      const mode = body?.compression ?? body?.mode;
+      if (!isCompressionMode(mode)) throw badRequest("compression must be 'gzip', 'vvsh' or 'none'");
+      const applied = await this.store.setContentCompression(cid, mode);
+      if (!applied) throw notFound('No such content');
+      return applied;
+    });
     // Storage tiers: the assignments and the manual controls (the tier definitions
     // themselves live in the config, edited through /v1/admin/config).
     router.get('/v1/admin/tiers', (ctx) => {
@@ -2897,6 +3431,24 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       if (!(await this.tiers.forget(String(ctx.params.cid).split('~')[0]))) throw notFound('No tier assignment for that content');
       return { ok: true };
     });
+    // VVSH encoder: what FFmpeg/GPU encoding is actually usable on this host (the
+    // dashboard's Encoding card), and a forced probe of the saved settings or of a
+    // draft from the configure modal. Drafts are tested only — they are never saved.
+    router.get('/v1/admin/encoder', async (ctx) => {
+      this.requireAdmin(ctx);
+      return probeEncoder(this.config.encoder);
+    });
+    router.post('/v1/admin/encoder/test', async (ctx) => {
+      this.requireAdmin(ctx);
+      const raw = await readJson<unknown>(ctx.req);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw badRequest('The encoder test body must be an object with ffmpegPath and/or mode');
+      const body = raw as Record<string, unknown>;
+      const draftInput = { ...normalizeEncoderConfig(this.config.encoder), ...body };
+      const problem = validateEncoderConfig(draftInput);
+      if (problem) throw badRequest(problem);
+      const probe = await probeEncoder(normalizeEncoderConfig(draftInput), { force: true });
+      return { ...probe, testedDraft: Object.keys(body).length > 0 };
+    });
     router.get('/v1/admin/storage/assignments', (ctx) => {
       this.requireAdmin(ctx);
       return { assignments: this.service.assignmentsForAdmin().slice(0, 500) };
@@ -2937,6 +3489,17 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     if (!record) return false;
     const manifest = await this.getManifest(cid);
     if (manifest) this.autoJob(cid, manifest);
+    // A URL-ingested video's automatic .vvsh is a derivative of the same bytes; when the
+    // raw video is accepted (by the operator, a trusted listing or a sync) its generated
+    // stream becomes visible with it instead of waiting in the queue on its own. The
+    // raw cid travels in the vvsh manifest's meta.x, so this also works after a restart.
+    for (const derived of this.store.pendingContent()) {
+      if (derived.cid === cid) continue;
+      const vvshManifest = this.store.getManifest(derived.cid);
+      if (vvshManifest?.meta?.x?.sourceContentId !== cid) continue;
+      if (!this.store.acceptContent(derived.cid)) continue;
+      if (vvshManifest) this.autoJob(derived.cid, vvshManifest);
+    }
     this.traces.trace('basic', 'provider.node', 'content accepted from review', {
       data: { cid: cid.slice(0, 16), chunks: record.chunks, bytes: record.size },
     });
@@ -2957,12 +3520,16 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       const parsed = parseNodeRef(ref);
       if (!parsed || parsed.type !== 'algorithm') continue;
       try {
-        const answer = await this.algorithmPeerClient(parsed).json<{ items: { id: string; status: string }[] }>('/v1/lookup', {
+        const answer = await this.algorithmPeerClient(parsed).json<{ items: { id: string; contentId?: string; status: string }[] }>('/v1/lookup', {
           body: { ids: [cid] },
           timeoutMs: 15000,
         });
         checks++;
-        const listed = (answer.items ?? []).some((item) => item.id === cid && item.status === 'listed');
+        // A listing that carries sources (for example the URL source of fetched content)
+        // answers with its composite id; the base content id is what this node stores.
+        const listed = (answer.items ?? []).some(
+          (item) => item.status === 'listed' && (item.id === cid || baseId(item.id) === cid || item.contentId === cid)
+        );
         this.traces.trace('dependency', 'provider.node', 'algorithm peer lookup', {
           message: listed ? 'listed — content accepted automatically' : 'not listed',
           data: { peer: parsed.id?.slice(0, 16), cid: cid.slice(0, 16), listed },
@@ -3128,6 +3695,9 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       storageService: this.service.stats(),
       // The review queue's size drives the console's badge.
       pending: { reviewContent: this.store.pendingContent().length, removals: this.removals.pending().length },
+      // Last known VVSH encoder probe for the configured executable/mode; the
+      // dashboard's Encoding card asks /v1/admin/encoder for a live one.
+      encoder: encoderAdminSummary(this.config.encoder),
     };
   }
 

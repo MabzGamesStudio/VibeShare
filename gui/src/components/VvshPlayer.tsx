@@ -14,6 +14,7 @@ import { api, errorMessage, streamUrl } from '../api';
 import { debugLog, setDebugLogs } from '../log';
 import { useApp } from '../state';
 import { selectVvshMediaSource, VVSH_MANAGED_MEDIA_SOURCE_NOTE, vvshSourceNeedsReopen } from './vvshMediaSource';
+import { vvshIsIOS, vvshIOSFullscreenAction, vvshMetadataSeek, type VvshIOSFullscreenVideo } from './vvshPlayback';
 
 const VIDEO_EXT = /\.(mp4|m4v|webm|mov|mkv|ogv|avi|wav|mp3|m4a|ogg)$/i;
 const EXT_BY_MIME: Record<string, string> = {
@@ -38,6 +39,9 @@ interface ManagedMediaSourceLike {
   readonly streaming?: boolean;
   addEventListener(type: 'startstreaming' | 'endstreaming', listener: () => void): void;
 }
+
+/** WebKit's video fullscreen methods are not part of TypeScript's lib.dom yet. */
+type IosVideoElement = HTMLVideoElement & VvshIOSFullscreenVideo;
 
 /** The name the downloaded file gets: `video.vvsh` → `video.mp4`, never `video.mp4.mp4`. */
 export function downloadName(name: string, mime?: string): string {
@@ -117,8 +121,26 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   const defaultQuality = String(state?.settings?.vvshDefaultQuality ?? 'auto');
   const video = useRef<HTMLVideoElement | null>(null);
 
-  const wantTime = useRef(0);
-  const wantPlay = useRef(false);
+  // iPhone/iPad Safari shows native video controls; the custom ones move below the picture
+  // there, while Macs and other desktops keep the overlay.
+  const ios = vvshIsIOS(typeof navigator === 'undefined' ? undefined : navigator);
+  // Playback intent belongs to the viewer: play sets it, a viewer pause clears it. Every
+  // v.play() call goes through startPlayback, so late metadata or stream events can never
+  // restart a video the viewer paused. A source that is still fetching its first chunk also
+  // checks this flag when it becomes ready.
+  const playIntent = useRef(false);
+  // A position that must be applied when the next source's metadata arrives (an explicit
+  // seek or a source change). The initial open deliberately sets none, so a late
+  // loadedmetadata can never seek back to 0 after the viewer has already started playing.
+  const pendingSeek = useRef<number | null>(null);
+  // True once the current source has reported metadata; a direct seek can then resolve a
+  // pending position instead of leaving it for a later metadata event.
+  const metadataReady = useRef(false);
+  // Changing src pauses the element and fires pause. That is not the viewer pausing: the
+  // first pause after a source swap is consumed, and scrubbing pauses are ignored while
+  // the drag lasts.
+  const swappingSource = useRef(false);
+  const scrubbingRef = useRef(false);
   // Segmented streams (`vvsh-webm/1`) play through MediaSource: each chunk is a media
   // segment, so the player fetches and appends only what it needs around the playhead —
   // skipping to chunk 70 fetches chunk 70 and plays it, never the 40 chunks in between.
@@ -139,6 +161,11 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   };
   // Leaving the page stops every in-flight fetch: nothing keeps asking for chunks.
   const alive = useRef(true);
+  /** The only path to video.play(): the viewer must want playback and not be scrubbing. */
+  const startPlayback = (v: HTMLVideoElement | null = video.current) => {
+    if (!v || !alive.current || !playIntent.current || scrubbingRef.current) return;
+    void v.play().catch(() => undefined);
+  };
   const sourceChoice = selectVvshMediaSource(segmented, meta.codecs);
   const mseOk = sourceChoice.ok;
   const mseMime = sourceChoice.mime;
@@ -274,7 +301,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   };
 
   /** Opens a MediaSource for one encoding and plays from a moment of the video at once. */
-  const mseOpen = async (id: string, at: number, play: boolean) => {
+  const mseOpen = async (id: string, at: number) => {
     if (!sourceChoice.ok) {
       setError('This browser cannot play this stream in chunks.');
       return;
@@ -323,13 +350,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       element.disableRemotePlayback = true;
       debugLog('play', 'ManagedMediaSource — remote playback disabled so the browser streams chunks');
     }
-    wantTime.current = at;
-    wantPlay.current = play;
-    const url = URL.createObjectURL(source);
-    setVideoUrl((old) => {
-      if (old) staleUrls.current.push(old);
-      return url;
-    });
+    swapVideoUrl(URL.createObjectURL(source));
     await new Promise<void>((resolve, reject) => {
       // If the browser never opens the stream, give up quickly. On a classic source the
       // assembled file can take over; a managed source reports the failure instead of
@@ -367,15 +388,19 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       await mseWant(chunkAt(meta, at), id); // the chunk being played goes first, always
       if (mse.current !== st) return;
       st.ready = true;
+      // This source has now positioned itself: the explicit seek is resolved. If the viewer
+      // paused while the chunk was in flight, startPlayback keeps it paused.
+      if (pendingSeek.current === at) pendingSeek.current = null;
       const v = video.current;
       if (v) {
         v.currentTime = at;
-        if (play) void v.play().catch(() => undefined);
+        startPlayback(v);
       }
       void mseWindow(at, id).catch((error) => mseWindowFailed(error, st)); // and then only what runs ahead of it
     } catch (error) {
       // A newer seek has replaced this source: its failure is no longer the player's.
       if (mse.current !== st) return;
+      if (pendingSeek.current === at) pendingSeek.current = null;
       debugLog('error', `MediaSource: ${errorMessage(error)}`);
       setError(
         `The video chunks could not play: ${errorMessage(error)}.` +
@@ -392,7 +417,6 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   const active = useRef(rendition === 'auto' ? meta.bitrates[0].id : rendition);
   const autoRef = useRef(rendition === 'auto');
 
-  const scrubbingRef = useRef(false);
   const [seconds, setSeconds] = useState(0);
   const [scrubbing, setScrubbing] = useState(false);
   const [fetched, setFetched] = useState(0);
@@ -411,6 +435,26 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   const [volume, setVolume] = useState(1);
   const scrubResume = useRef(false);
   const staleUrls = useRef<string[]>([]);
+  /** Point the element at a new source; the source load's pause is not the viewer's. */
+  const swapVideoUrl = (url: string) => {
+    metadataReady.current = false;
+    swappingSource.current = true;
+    setVideoUrl((old) => {
+      if (old) staleUrls.current.push(old);
+      return url;
+    });
+  };
+  /** A play/resume continues on the chunks already buffered and asks for the window. */
+  const refreshChunkFlow = () => {
+    if (!alive.current || native.current || fallback.current) return;
+    const st = mse.current;
+    if (!st) return;
+    if (mmsOnly) mmsStreaming.current = true;
+    msePump();
+    if (!st.ready) return;
+    const at = video.current?.currentTime ?? seconds;
+    void mseWindow(at, active.current).catch((error) => mseWindowFailed(error, st));
+  };
   const [downloadPct, setDownloadPct] = useState<number | null>(null);
   // One open panel at a time (speed / sound / download): it fades away a second after the
   // pointer leaves it and closes when anything outside is clicked.
@@ -425,7 +469,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     if (url) {
       native.current = url;
       debugLog('play', 'range streaming on — the browser fetches only the byte ranges a seek needs');
-      setVideoUrl(url);
+      swapVideoUrl(url);
     }
     // One probe per mount, before any playback starts, so a device log still says which
     // constructors existed and how they answered even when playback fails later.
@@ -447,8 +491,16 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
           (mmsOnly || !sourceChoice.ok ? `; ${VVSH_MANAGED_MEDIA_SOURCE_NOTE}` : '')
       );
     }
+    if (ios) {
+      debugLog(
+        'play',
+        'iPhone/iPad layout — native <video controls> on the picture, VibeShare controls below it; fullscreen via the WebKit video API'
+      );
+    }
     return () => {
       alive.current = false;
+      playIntent.current = false;
+      pendingSeek.current = null;
       window.clearTimeout(stallTimer.current);
       // Dropping the element is not enough: the browser keeps its media loader (and the
       // range requests behind it) running after the node is gone. Taking the source off
@@ -461,6 +513,8 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       }
       mse.current = null;
       mmsStreaming.current = false;
+      metadataReady.current = false;
+      swappingSource.current = false;
       for (const url of staleUrls.current) URL.revokeObjectURL(url);
       staleUrls.current = [];
     };
@@ -498,7 +552,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       if (!v) return;
       const at = Math.max(0, Math.min(meta.totalSeconds, v.currentTime + (event.key === 'ArrowRight' ? skipSeconds : -skipSeconds)));
       setSeconds(at);
-      void playFrom(at, !v.paused);
+      void playFrom(at);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -525,13 +579,39 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
 
   useEffect(() => {
     const onFull = () => {
+      // iPhone/iPad fullscreen is the video element's native player; its own WebKit events
+      // below track it, not the page-level fullscreen API.
+      if (ios) return;
       const isFull = Boolean(document.fullscreenElement);
       setFull(isFull);
       if (isFull) wake();
     };
     document.addEventListener('fullscreenchange', onFull);
     return () => document.removeEventListener('fullscreenchange', onFull);
-  }, [wake]);
+  }, [ios, wake]);
+
+  // On iPhone/iPad the fullscreen button asks the video element itself to go fullscreen.
+  // Keep the button state in step with that native player, whether it was entered by the
+  // button or by the native controls' own fullscreen button.
+  useEffect(() => {
+    const v = video.current;
+    if (!v || !ios) return;
+    const onBegin = () => {
+      setFull(true);
+      wake();
+      debugLog('play', 'webkitbeginfullscreen — entered the native iPhone/iPad fullscreen player');
+    };
+    const onEnd = () => {
+      setFull(false);
+      debugLog('play', 'webkitendfullscreen — left the native iPhone/iPad fullscreen player');
+    };
+    v.addEventListener('webkitbeginfullscreen', onBegin);
+    v.addEventListener('webkitendfullscreen', onEnd);
+    return () => {
+      v.removeEventListener('webkitbeginfullscreen', onBegin);
+      v.removeEventListener('webkitendfullscreen', onEnd);
+    };
+  }, [ios, wake]);
 
   // Streamed chunks only: the browser either range-streams the file or gets media
   // segments appended — and if the segments will not continue past a chunk border, the
@@ -539,7 +619,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
 
   /** Moves playback to another encoding without stopping it. */
   const switchTo = useCallback(
-    async (id: string, at: number, play: boolean) => {
+    async (id: string, at: number) => {
       if (native.current) {
         // A range stream: quality change is a new URL picked up at the same moment.
         const v = video.current;
@@ -549,13 +629,11 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         const url = nativeFor(id);
         if (url) {
           native.current = url;
-          wantTime.current = here;
-          wantPlay.current = play;
+          // The new range URL needs its metadata before it can be positioned; keep the
+          // intended moment for that event. A viewer pause clears it again.
+          pendingSeek.current = here;
           debugLog('play', `quality ${id} — range stream continues at ${here.toFixed(1)}s`);
-          setVideoUrl((old) => {
-            if (old) staleUrls.current.push(old);
-            return url;
-          });
+          swapVideoUrl(url);
         }
         return;
       }
@@ -563,7 +641,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         // Segments from the new encoding simply carry on at the playhead.
         active.current = id;
         if (!autoRef.current) setRendition(id);
-        await playFrom(at, play);
+        await playFrom(at);
         return;
       }
       active.current = id;
@@ -576,13 +654,18 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
 
   /** From one moment of the video: fetch what is missing up to it, then play there. */
   const playFrom = useCallback(
-    async (at: number, play = true) => {
+    async (at: number, initial = false) => {
+      // The initial open starts at 0 and sets no pending seek: metadata arriving after the
+      // viewer has already started playing must not seek back to the beginning. Explicit
+      // seeks (and a quality change) carry their position until it is applied.
+      pendingSeek.current = initial ? null : at;
       if (native.current) {
         debugLog('seek', `seek to ${at.toFixed(1)}s — range streaming: only the bytes this seek needs are fetched`);
         const v = video.current;
         if (v) {
           v.currentTime = at;
-          if (play) void v.play().catch(() => undefined);
+          if (metadataReady.current && pendingSeek.current === at) pendingSeek.current = null;
+          startPlayback(v);
         }
         return;
       }
@@ -603,7 +686,8 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
           const v = video.current;
           if (v) {
             v.currentTime = at;
-            if (play) void v.play().catch(() => undefined);
+            if (pendingSeek.current === at) pendingSeek.current = null;
+            startPlayback(v);
           }
         };
         // A source whose first chunks never finished opening is not ready: sourceopen has
@@ -613,7 +697,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         if (vvshSourceNeedsReopen(st, want.initHash ?? '')) {
           const attempt = ++openAttempt.current;
           try {
-            await mseOpen(active.current, at, play);
+            await mseOpen(active.current, at);
           } catch (error) {
             // Only opening the source is fatal here (constructor, sourceopen, buffer
             // creation); a later failure inside mseOpen keeps the source for a retry.
@@ -622,6 +706,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
             // already started opening, or after the page was left; only the attempt that
             // still owns the open acts.
             if (!alive.current || openAttempt.current !== attempt) return;
+            if (pendingSeek.current === at) pendingSeek.current = null;
             mse.current = null;
             mmsStreaming.current = false;
             setError(
@@ -653,6 +738,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         } catch (error) {
           // A newer seek has replaced this source: its fetch failure is no longer the player's.
           if (mse.current !== st) return;
+          if (pendingSeek.current === at) pendingSeek.current = null;
           // A fetch or resume failure is recoverable: keep the source (and the chunks
           // already buffered) so seeking again resumes instead of opening a new one.
           debugLog('error', `MediaSource: ${errorMessage(error)}`);
@@ -667,6 +753,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       }
       // Streamed chunks only: if neither range streaming nor media segments can serve
       // this stream on this browser, say so — it is never downloaded whole instead.
+      pendingSeek.current = null;
       debugLog('play', `no chunk path: ${sourceChoice.reason}`);
       setError(
         `This browser cannot play this stream in chunks: ${sourceChoice.reason}. ${VVSH_MANAGED_MEDIA_SOURCE_NOTE}. It was not downloaded automatically; re-publish or re-convert the video to make it streamable.`
@@ -681,7 +768,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
    * which plays from the moment that was reached. The cause goes to the debug log so a
    * report can name why the sparse path gave up.
    */
-  const playAssembled = async (at: number, play: boolean, cause: string) => {
+  const playAssembled = async (at: number, cause: string) => {
     if (fallback.current || !alive.current) return;
     // Defence in depth: a managed source must never turn into an all-chunks download,
     // and neither kind of MSE does so after a rejected append (the chunk is retried).
@@ -714,20 +801,19 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
             })
           : exportVvshStream(pieces);
       const url = URL.createObjectURL(new Blob([Uint8Array.from(whole)], { type: meta.codec === 'vvsh-webm/1' ? 'video/webm' : (meta.sourceMime ?? 'video/mp4') }));
-      wantTime.current = at;
-      wantPlay.current = play;
-      setVideoUrl((old) => {
-        if (old) staleUrls.current.push(old);
-        return url;
-      });
+      // Position the assembled file at the moment that was reached once its metadata is
+      // known; whether it plays is still the viewer's intent (a pause clears that).
+      pendingSeek.current = at;
+      swapVideoUrl(url);
     } catch (error) {
       setError(`This video could not keep playing: ${errorMessage(error)}`);
     }
   };
 
   useEffect(() => {
-    // Once, on open: whatever stream this is, it opens on its own streaming path.
-    void playFrom(0, false);
+    // Once, on open: whatever stream this is, it opens on its own streaming path. It is
+    // not an explicit seek, so it leaves no pending position for a late metadata event.
+    void playFrom(0, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -735,17 +821,70 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   const changeRendition = (value: string) => {
     const v = video.current;
     const at = v?.currentTime ?? seconds;
-    const keepPlaying = Boolean(v && !v.paused);
     if (value === 'auto') {
       autoRef.current = true;
       setRendition('auto');
       // 'auto' takes the best encoding the stream carries; streamed chunks switch freely.
       const pick = meta.bitrates[0].id;
-      if (pick !== active.current) void switchTo(pick, at, keepPlaying);
+      if (pick !== active.current) void switchTo(pick, at);
       return;
     }
     autoRef.current = false;
-    void switchTo(value, at, keepPlaying);
+    void switchTo(value, at);
+  };
+
+  /** The viewer pressed play: keep the buffered chunks and start; onPlay refreshes demand. */
+  const playPlayback = () => {
+    playIntent.current = true;
+    startPlayback();
+  };
+  /** The viewer pressed pause (or tapped the desktop video): this intent survives until play. */
+  const pausePlayback = () => {
+    playIntent.current = false;
+    pendingSeek.current = null;
+    scrubResume.current = false;
+    video.current?.pause();
+  };
+  const togglePlayback = () => {
+    const v = video.current;
+    if (!v) return;
+    if (v.paused) playPlayback();
+    else pausePlayback();
+  };
+  /** Release of the scrubber: seek to the chosen moment, resuming only if the drag held it. */
+  const finishScrub = () => {
+    const resume = scrubResume.current;
+    scrubbingRef.current = false;
+    setScrubbing(false);
+    if (resume) playIntent.current = true;
+    scrubResume.current = false;
+    void playFrom(seconds);
+  };
+  const toggleFullscreen = () => {
+    const v = video.current;
+    if (ios) {
+      if (!v) return;
+      // Element.requestFullscreen() is rejected on iPhone; the video element's WebKit
+      // fullscreen API is the supported path and uses the native player.
+      const element = v as IosVideoElement;
+      const action = vvshIOSFullscreenAction(element, full || element.webkitDisplayingFullscreen === true);
+      if (action === 'unavailable') {
+        debugLog('error', 'fullscreen: this WebKit build exposes neither webkitEnterFullscreen nor webkitSetPresentationMode');
+        return;
+      }
+      debugLog('play', `fullscreen — ${action}`);
+      try {
+        if (action === 'webkitEnterFullscreen') element.webkitEnterFullscreen?.();
+        else if (action === 'webkitExitFullscreen') element.webkitExitFullscreen?.();
+        else if (action === 'webkitSetPresentationMode:fullscreen') element.webkitSetPresentationMode?.('fullscreen');
+        else element.webkitSetPresentationMode?.('inline');
+      } catch (error) {
+        debugLog('error', `fullscreen: ${errorMessage(error)}`);
+      }
+      return;
+    }
+    if (full) void document.exitFullscreen();
+    else void shell.current?.requestFullscreen();
   };
 
   const fmt = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
@@ -812,42 +951,78 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     setTimeout(() => URL.revokeObjectURL(url), 30_000);
   };
 
+  // On iPhone/iPad the VibeShare controls sit in normal flow below the picture so the
+  // native <video controls> are never covered; desktop keeps the overlay panel.
+  const shellFull = full && !ios;
+  const shellStyle: CSSProperties = shellFull
+    ? {
+        width: '100vw',
+        height: '100vh',
+        background: '#000',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        position: 'relative',
+        overflow: 'hidden',
+        // The cursor only vanishes once the controls do, and only in fullscreen.
+        cursor: !controlsVisible ? 'none' : 'auto',
+      }
+    : {
+        position: 'relative',
+        background: '#000',
+        borderRadius: 8,
+        overflow: 'hidden',
+        cursor: ios || controlsVisible ? 'auto' : 'none',
+        ...(ios ? { display: 'flex', flexDirection: 'column' as const } : {}),
+      };
+  const videoStyle: CSSProperties = {
+    width: '100%',
+    maxHeight: shellFull ? '100vh' : '80vh',
+    objectFit: 'contain',
+    display: 'block',
+    borderRadius: shellFull ? 0 : ios ? '8px 8px 0 0' : 8,
+  };
+  const controlsStyle: CSSProperties = ios
+    ? {
+        position: 'relative',
+        padding: '10px 12px',
+        background: '#151515',
+        borderTop: '1px solid rgba(255,255,255,0.08)',
+        opacity: 1,
+        pointerEvents: 'auto',
+      }
+    : {
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        bottom: 0,
+        padding: '30px 12px 10px',
+        background: 'linear-gradient(transparent, rgba(0,0,0,0.85))',
+        opacity: controlsVisible ? 1 : 0,
+        transition: 'opacity 0.25s',
+        pointerEvents: controlsVisible ? 'auto' : 'none',
+      };
+
   return (
     <div className="form-stack">
-      <div
-        ref={shell}
-        onMouseMove={wake}
-        onTouchStart={wake}
-        style={
-          full
-            ? {
-                width: '100vw',
-                height: '100vh',
-                background: '#000',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                position: 'relative',
-                overflow: 'hidden',
-                // The cursor only vanishes once the controls do, and only in fullscreen.
-        cursor: full && !controlsVisible ? 'none' : 'auto',
-              }
-            : { position: 'relative', background: '#000', borderRadius: 8, overflow: 'hidden', cursor: controlsVisible ? 'auto' : 'none' }
-        }
-      >
+      <div ref={shell} onMouseMove={wake} onTouchStart={wake} style={shellStyle}>
         <video
           ref={video}
           src={videoUrl || undefined}
           poster={meta.previews?.images[0]}
           playsInline
-          style={{ width: '100%', maxHeight: full ? '100vh' : '80vh', objectFit: 'contain', display: 'block', borderRadius: full ? 0 : 8 }}
-          onClick={() => {
-            const v = video.current;
-            if (!v) return;
-            if (v.paused) void v.play().catch(() => undefined);
-            else v.pause();
+          controls={ios}
+          style={videoStyle}
+          onClick={ios ? undefined : togglePlayback}
+          onPlay={() => {
+            playIntent.current = true;
+            swappingSource.current = false;
+            setPlaying(true);
+            // Native controls bypass the VibeShare play button: a play here must refresh
+            // managed-source demand too, so resuming continues from the buffered chunks.
+            refreshChunkFlow();
+            debugLog('play', 'play — playback intent set; buffered chunks continue and the chunk window is requested');
           }}
-          onPlay={() => setPlaying(true)}
           onPlaying={() => {
             // Frames are moving again: whatever buffering was, it passed.
             window.clearTimeout(stallTimer.current);
@@ -880,31 +1055,65 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
             stallTimer.current = window.setTimeout(() => {
               const v = video.current;
               const current = mse.current;
-              if (!v || !current || v.ended || fallback.current) return;
+              if (!v || !current || v.ended || v.paused || fallback.current) return;
               if (current.appendFailed) {
                 debugLog('stream', 'waiting — retrying a chunk whose append was rejected');
                 msePump();
                 return;
               }
-              void playAssembled(v.currentTime, !v.paused, 'playback stalled at a chunk border');
+              void playAssembled(v.currentTime, 'playback stalled at a chunk border');
             }, 4000);
           }}
-          onPause={() => setPlaying(false)}
+          onPause={() => {
+            setPlaying(false);
+            window.clearTimeout(stallTimer.current);
+            if (scrubbingRef.current) return; // the scrubber is holding playback still
+            if (swappingSource.current) {
+              // Loading a new source pauses the old one. That is not the viewer pausing:
+              // let the pending play intent carry over to the new source.
+              swappingSource.current = false;
+              return;
+            }
+            // A pause from the viewer is absolute: no late metadata, managed-source event
+            // or in-flight first chunk may call play() again until play is pressed.
+            playIntent.current = false;
+            pendingSeek.current = null;
+            scrubResume.current = false;
+            debugLog('play', 'pause — playback intent cleared; late metadata or stream events cannot restart playback');
+          }}
           onError={() => {
             // Streamed chunks only: there is no whole-file path to fall back to here.
             if (native.current || mse.current) return;
             setError('This stream could not play here. Re-publish or re-convert it to make it streamable.');
           }}
           onLoadedMetadata={() => {
+            metadataReady.current = true;
+            // A source-load pause event precedes metadata, so the swap flag has done its
+            // job by now; clearing it here also covers loads that never fired that pause.
+            swappingSource.current = false;
             for (const url of staleUrls.current) URL.revokeObjectURL(url);
             staleUrls.current = [];
             const v = video.current;
             if (!v) return;
-            v.currentTime = Math.min(wantTime.current, v.duration || wantTime.current);
-            if (wantPlay.current) void v.play().catch(() => undefined);
+            // Only an explicit seek/source change positions a non-MSE source here. The
+            // initial open has no pending seek, and MSE positions itself after its target
+            // chunk, so a late metadata event can never jump back to 0 or replay a pause.
+            const decision = vvshMetadataSeek({
+              pendingSeek: pendingSeek.current,
+              chunkStreaming: mseOk && !fallback.current,
+              scrubbing: scrubbingRef.current,
+              playIntent: playIntent.current,
+            });
+            if (decision.seekTo === null) return;
+            pendingSeek.current = null;
+            v.currentTime = Math.min(decision.seekTo, v.duration || decision.seekTo);
+            if (decision.play) startPlayback(v);
           }}
           onEnded={() => {
-            // A streamed stream simply ends where its last chunk does.
+            // A streamed stream simply ends where its last chunk does. Nothing may start it
+            // again until the viewer presses play; a native play button still sets intent.
+            playIntent.current = false;
+            setPlaying(false);
           }}
           onTimeUpdate={(e) => {
             const v = e.currentTarget;
@@ -923,26 +1132,12 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
             }
           }}
         />
-        {/* Two rows over the picture: the scrub on top (its preview floats above it while
-            the knob is held), then play on the left and everything else on the right. */}
-        <div
-          ref={controlsBox}
-          onMouseMove={wake}
-          style={{
-            position: 'absolute',
-            left: 0,
-            right: 0,
-            bottom: 0,
-            padding: '30px 12px 10px',
-            background: 'linear-gradient(transparent, rgba(0,0,0,0.85))',
-            opacity: controlsVisible ? 1 : 0,
-            transition: 'opacity 0.25s',
-            pointerEvents: controlsVisible ? 'auto' : 'none',
-          }}
-        >
+        {/* On desktop these rows overlay the picture; on iPhone/iPad they are a normal-flow
+            panel below it, leaving the native video controls unobstructed. */}
+        <div ref={controlsBox} onMouseMove={wake} style={controlsStyle}>
           {downloadPct !== null && (
             <div
-              style={{ position: 'absolute', top: 22, left: 12, right: 12, height: 3, borderRadius: 2, background: 'rgba(255,255,255,0.22)' }}
+              style={{ position: 'absolute', top: ios ? 2 : 22, left: 12, right: 12, height: 3, borderRadius: 2, background: 'rgba(255,255,255,0.22)' }}
               title={`Downloading… ${downloadPct}%`}
             >
               <div style={{ width: `${downloadPct}%`, height: '100%', borderRadius: 2, background: '#fff', transition: 'width 0.2s' }} />
@@ -977,32 +1172,25 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
               onChange={(e) => {
                 // Hold the video still while the knob is down; it resumes on release.
                 if (!scrubbingRef.current) {
-                  scrubResume.current = Boolean(video.current && !video.current.paused);
+                  scrubResume.current = Boolean(video.current && !video.current.paused && playIntent.current);
+                  // The drag supersedes any pending metadata position.
+                  pendingSeek.current = null;
+                  scrubbingRef.current = true;
+                  setScrubbing(true);
                   video.current?.pause();
                 }
-                scrubbingRef.current = true;
-                setScrubbing(true);
                 setSeconds(Number(e.target.value));
               }}
-              onPointerUp={() => {
-                scrubbingRef.current = false;
-                setScrubbing(false);
-                void playFrom(seconds, scrubResume.current);
-                scrubResume.current = false;
-              }}
-              onKeyUp={() => {
-                scrubbingRef.current = false;
-                setScrubbing(false);
-                void playFrom(seconds, scrubResume.current);
-                scrubResume.current = false;
-              }}
+              onPointerUp={finishScrub}
+              onPointerCancel={finishScrub}
+              onKeyUp={finishScrub}
             />
           </div>
-          <div className="row between" style={{ gap: 8, alignItems: 'center', flexWrap: 'nowrap' }}>
-            <button style={iconBtn} title={playing ? 'Pause' : 'Play'} onClick={() => (playing ? video.current?.pause() : void video.current?.play().catch(() => undefined))}>
+          <div className="row between" style={{ gap: 8, alignItems: 'center', flexWrap: ios ? 'wrap' : 'nowrap' }}>
+            <button style={iconBtn} title={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>
               {playing ? <Pause size={16} /> : <Play size={16} />}
             </button>
-            <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'nowrap' }}>
+            <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: ios ? 'wrap' : 'nowrap' }}>
             <span style={{ color: '#fff', fontSize: 12, fontVariantNumeric: 'tabular-nums', opacity: 0.9, whiteSpace: 'nowrap' }}>
               {fmt(seconds)} / {fmt(video.current?.duration || meta.totalSeconds)}
             </span>
@@ -1119,11 +1307,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
                 </div>
               )}
             </div>
-            <button
-              style={iconBtn}
-              title={full ? 'Leave full screen' : 'Full screen'}
-              onClick={() => (full ? void document.exitFullscreen() : void shell.current?.requestFullscreen())}
-            >
+            <button style={iconBtn} title={full ? 'Leave full screen' : 'Full screen'} onClick={toggleFullscreen}>
               {full ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
             </button>
             </div>

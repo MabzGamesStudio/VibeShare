@@ -102,16 +102,32 @@ export class Content {
       }
     }
     const extra = view.item ? (parseContentId(view.item.id)?.sources ?? []) : [];
-    view.id = withSources(parsed.full, extra);
+    const inputSources = parsed.sources;
+    // A URL-source lookup can land on content that is also hosted natively. Keep the
+    // source the user opened in the id (it is how they found it) while resolving the
+    // native manifest/provider beneath that composite id. The algorithm's item carries
+    // the native id even when the opened id is only a source.
+    let nativeBase = parsed.native ? parsed.base : undefined;
+    if (!nativeBase && view.item) {
+      const listedId = view.item.contentId ? parseContentId(view.item.contentId) : null;
+      const itemId = parseContentId(view.item.id);
+      if (listedId?.native) nativeBase = listedId.base;
+      else if (itemId?.native) nativeBase = itemId.base;
+    }
+    view.id = nativeBase ? withSources(nativeBase, [...inputSources, ...extra]) : withSources(parsed.full, extra);
+    if (nativeBase && !parsed.native) {
+      view.base = nativeBase;
+      view.native = true;
+    }
     const sources = parseContentId(view.id)?.sources ?? [];
     const known = new Set(this.core.nodes.list('provider').map((node) => node.id));
     view.suggestedProviders = (view.item?.providers ?? []).filter((ref) => {
       const parsedRef = parseNodeRef(ref);
       return parsedRef && !(parsedRef.id && known.has(parsedRef.id));
     });
-    if (parsed.native) {
+    if (nativeBase) {
       try {
-        const hit = await this.core.fetcher.manifest(parsed.base);
+        const hit = await this.core.fetcher.manifest(nativeBase);
         const manifest = hit.manifest;
         view.manifest = {
           name: manifest.name,
@@ -130,9 +146,11 @@ export class Content {
           perMiB: this.core.nodes.providerPrice(hit.provider),
           estimate: this.core.fetcher.estimate(manifest, hit.provider),
         };
-        view.streamUrl = this.core.options.streamUrl(parsed.base, false);
-        view.downloadUrl = this.core.options.streamUrl(parsed.base, true);
-        if (!view.item && manifest.sources) {
+        view.streamUrl = this.core.options.streamUrl(nativeBase, false);
+        view.downloadUrl = this.core.options.streamUrl(nativeBase, true);
+        // Union the manifest's own sources instead of replacing the id: the source the
+        // user opened (for example the fetched content's url: source) must survive.
+        if (manifest.sources) {
           view.id = withSources(view.id, manifest.sources.map(parseSource).filter((source) => source !== null));
         }
       } catch (error) {

@@ -19,15 +19,43 @@ export function setLocalHandler(handler: LocalHandler | null): void {
   localHandler = handler;
 }
 
-/** API and stream paths: absolute for the daemon, relative to the app folder in the static build (the document's base is that folder). */
+/**
+ * API and stream paths: absolute for the daemon, relative to the app folder in the static
+ * build. The static backend sees paths inside its scope, so these are the local form.
+ */
 export function resolvePath(path: string): string {
   return IS_STATIC ? path.replace(/^\//, '') : path;
+}
+
+/** The app folder as a URL ending in `/`; `base` names a folder, never a document. */
+function folderUrl(base: URL): URL {
+  const folder = new URL(base.href);
+  if (!folder.pathname.endsWith('/')) folder.pathname += '/';
+  folder.search = '';
+  folder.hash = '';
+  return folder;
+}
+
+/**
+ * An absolute URL inside the app folder (the folder this script was served from). Every
+ * static-build request is resolved against this, never against the document's URL: an
+ * in-app route can be a slash-less URL outside the service worker's scope, and a
+ * document-relative `api/…` or `stream/…` would then be sent to the parent folder. `base`
+ * is the folder URL, such as `https://host/WebPages/pages/vibeShare/`.
+ */
+export function resolveAppUrl(path: string, base: URL = APP_BASE): string {
+  return new URL(path.replace(/^\/+/, ''), folderUrl(base)).href;
+}
+
+/** The URL fetch/XHR should use: APP_BASE-absolute in the static build, the API path for the daemon. */
+export function requestUrl(path: string, base: URL = APP_BASE): string {
+  return IS_STATIC ? resolveAppUrl(path, base) : path;
 }
 
 function send(path: string, init: RequestInit): Promise<Response> {
   const target = resolvePath(path);
   if (localHandler) return localHandler(new Request(new URL(target, APP_BASE), init));
-  return fetch(target, init);
+  return fetch(requestUrl(path), init);
 }
 
 function readToken(): string {
@@ -228,7 +256,7 @@ export function uploadFile(file: File, onProgress: (fraction: number) => void): 
   }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', resolvePath('/api/upload'));
+    xhr.open('POST', requestUrl('/api/upload'));
     const auth = authHeaders();
     if (auth['x-vs-token']) xhr.setRequestHeader('x-vs-token', auth['x-vs-token']);
     xhr.setRequestHeader('content-type', 'application/octet-stream');
@@ -255,17 +283,48 @@ export function setStreamResolver(resolver: StreamResolver | null): void {
   streamResolver = resolver;
 }
 
-/** Whether a media URL must be turned into a blob URL first (see setStreamResolver). */
-export function needsResolving(src: string): boolean {
-  return streamResolver !== null && /^stream\//.test(src);
+/**
+ * Whether `src` names a stream served by this client, either relative (`stream/…`) or as
+ * an absolute URL inside the app folder. External URLs and blob/data URLs are not streams.
+ */
+export function isAppStreamUrl(src: string, base: URL = APP_BASE): boolean {
+  try {
+    const folder = folderUrl(base);
+    const stream = new URL('stream/', folder);
+    const url = new URL(src, folder);
+    return url.origin === stream.origin && url.pathname.startsWith(stream.pathname);
+  } catch {
+    return false;
+  }
 }
 
-export function resolveStream(src: string): Promise<string> {
-  return streamResolver ? streamResolver(src) : Promise.resolve(src);
+/** Whether a media URL must be turned into a blob URL first (see setStreamResolver). */
+export function needsResolving(src: string, base: URL = APP_BASE): boolean {
+  return streamResolver !== null && (isAppStreamUrl(src, base) || /^stream\//.test(src));
+}
+
+/**
+ * The URL a media element or `fetch` should request. In the static build a relative
+ * stream path (`stream/…`, as the static backend returns in a content view) is resolved
+ * against the app folder, not the document, so it still reaches the backend from a
+ * slash-less in-app URL. Blob, data and external URLs pass through unchanged.
+ */
+export function resolveStreamSource(src: string, base: URL = APP_BASE): string {
+  if (!IS_STATIC || !/^stream\//.test(src)) return src;
+  return resolveAppUrl(src, base);
+}
+
+export function resolveStream(src: string, base: URL = APP_BASE): Promise<string> {
+  const source = resolveStreamSource(src, base);
+  // Only streams served by this client belong to the resolver; external media must not
+  // be fetched into a blob or handed to the local backend.
+  return streamResolver && needsResolving(source, base) ? streamResolver(source) : Promise.resolve(source);
 }
 
 /** URL that streams (or downloads) native content through the client backend. */
 export function streamUrl(base: string, download = false): string {
   const query = [download ? 'download=1' : '', IS_STATIC ? '' : `t=${readToken()}`].filter(Boolean).join('&');
-  return `${resolvePath(`/stream/${base}`)}${query ? `?${query}` : ''}`;
+  const path = `/stream/${base}`;
+  const url = IS_STATIC ? resolveAppUrl(path) : resolvePath(path);
+  return `${url}${query ? `?${query}` : ''}`;
 }

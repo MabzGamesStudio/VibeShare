@@ -32,6 +32,7 @@ import {
   type EncodeRow,
 } from '../media/transcode';
 import { clearJob, getBlob, getStoredFile, loadJob, newJobId, putBlob, saveJob, type VvshJob } from '../media/vvshjobs';
+import { vvshProgressView } from './vvshProgress';
 
 /** The video's length as hours:minutes:seconds.milliseconds, as the form shows it. */
 function formatClock(seconds: number): string {
@@ -351,6 +352,10 @@ export function VvshCompose() {
       `/api/vvsh/session/${session.jobId}/finish`,
       { body: {} }
     );
+    // The provider answers "running" at 0% while it starts the encoder; show that this is
+    // provider processing now instead of leaving the upload percentage on screen until
+    // the first slow poll comes back.
+    if (state.status === 'running') onProcessing?.(state.progress ?? 0);
     const warned = new Set<string>();
     const showWarnings = () => {
       for (const warning of state.warnings ?? []) {
@@ -521,6 +526,7 @@ export function VvshCompose() {
       return;
     }
     try {
+      setResult(null);
       setPassPct(0);
       setProcessPct(null);
       // After a reload the picker is empty — the video itself is kept in IndexedDB, so an
@@ -564,30 +570,16 @@ export function VvshCompose() {
   // The progress card is always on the page (below the buttons): whatever runs fills it
   // in where the user already is, instead of appearing somewhere they are not looking.
   const canResume = Boolean(job && job.status !== 'done');
-  const progressPct = Math.max(
-    0,
-    Math.min(100, Math.round(processPct ?? passPct ?? (job && job.status !== 'done' ? job.pct : job?.status === 'done' ? 100 : 0)))
-  );
-  const progressTitle =
-    processPct !== null
-      ? 'Processing on the provider'
-      : passPct !== null
-        ? 'Uploading to the provider'
-        : job && job.status !== 'done'
-          ? job.stage
-          : job?.status === 'done' || result
-            ? 'Done'
-            : 'Progress';
-  const progressHint =
-    processPct !== null
-      ? `${processPct}% of the video processed`
-      : passPct !== null
-        ? `${passPct}%`
-        : job && job.status !== 'done'
-          ? `${job.pct}% · ${job.encoded.length}/${rows.length} encodings · ${job.uploaded.length} objects uploaded`
-          : job?.status === 'done' || result
-            ? 'Published'
-            : 'Nothing running yet — encoding, uploading and provider processing all show right here.';
+  // The rules for the progress card (result wins, provider progress beats upload
+  // progress, and a remembered unfinished job is only shown while nothing else runs)
+  // live in a pure helper so they are tested without a browser.
+  const { completed, pct: progressPct, title: progressTitle, hint: progressHint } = vvshProgressView({
+    result,
+    processPct,
+    passPct,
+    job,
+    rows: rows.length,
+  });
 
   return (
     <div className="publish-layout">
@@ -963,7 +955,7 @@ export function VvshCompose() {
             <strong>{progressTitle}</strong>
             <span className="hint">{progressHint}</span>
           </div>
-          <div className="progress">
+          <div className={`progress${completed ? ' done' : ''}`} aria-label="Encoding and publishing progress">
             <div style={{ width: `${progressPct}%` }} />
           </div>
           {job && job.status !== 'done' && job.error && <div className="banner danger small">{job.error}</div>}

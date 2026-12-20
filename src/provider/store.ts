@@ -2,6 +2,8 @@ import { chunkIdOf, contentIdOf, validateManifest, type Manifest } from '../shar
 import { log } from '../shared/node/log.js';
 import { JsonFile } from '../shared/node/store.js';
 import type { TraceStore } from '../shared/node/tracing-node.js';
+import { parseVvshNode, type VvshFile } from '../shared/vvsh.js';
+import { compressesChunks, encodeStoredBlob, openStoredBlob, type CompressionMode } from './compression.js';
 import type { BlobBackend } from './storage/backends.js';
 
 export interface ChunkRecord {
@@ -14,6 +16,13 @@ export interface ChunkRecord {
   pendingRefs?: number;
   /** Backend id → locator ('' when the backend uses the chunk id as the key). */
   locations: Record<string, string>;
+  /**
+   * What was actually written to each backend: the physical byte count and whether it
+   * is a gzip container. Absent for blobs stored before compression was tracked (they
+   * are assumed raw and sized with `size`). This is the honest storage picture for the
+   * dashboard: gzip is only kept when it makes the blob smaller.
+   */
+  stored?: Record<string, { bytes: number; compressed: boolean }>;
 }
 
 export interface ContentRecord {
@@ -42,6 +51,14 @@ export interface ContentRecord {
    * it. Absent means accepted — what every record saved before reviews existed is.
    */
   review?: 'pending' | 'accepted' | 'rejected';
+  /**
+   * At-rest compression chosen for this content's stored chunks: `gzip` compresses
+   * every owned chunk (only when gzip actually shrinks it), `none` stores raw, and
+   * `vvsh` compresses only VVSH stream objects. New content gets the node's current
+   * `storage.compression` default; absent means the content was stored before this
+   * was recorded and has not been rewritten yet.
+   */
+  compression?: CompressionMode;
 }
 
 interface IndexData {
@@ -95,8 +112,43 @@ export interface StoreOptions {
   chunkPeers?: (chunkId: string) => Promise<Buffer | null>;
   /** Write chunks fetched from peers or read-only backends back into writable backends. */
   cacheFetched?: () => boolean;
+  /** The node's at-rest compression default for new content and newly written chunks. */
+  compression?: () => CompressionMode;
   /** The node's trace log (off by default; absent keeps every hook a no-op). */
   traces?: TraceStore;
+}
+
+/** What is actually stored for one content right now (from per-copy encoding metadata). */
+export interface ContentCompressionStatus {
+  /** Unique stored objects this content addresses, including the whole VVSH tree. */
+  objects: number;
+  /** False when part of a VVSH tree could not be read, so `objects` may be incomplete. */
+  complete: boolean;
+  missing: number;
+  /** Physical copies by encoding (`unknown` = stored before it was tracked). */
+  copies: { compressed: number; raw: number; unknown: number };
+}
+
+/** What one "apply compression" operation changed, per content object. */
+export interface CompressionReport {
+  mode: CompressionMode;
+  /** What the mode resolves to for this content (`vvsh` is `none` for non-VVSH content). */
+  effective: 'gzip' | 'none';
+  /** Unique stored objects addressed by this content (manifest chunks + the whole VVSH tree). */
+  objects: number;
+  /** Owned objects whose at-rest bytes were rewritten in at least one backend. */
+  rewritten: number;
+  /** Owned objects already stored in the desired representation. */
+  unchanged: number;
+  /** Objects also referenced by another content — left untouched so no one else changes. */
+  shared: number;
+  /** Objects whose ownership could not be established because another VVSH tree was unreadable. */
+  unknown: number;
+  /** Objects with no known stored copy. */
+  missing: number;
+  /** Owned objects with a backend read/write/hash failure (details in `errors`). */
+  failed: number;
+  errors: string[];
 }
 
 /**
@@ -110,6 +162,81 @@ export class ContentStore {
   constructor(private readonly options: StoreOptions) {
     this.index = new JsonFile<IndexData>(options.indexPath, () => ({ chunks: {}, contents: {}, manifests: {}, order: [] }));
     this.cache = new ChunkCache(options.cacheBytes);
+  }
+
+  private compressionDefault(): CompressionMode {
+    return this.options.compression?.() ?? 'gzip';
+  }
+
+  /**
+   * Every stored object reachable from a VVSH manifest: its tree records, each encoded
+   * payload leaf and segmented init parts. VVSH manifests carry `chunks: []`, so this
+   * tree is the only way to find (and later recompress) those objects. Preview images
+   * are data: URLs embedded in the manifest, not stored chunks, so they are not objects.
+   * Returns the hashes even when some tree record is unreadable, with `complete: false`,
+   * so callers can be conservative about ownership.
+   */
+  private async vvshObjects(vvsh: VvshFile): Promise<{ hashes: Set<string>; complete: boolean }> {
+    const hashes = new Set<string>();
+    let complete = true;
+    for (const rendition of vvsh.meta.bitrates) if (rendition.initHash) hashes.add(rendition.initHash);
+    const queue: { hash: string; leaf: boolean }[] = [{ hash: vvsh.root, leaf: false }];
+    const seen = new Set<string>();
+    while (queue.length) {
+      const entry = queue.pop()!;
+      if (seen.has(entry.hash)) continue;
+      seen.add(entry.hash);
+      hashes.add(entry.hash);
+      if (entry.leaf) continue;
+      let bytes: Buffer | null = null;
+      try {
+        bytes = await this.getChunk(entry.hash, { peers: false, remember: false });
+      } catch {
+        bytes = null;
+      }
+      const node = bytes ? parseVvshNode(bytes, entry.hash) : null;
+      if (!node) {
+        complete = false;
+        continue;
+      }
+      if (node.kind === 'branch') {
+        queue.push({ hash: node.left, leaf: false }, { hash: node.right, leaf: false });
+      } else {
+        for (const rendition of node.renditions) queue.push({ hash: rendition.hash, leaf: true });
+      }
+    }
+    return { hashes, complete };
+  }
+
+  /** All objects one content addresses, following VVSH trees as well as manifest chunks. */
+  private async contentObjects(manifest: Manifest): Promise<{ hashes: Set<string>; complete: boolean }> {
+    const hashes = new Set<string>(manifest.chunks.map((chunk) => chunk.id));
+    if (!manifest.vvsh) return { hashes, complete: true };
+    const vvsh = await this.vvshObjects(manifest.vvsh);
+    for (const hash of vvsh.hashes) hashes.add(hash);
+    return { hashes, complete: vvsh.complete };
+  }
+
+  /**
+   * Objects referenced by every content other than `cid`. Normal chunks come from the
+   * manifest; VVSH objects need their tree walked because VVSH manifests list no
+   * chunks. Incomplete tree reads make ownership unknown for the caller.
+   */
+  private async otherContentObjects(cid: string): Promise<{ hashes: Set<string>; complete: boolean }> {
+    const hashes = new Set<string>();
+    let complete = true;
+    for (const record of Object.values(this.index.data.contents)) {
+      if (record.cid === cid) continue;
+      const manifest = this.getManifest(record.cid);
+      if (!manifest) {
+        complete = false;
+        continue;
+      }
+      const objects = await this.contentObjects(manifest);
+      for (const hash of objects.hashes) hashes.add(hash);
+      if (!objects.complete) complete = false;
+    }
+    return { hashes, complete };
   }
 
   private sortedBackends(): BlobBackend[] {
@@ -131,12 +258,17 @@ export class ContentStore {
     if (chunkIdOf(data) !== id) throw new Error('Chunk bytes do not match the chunk id');
     const record = (this.index.data.chunks[id] ??= { size: data.length, refs: 0, locations: {}, addedAt: Date.now() });
     const wanted = Math.max(1, this.options.replication());
+    // The content is not known yet when chunks arrive, so chunk writes use the node
+    // default. VVSH-only mode leaves them raw here and `addContent` compresses the
+    // VVSH tree once the manifest names it.
+    const encoded = encodeStoredBlob(data, this.compressionDefault() === 'gzip');
     let stored = Object.keys(record.locations).filter((backend) => this.options.backends().some((b) => b.id === backend)).length;
     for (const backend of this.sortedBackends()) {
       if (stored >= wanted) break;
       if (!backend.writable || backend.id in record.locations) continue;
       try {
-        record.locations[backend.id] = (await backend.put(id, data)) ?? '';
+        record.locations[backend.id] = (await backend.put(id, encoded.data)) ?? '';
+        (record.stored ??= {})[backend.id] = { bytes: encoded.data.length, compressed: encoded.compressed };
         stored++;
       } catch (error) {
         log.warn(`Backend ${backend.id} failed to store ${id.slice(0, 12)}: ${(error as Error).message}`);
@@ -170,8 +302,10 @@ export class ContentStore {
   /**
    * Reads and checks a chunk: memory cache, known locations, every other backend, then
    * (unless `peers` is false) client nodes holding it for the storage service.
+   * `remember: false` reads without copying the blob into writable backends; object
+   * discovery/ownership inspection uses it so admin reads do not create new copies.
    */
-  async getChunk(id: string, options: { peers?: boolean } = {}): Promise<Buffer | null> {
+  async getChunk(id: string, options: { peers?: boolean; remember?: boolean } = {}): Promise<Buffer | null> {
     const cached = this.cache.get(id);
     if (cached) {
       this.readTrace(id, cached.length, 'cache');
@@ -183,8 +317,9 @@ export class ContentStore {
     const others = backends.filter((backend) => !known.includes(backend));
     for (const backend of [...known, ...others]) {
       try {
-        const data = await backend.get(id, record?.locations[backend.id] || undefined);
-        if (!data) continue;
+        const encoded = await backend.get(id, record?.locations[backend.id] || undefined);
+        if (!encoded) continue;
+        const { data, compressed } = openStoredBlob(encoded);
         if (chunkIdOf(data) !== id) {
           log.warn(`Backend ${backend.id} returned wrong bytes for ${id.slice(0, 12)}`);
           this.options.traces?.trace('error', 'provider.store', 'chunk read failed', {
@@ -194,7 +329,12 @@ export class ContentStore {
           continue;
         }
         this.cache.set(id, data);
-        if (!known.includes(backend) && record) await this.remember(id, data, backend);
+        if (record && known.includes(backend) && !record.stored?.[backend.id]) {
+          // Backfill the physical picture for a copy stored before it was tracked.
+          (record.stored ??= {})[backend.id] = { bytes: encoded.length, compressed };
+          this.index.changed();
+        }
+        if (!known.includes(backend) && record && options.remember !== false) await this.remember(id, data, backend, { bytes: encoded.length, compressed });
         this.readTrace(id, data.length, backend.id);
         return data;
       } catch (error) {
@@ -210,7 +350,7 @@ export class ContentStore {
       const data = await this.options.peerFallback(id);
       if (data && chunkIdOf(data) === id) {
         this.cache.set(id, data);
-        if (record) await this.remember(id, data);
+        if (record && options.remember !== false) await this.remember(id, data);
         // Client holders of the storage service handed the bytes over (a paid retrieval).
         this.options.traces?.trace('dependency', 'provider.store', 'chunk fetched from holders', {
           data: this.options.traces.summarize({ chunk: id.slice(0, 12), url: `holder:${id.slice(0, 12)}`, method: 'GET', ms: Date.now() - started, status: 200, bytes: data.length }),
@@ -224,7 +364,7 @@ export class ContentStore {
       const data = await this.options.chunkPeers(id);
       if (data && chunkIdOf(data) === id) {
         this.cache.set(id, data);
-        if (record) await this.remember(id, data);
+        if (record && options.remember !== false) await this.remember(id, data);
         this.options.traces?.trace('dependency', 'provider.store', 'chunk fetched from peers', {
           data: this.options.traces.summarize({ chunk: id.slice(0, 12), url: `peer:/v1/peers/chunks/${id.slice(0, 12)}`, method: 'GET', ms: Date.now() - started, status: 200, bytes: data.length }),
         });
@@ -245,11 +385,17 @@ export class ContentStore {
   }
 
   /** After a read from a read-only backend or a peer, optionally keep a copy in writable backends. */
-  private async remember(id: string, data: Buffer, from?: BlobBackend): Promise<void> {
+  private async remember(
+    id: string,
+    data: Buffer,
+    from?: BlobBackend,
+    stored?: { bytes: number; compressed: boolean }
+  ): Promise<void> {
     const record = this.index.data.chunks[id];
     if (!record) return;
     if (from?.writable) {
       record.locations[from.id] = '';
+      if (stored) (record.stored ??= {})[from.id] = stored;
       this.index.changed();
       return;
     }
@@ -307,11 +453,16 @@ export class ContentStore {
       downloads: 0,
       bytesServed: 0,
       creditsEarned: 0,
+      compression: this.compressionDefault(),
       ...(review === 'pending' ? { review } : {}),
     };
     this.index.data.contents[cid] = record;
     this.index.data.order.push(cid);
     this.index.changed();
+    // VVSH-only mode cannot know what is VVSH at chunk-write time, so chunks arrive raw
+    // and the tree is compressed here, once its manifest names it. Shared objects stay
+    // untouched (see reconcileCompression).
+    if (manifest.vvsh && record.compression === 'vvsh') await this.reconcileCompression(record, manifest);
     this.options.traces?.trace('basic', 'provider.store', 'content added', {
       data: { cid: cid.slice(0, 16), chunks: record.chunks, bytes: record.size, uploader: uploader.slice(0, 16), review: review ?? 'accepted' },
     });
@@ -348,6 +499,7 @@ export class ContentStore {
       downloads: 0,
       bytesServed: 0,
       creditsEarned: 0,
+      compression: this.compressionDefault(),
       ...(review === 'pending' ? { review } : {}),
     };
     this.index.data.contents[cid] = record;
@@ -447,6 +599,160 @@ export class ContentStore {
     return record;
   }
 
+  /**
+   * Rewrites the content's owned stored objects to match its compression mode. Every
+   * blob is decoded before re-encoding, so nothing is ever compressed twice; a blob
+   * already in the desired representation is left alone. Objects also referenced by
+   * another content are shared: this content's setting must not silently change that
+   * other content's bytes, so they stay as stored. VVSH objects are found by walking
+   * `manifest.vvsh` (its manifests carry `chunks: []`), not just `manifest.chunks`.
+   */
+  private async reconcileCompression(record: ContentRecord, manifest: Manifest): Promise<CompressionReport> {
+    const mode = record.compression ?? this.compressionDefault();
+    const effective = compressesChunks(mode, Boolean(manifest.vvsh)) ? 'gzip' : 'none';
+    const compress = effective === 'gzip';
+    const report: CompressionReport = {
+      mode,
+      effective,
+      objects: 0,
+      rewritten: 0,
+      unchanged: 0,
+      shared: 0,
+      unknown: 0,
+      missing: 0,
+      failed: 0,
+      errors: [],
+    };
+    const note = (message: string) => {
+      if (report.errors.length < 20) report.errors.push(message);
+    };
+    const target = await this.contentObjects(manifest);
+    if (!target.complete) note('Some VVSH tree records were unreadable; only objects reachable from the root were considered');
+    const others = await this.otherContentObjects(record.cid);
+    if (!others.complete) note('Could not prove ownership for every object because another content’s VVSH tree was unreadable; unproven objects were left untouched');
+    const backends = this.options.backends();
+    let dirty = false;
+    for (const id of target.hashes) {
+      report.objects++;
+      if (others.hashes.has(id)) {
+        report.shared++;
+        continue;
+      }
+      if (!others.complete) {
+        report.unknown++;
+        continue;
+      }
+      const chunk = this.index.data.chunks[id];
+      if (!chunk || Object.keys(chunk.locations).length === 0) {
+        report.missing++;
+        continue;
+      }
+      let wrote = false;
+      let failed = false;
+      for (const [backendId, locator] of Object.entries(chunk.locations)) {
+        const backend = backends.find((candidate) => candidate.id === backendId);
+        if (!backend) {
+          failed = true;
+          note(`${id.slice(0, 12)}: backend ${backendId} is not configured`);
+          continue;
+        }
+        try {
+          const stored = await backend.get(id, locator || undefined);
+          if (!stored) {
+            failed = true;
+            note(`${id.slice(0, 12)}: no bytes in ${backendId}`);
+            continue;
+          }
+          const opened = openStoredBlob(stored);
+          if (chunkIdOf(opened.data) !== id) {
+            failed = true;
+            note(`${id.slice(0, 12)}: ${backendId} returned bytes that do not hash to the chunk id`);
+            continue;
+          }
+          const desired = encodeStoredBlob(opened.data, compress);
+          const prior = chunk.stored?.[backendId];
+          if (!prior || prior.bytes !== stored.length || prior.compressed !== opened.compressed) {
+            (chunk.stored ??= {})[backendId] = { bytes: stored.length, compressed: opened.compressed };
+            dirty = true;
+          }
+          if (opened.compressed === desired.compressed) continue;
+          if (!backend.replace) {
+            failed = true;
+            note(`${id.slice(0, 12)}: ${backendId} cannot replace an existing blob`);
+            continue;
+          }
+          const nextLocator = await backend.replace(id, desired.data, locator || undefined);
+          if (nextLocator !== undefined) chunk.locations[backendId] = nextLocator;
+          (chunk.stored ??= {})[backendId] = { bytes: desired.data.length, compressed: desired.compressed };
+          dirty = true;
+          wrote = true;
+        } catch (error) {
+          failed = true;
+          note(`${id.slice(0, 12)}: ${backendId}: ${(error as Error).message}`);
+        }
+      }
+      if (failed) report.failed++;
+      else if (wrote) report.rewritten++;
+      else report.unchanged++;
+    }
+    if (dirty) this.index.changed();
+    return report;
+  }
+
+  /**
+   * Persists one content's compression choice, then applies it to the objects this
+   * content exclusively owns. Shared, unreadable-ownership and missing objects are
+   * reported and left untouched; the chunk ids, manifests and served bytes never change.
+   */
+  async setContentCompression(
+    cid: string,
+    mode: CompressionMode
+  ): Promise<{ record: ContentRecord; result: CompressionReport } | undefined> {
+    const record = this.index.data.contents[cid];
+    const manifest = this.getManifest(cid);
+    if (!record || !manifest) return undefined;
+    record.compression = mode;
+    this.index.changed();
+    const result = await this.reconcileCompression(record, manifest);
+    this.options.traces?.trace('basic', 'provider.store', 'content compression', {
+      data: {
+        cid: cid.slice(0, 16),
+        mode,
+        effective: result.effective,
+        objects: result.objects,
+        rewritten: result.rewritten,
+        shared: result.shared,
+        unknown: result.unknown,
+        missing: result.missing,
+        failed: result.failed,
+      },
+    });
+    return { record, result };
+  }
+
+  /** The current on-disk encoding picture of one content (no rewrites, only metadata). */
+  async contentCompressionStatus(cid: string): Promise<ContentCompressionStatus | undefined> {
+    const manifest = this.getManifest(cid);
+    if (!manifest) return undefined;
+    const target = await this.contentObjects(manifest);
+    const copies = { compressed: 0, raw: 0, unknown: 0 };
+    let missing = 0;
+    for (const id of target.hashes) {
+      const chunk = this.index.data.chunks[id];
+      if (!chunk || Object.keys(chunk.locations).length === 0) {
+        missing++;
+        continue;
+      }
+      for (const backendId of Object.keys(chunk.locations)) {
+        const physical = chunk.stored?.[backendId];
+        if (!physical) copies.unknown++;
+        else if (physical.compressed) copies.compressed++;
+        else copies.raw++;
+      }
+    }
+    return { objects: target.hashes.size, complete: target.complete, missing, copies };
+  }
+
   async deleteContent(cid: string): Promise<boolean> {
     const manifest = this.getManifest(cid);
     if (!manifest) return false;
@@ -499,6 +805,11 @@ export class ContentStore {
     return true;
   }
 
+  /** Every record including pending-review ones, for internal dedupe/linkage scans. */
+  all(): ContentRecord[] {
+    return Object.values(this.index.data.contents);
+  }
+
   /** Newest first. Pending-review content is invisible here until it is accepted. */
   list(offset: number, limit: number): ContentRecord[] {
     const order = this.index.data.order;
@@ -541,14 +852,30 @@ export class ContentStore {
     };
   }
 
-  /** Chunks and bytes kept on each configured backend. */
-  backendStats(): Record<string, { items: number; bytes: number }> {
-    const stats: Record<string, { items: number; bytes: number }> = {};
+  /**
+   * Chunks kept on each configured backend. `bytes` is the logical (pre-compression)
+   * size; `storedBytes` is what is actually written where tracked, with `compressed`
+   * and `raw` copy counts. Untracked legacy blobs are assumed raw (sized with `size`).
+   */
+  backendStats(): Record<
+    string,
+    { items: number; bytes: number; storedBytes: number; compressed: number; raw: number; unknown: number }
+  > {
+    const stats: Record<string, { items: number; bytes: number; storedBytes: number; compressed: number; raw: number; unknown: number }> = {};
     for (const record of Object.values(this.index.data.chunks)) {
       for (const backend of Object.keys(record.locations)) {
-        const entry = (stats[backend] ??= { items: 0, bytes: 0 });
+        const entry = (stats[backend] ??= { items: 0, bytes: 0, storedBytes: 0, compressed: 0, raw: 0, unknown: 0 });
         entry.items++;
         entry.bytes += record.size;
+        const physical = record.stored?.[backend];
+        if (physical) {
+          entry.storedBytes += physical.bytes;
+          if (physical.compressed) entry.compressed++;
+          else entry.raw++;
+        } else {
+          entry.storedBytes += record.size;
+          entry.unknown++;
+        }
       }
     }
     return stats;

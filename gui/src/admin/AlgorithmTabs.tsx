@@ -16,6 +16,7 @@ import { AgeRatingPicker } from '../components/AgeRatingPicker';
 import { ContentDataTab } from '../components/AboutContent';
 import { Chips, CopyButton, Loading, Modal, Spinner, toggle } from '../components/ui';
 import { ThumbPicker } from '../components/PublishFields';
+import { useThumbnailSrc } from '../media';
 import { formatDuration, splitList, timeAgo } from '../util';
 import { Groups, Topics } from './GroupsTopics';
 import { ListControls, Pager, Sentinel, useConsoleList, type Paging } from './paging';
@@ -87,6 +88,67 @@ interface IconSuggestionView {
   createdAt: string;
 }
 
+/**
+ * A node's preview image, fetched and decrypted by the browser rather than pointed
+ * at directly: the node's thumbnail route only answers encrypted requests.
+ */
+function AdminThumb({
+  src,
+  variant = 'row',
+  alt = '',
+  title,
+  lazy = false,
+  onClick,
+}: {
+  src?: string;
+  variant?: 'row' | 'large' | 'fill';
+  alt?: string;
+  title?: string;
+  lazy?: boolean;
+  onClick?: () => void;
+}) {
+  const media = useThumbnailSrc(src);
+  const [failedSrc, setFailedSrc] = useState<string>();
+  const failed = media.failed || (media.src !== undefined && failedSrc === media.src);
+  if (!src) return null;
+  if (variant === 'fill') {
+    if (failed) return <span className="faint small">Preview unavailable</span>;
+    if (!media.src) return <span className="faint small" aria-busy="true">Loading preview…</span>;
+    return <img src={media.src} alt={alt} title={title} onClick={onClick} onError={() => setFailedSrc(media.src)} />;
+  }
+  if (variant === 'large') {
+    if (failed) {
+      return (
+        <div className="admin-thumb-large" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 120 }}>
+          <span className="small faint">Preview unavailable</span>
+        </div>
+      );
+    }
+    if (!media.src) {
+      return (
+        <div className="admin-thumb-large" aria-busy="true" style={{ position: 'relative', overflow: 'hidden', minHeight: 120 }}>
+          <span className="image-skeleton" />
+        </div>
+      );
+    }
+    return (
+      <img
+        src={media.src}
+        alt={alt}
+        title={title}
+        className="admin-thumb-large"
+        style={onClick ? { cursor: 'zoom-in' } : undefined}
+        onClick={onClick}
+        onError={() => setFailedSrc(media.src)}
+      />
+    );
+  }
+  if (failed || !media.src) {
+    return <div className="admin-thumb empty" aria-busy={media.loading || undefined} title={failed ? 'Preview unavailable' : title} onClick={onClick} />;
+  }
+  return <img src={media.src} alt={alt} title={title} className="admin-thumb" loading={lazy ? 'lazy' : undefined} onClick={onClick} onError={() => setFailedSrc(media.src)} />;
+}
+
 function SubmissionCard({ submission, done }: { submission: Submission; done: () => void }) {
   const r = submission.request;
   const [title, setTitle] = useState(r.title);
@@ -110,7 +172,9 @@ function SubmissionCard({ submission, done }: { submission: Submission; done: ()
 
   return (
     <div className="card" style={{ display: 'grid', gridTemplateColumns: '200px 1fr', gap: 18 }}>
-      <div className="preview-thumb">{submission.thumbnail ? <img src={submission.thumbnail} alt="" /> : <span className="faint small">No thumbnail</span>}</div>
+      <div className="preview-thumb">
+        {submission.thumbnail ? <AdminThumb src={submission.thumbnail} variant="fill" /> : <span className="faint small">No thumbnail</span>}
+      </div>
       <div className="form-stack" style={{ gap: 10 }}>
         <div className="row between">
           <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} style={{ fontWeight: 600 }} />
@@ -488,6 +552,9 @@ function CorrectModal({ entry, onClose, onChanged }: { entry: Entry; onClose: ()
   const [topics, setTopics] = useState<string[]>(entry.topics ?? []);
   const topicSuggestions = useTopicSuggestions();
   const [thumbnail, setThumbnail] = useState<string | undefined>(undefined);
+  // The entry's own preview is decrypted for display; the canonical value stays
+  // `entry.thumbnail` until the operator picks a replacement.
+  const existingThumb = useThumbnailSrc(thumbnail ? undefined : entry.thumbnail);
   const [format, setFormat] = useState<Format>(entry.format);
   const [ratingTopics, setRatingTopics] = useState<string[]>(entry.topics ?? []);
   const [creator, setCreator] = useState(entry.creatorId ?? '');
@@ -596,7 +663,21 @@ function CorrectModal({ entry, onClose, onChanged }: { entry: Entry; onClose: ()
             <TopicsEditor topics={topics} onChange={setTopics} suggestions={topicSuggestions} />
           </div>
         )}
-        {item === 'thumbnail' && <ThumbPicker value={thumbnail ?? entry.thumbnail} onChange={setThumbnail} />}
+        {item === 'thumbnail' && (
+          <ThumbPicker
+            value={thumbnail ?? existingThumb.src}
+            onChange={setThumbnail}
+            preview={
+              thumbnail || existingThumb.src
+                ? undefined
+                : existingThumb.loading
+                  ? <span className="faint small" aria-busy="true">Loading preview…</span>
+                  : existingThumb.failed
+                    ? <span className="faint small">Preview unavailable</span>
+                    : undefined
+            }
+          />
+        )}
         {item === 'data' && (
           <div className="field">
             Content data
@@ -753,6 +834,9 @@ function TopicsWarnings({
  * fits, on a plain dark backdrop. Any click or Escape puts it away.
  */
 function PreviewOverlay({ src, onClose }: { src: string; onClose: () => void }) {
+  const media = useThumbnailSrc(src);
+  const [failedSrc, setFailedSrc] = useState<string>();
+  const failed = media.failed || (media.src !== undefined && failedSrc === media.src);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
@@ -762,7 +846,15 @@ function PreviewOverlay({ src, onClose }: { src: string; onClose: () => void }) 
   }, [onClose]);
   return (
     <div className="preview-overlay" onClick={onClose}>
-      <img src={src} alt="" />
+      {failed ? (
+        <span className="small" style={{ color: 'rgba(255, 255, 255, 0.75)' }}>
+          Preview unavailable
+        </span>
+      ) : media.src ? (
+        <img src={media.src} alt="" onError={() => setFailedSrc(media.src)} />
+      ) : (
+        <span className="image-skeleton" aria-busy="true" />
+      )}
     </div>
   );
 }
@@ -842,11 +934,10 @@ function EntryDetails({
     >
       <div className="form-stack">
         {entry.thumbnail && (
-          <img
+          <AdminThumb
             src={entry.thumbnail}
+            variant="large"
             alt="Preview image"
-            className="admin-thumb-large"
-            style={{ cursor: 'zoom-in' }}
             title="Open full screen"
             onClick={() => setPreview(true)}
           />
@@ -989,7 +1080,7 @@ function EntryEditor({ entry, onClose, onSaved }: { entry: Partial<Entry>; onClo
           {resolvedId && resolvedId !== idText.trim() && <span className="hint">Id: {resolvedId}</span>}
           {entry.id && <span className="hint">Changing this moves the listing to a new id; clients that saved the old id keep their own copy.</span>}
         </label>
-        {entry.thumbnail && <img src={entry.thumbnail} alt="Preview image" className="admin-thumb-large" />}
+        {entry.thumbnail && <AdminThumb src={entry.thumbnail} variant="large" alt="Preview image" />}
         <label className="field">
           Title
           <input type="text" value={draft.title ?? ''} onChange={(e) => setDraft({ ...draft, title: e.target.value })} />
@@ -1248,11 +1339,7 @@ function Catalog() {
               {(items ?? []).map((entry) => (
                 <tr key={entry.id}>
                   <td style={{ cursor: 'pointer' }} title="Open details" onClick={() => setDetails(entry)}>
-                    {entry.thumbnail ? (
-                      <img src={entry.thumbnail} alt="" className="admin-thumb" loading="lazy" />
-                    ) : (
-                      <div className="admin-thumb empty" title="No preview image" />
-                    )}
+                    {entry.thumbnail ? <AdminThumb src={entry.thumbnail} lazy /> : <div className="admin-thumb empty" title="No preview image" />}
                   </td>
                   <td
                     style={{ cursor: 'pointer', width: '100%', maxWidth: 420, overflow: 'hidden' }}

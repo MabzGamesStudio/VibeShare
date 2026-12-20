@@ -2,6 +2,7 @@ import { ChevronDown, ChevronUp, Info, MessageCircle, Pause, ThumbsDown, ThumbsU
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { DEFAULT_SHORT_BUTTONS, SHORT_BUTTON_LABELS, type FeedItem, type PageConfig, type ShortButton } from '../../../../src/shared/clientapi';
+import { safeViewOf } from '../../../../src/shared/clientdefaults';
 import { api, errorMessage } from '../../api';
 import { markPreviewed, useTrackingPreviews } from '../../bloom';
 import { useApp } from '../../state';
@@ -171,6 +172,7 @@ export function ShortsLayout({ paged, page, ipfsGateway, empty }: { paged: Paged
   const container = useRef<HTMLDivElement | null>(null);
   const [height, setHeight] = useState<number | undefined>();
   const [active, setActive] = useState(0);
+  const safe = safeViewOf(page.options);
   // Shorts always start with their sound on; the speaker button mutes them again.
   const [muted, setMuted] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -261,7 +263,18 @@ export function ShortsLayout({ paged, page, ipfsGateway, empty }: { paged: Paged
   }, [go]);
 
   return (
-    <div className="shorts-wrap" style={{ height }}>
+    <div
+      className="shorts-wrap"
+      style={
+        {
+          height,
+          '--safe-start-w': safe.startWidth,
+          '--safe-end-w': safe.endWidth,
+          '--safe-start-h': safe.startHeight,
+          '--safe-end-h': safe.endHeight,
+        } as React.CSSProperties
+      }
+    >
       <div className="shorts" ref={container} onScroll={onScroll} tabIndex={-1}>
         {items.map((item, index) => {
           const distance = Math.abs(index - active);
@@ -283,8 +296,13 @@ export function ShortsLayout({ paged, page, ipfsGateway, empty }: { paged: Paged
             </section>
           );
         })}
-        {items.length === 0 && !loading && <section className="short short-message">{empty}</section>}
-        {loading && (
+        {items.length === 0 && !paged.loaded && (
+          <section className="short short-message">
+            <Spinner />
+          </section>
+        )}
+        {items.length === 0 && paged.loaded && !loading && empty && <section className="short short-message">{empty}</section>}
+        {loading && items.length > 0 && (
           <section className="short short-message">
             <Spinner />
           </section>

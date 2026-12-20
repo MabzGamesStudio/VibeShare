@@ -417,6 +417,20 @@ code,
   margin-top: 6px;
 }
 
+/* The page header sticks under the site bar (or to the top edge on a phone, where the
+   site bar scrolls away) so the title, refresh and Customize stay within reach. It keeps
+   its own background and sits under the top bar; pages that turn it off keep the plain
+   header. */
+.page-header.is-sticky {
+  position: sticky;
+  top: var(--page-sticky-top, 0px);
+  z-index: 15;
+  padding: 10px 0;
+  margin-bottom: 12px;
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  backdrop-filter: blur(12px);
+}
+
 .section {
   margin-top: 30px;
 }
@@ -1115,6 +1129,11 @@ table.table {
   transition: width 0.3s;
 }
 
+/* A finished run reads as success: full and green rather than the progress accent. */
+.progress.done > div {
+  background: var(--ok);
+}
+
 .spinner {
   width: 18px;
   height: 18px;
@@ -1141,7 +1160,7 @@ table.table {
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
   gap: 26px 18px;
 }
 
@@ -2890,6 +2909,40 @@ button.watch-info:hover {
   border-radius: 12px;
 }
 
+/* Safe viewing area for shorts: the stage keeps the chosen edges clear, so a vertical
+   short sits inside the box instead of running under the phone's status and browser
+   bars. With no box chosen (0/100/0/100) the padding is nil and the short fills the
+   stage as before. */
+.short-stage {
+  width: 100%;
+  justify-content: center;
+  padding:
+    calc(var(--safe-start-h, 0) * 1vh)
+    calc((100 - var(--safe-end-w, 100)) * 1vw)
+    calc((100 - var(--safe-end-h, 100)) * 1vh)
+    calc(var(--safe-start-w, 0) * 1vw);
+}
+
+/* A narrow box must also squeeze the tall 9:16 column, not just move it over. */
+.short-stage > .short-main,
+.short-stage > .short-main > .short-frame {
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* Comments panels follow the box as well: their bottom stays clear of the browser and
+   system bars, and the shrink panel does not grow past the box's sides. */
+.short-stage.comments-cover .short-comments {
+  left: calc(var(--safe-start-w, 0) * 1vw);
+  right: calc((100 - var(--safe-end-w, 100)) * 1vw);
+  bottom: calc((100 - var(--safe-end-h, 100)) * 1vh);
+}
+
+.short-stage.comments-shrink .short-comments {
+  bottom: calc((100 - var(--safe-end-h, 100)) * 1vh);
+  max-width: calc(100% - (var(--safe-start-w, 0) + (100 - var(--safe-end-w, 100))) * 1vw);
+}
+
 /* The rail overlays the picture here, so it steps aside while the comments are open. */
 .image-stage.comments-cover .image-rail,
 .image-stage.comments-shrink .image-rail {
@@ -3189,6 +3242,75 @@ button.layout-option.on {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 22px;
   align-items: start;
+}
+
+/* Safe viewing area: a small screen mock-up beside four edge controls. The box shows
+   exactly the part of the screen the content is kept in. */
+.safe-view-editor {
+  display: grid;
+  grid-template-columns: minmax(110px, 164px) minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+
+.safe-view-preview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 9 / 16;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elev);
+}
+
+.safe-view-box {
+  position: absolute;
+  border: 2px solid var(--accent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  pointer-events: none;
+}
+
+.safe-view-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.safe-view-field {
+  gap: 4px;
+}
+
+.safe-view-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* A taller touch target than the browser's hairline slider; horizontal drags stay with
+   the slider while vertical drags still scroll the editor on a phone. */
+.safe-view-row input[type='range'] {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  margin: 0;
+  accent-color: var(--accent);
+  touch-action: pan-y;
+}
+
+.safe-view-number {
+  flex: none;
+  width: 62px;
+  padding: 6px 8px;
+  text-align: right;
+}
+
+.safe-view-unit {
+  flex: none;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  font-weight: 400;
 }
 
 .field-picker {
@@ -3680,6 +3802,25 @@ button.layout-option.on {
   max-width: min(96vw, 1400px);
 }
 
+/* Safe viewing area for the stream (and the images panel, which is a stream). The
+   column keeps the chosen edges clear and each picture is capped to the height of the
+   box, so it fits between the top and bottom browser bars. The default full-screen box
+   leaves the normal layout untouched. */
+.stream {
+  --safe-view-height: calc((var(--safe-end-h, 100) - var(--safe-start-h, 0)) * 1vh);
+  padding:
+    calc(var(--safe-start-h, 0) * 1vh)
+    calc((100 - var(--safe-end-w, 100)) * 1vw)
+    calc((100 - var(--safe-end-h, 100)) * 1vh)
+    calc(var(--safe-start-w, 0) * 1vw);
+}
+
+/* Video posts in a stream fit the box vertically too (the comments panel is an overlay
+   and remains independent). */
+.stream:not(.stream-images) .post-media {
+  max-height: min(82vh, var(--safe-view-height));
+}
+
 /* One picture after another: a hairline and some air separate them. */
 .stream-images .post-plain + .post-plain {
   margin-top: 22px;
@@ -3734,6 +3875,17 @@ button.layout-option.on {
   word-break: break-word;
   white-space: normal;
   text-align: center;
+}
+
+/* Safe viewing area for pictures: the frame and the picture take the smaller of the
+   chosen picture height and the box. The comments-focus rules above win their height,
+   because there the stage itself is fitted to the screen in ImagePost. */
+.stream-images .image-frame {
+  height: min(var(--image-height, 72vh), var(--safe-view-height));
+}
+
+.stream-images .image-full {
+  height: min(var(--image-height, 72vh), var(--safe-view-height));
 }
 
 /* A wide picture letterboxes inside its frame: with the comments open it hugs the top of
@@ -4359,4 +4511,23 @@ input.invalid {
   color: var(--text-dim);
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+/* On a phone the shorts page fills the screen; a pinned page header would sit on top of
+   the short itself, so the header scrolls away there. Shorts rail buttons stay inside
+   the safe viewing area when one is chosen. */
+@media (max-width: 820px) {
+  .page-shorts .page-header.is-sticky {
+    position: static;
+  }
+
+  .short-rail {
+    right: calc(10px + (100 - var(--safe-end-w, 100)) * 1vw);
+    bottom: calc(96px + (100 - var(--safe-end-h, 100)) * 1vh);
+  }
+
+  .safe-view-editor {
+    grid-template-columns: minmax(84px, 110px) minmax(0, 1fr);
+    gap: 14px;
+  }
 }

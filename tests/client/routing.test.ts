@@ -20,17 +20,21 @@ interface ClientRoutes {
   pagePath(pageId: string): string;
   profilePath(kind: string | undefined, id: string): string;
   legacyRoute(pathname: string, search?: string, hash?: string): string;
+  canonicalAppFolder(basePath: string, pathname: string, search: string, hash: string): string | null;
   routeKey(search: string): string;
   routeKeyOf(to: string): string;
+  pastedWatchId(text: string): string | null;
 }
 
 const routes = (await import(pathToFileURL(resolve(import.meta.dirname, '../../gui/src/util.ts')).href)) as ClientRoutes;
 const {
   CLIENT_VIEWS,
+  canonicalAppFolder,
   creatorPath,
   groupPath,
   legacyRoute,
   pagePath,
+  pastedWatchId,
   profilePath,
   queryPath,
   routeKey,
@@ -174,6 +178,27 @@ describe('client routes live in query parameters', () => {
     assert.equal(legacyRoute('/does-not-exist', '?foo=bar'), '/?foo=bar');
   });
 
+  it('canonicalizes a slash-less app folder in place, keeping the destination and query', () => {
+    // GitHub Pages serves the folder, but an in-app history entry or shared link can be
+    // slash-less. Adding the slash must not change the query route or its fragment.
+    assert.equal(
+      canonicalAppFolder('/WebPages/pages/vibeShare', '/WebPages/pages/vibeShare', '?watch=vs1x', ''),
+      '/WebPages/pages/vibeShare/?watch=vs1x'
+    );
+    assert.equal(
+      canonicalAppFolder('/WebPages/pages/vibeShare', '/WebPages/pages/vibeShare', '?view=settings&tab=privacy', '#history'),
+      '/WebPages/pages/vibeShare/?view=settings&tab=privacy#history'
+    );
+    assert.equal(canonicalAppFolder('/WebPages/pages/vibeShare', '/WebPages/pages/vibeShare', '', ''), '/WebPages/pages/vibeShare/');
+
+    // Already the folder, a route inside it, or the domain root: nothing to rewrite.
+    assert.equal(canonicalAppFolder('/WebPages/pages/vibeShare', '/WebPages/pages/vibeShare/', '?watch=vs1x', ''), null);
+    assert.equal(canonicalAppFolder('/WebPages/pages/vibeShare', '/WebPages/pages/vibeShare/watch/vs1x', '', ''), null);
+    assert.equal(canonicalAppFolder('/WebPages/pages/vibeShare', '/WebPages/pages/other', '', ''), null);
+    assert.equal(canonicalAppFolder('/', '/', '?watch=vs1x', ''), null);
+    assert.equal(canonicalAppFolder('/web', '/web', '?watch=vs1x', ''), '/web/?watch=vs1x');
+  });
+
   it('turns old #/ links into canonical query routes', () => {
     assert.equal(legacyRoute('/', '', '#/watch/vs1x'), '/?watch=vs1x');
     assert.equal(legacyRoute('/', '', '#/creator/name:friend'), '/?creator=name%3Afriend');
@@ -181,5 +206,27 @@ describe('client routes live in query parameters', () => {
     assert.equal(legacyRoute('/', '', '#/search?q=cat'), '/?view=search&q=cat');
     assert.equal(legacyRoute('/', '', '#/p/shorts'), '/?page=shorts');
     assert.equal(legacyRoute('/settings', '', '#history'), '/?view=settings#history', 'a plain hash is not a route and stays');
+  });
+
+  it('opens pasted web URLs as their source ids, but still searches plain text', () => {
+    assert.equal(pastedWatchId('  https://example.com/videos/a.mp4?x=1  '), `url:${encodeURIComponent('https://example.com/videos/a.mp4?x=1')}`);
+    assert.equal(pastedWatchId('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'yt:dQw4w9WgXcQ');
+    assert.equal(pastedWatchId('vs12thryuvl3ed3zrbmr2eu6jpm4ykeqb3arczxajt57qnrgkjkiwha'), 'vs12thryuvl3ed3zrbmr2eu6jpm4ykeqb3arczxajt57qnrgkjkiwha');
+    assert.equal(pastedWatchId('url:https%3A%2F%2Fexample.com%2Fa.mp4'), 'url:https%3A%2F%2Fexample.com%2Fa.mp4');
+    assert.equal(pastedWatchId('cat videos'), null, 'ordinary text stays a search');
+    assert.equal(pastedWatchId('http://'), null, 'a malformed URL is not a destination');
+    assert.equal(pastedWatchId('   '), null);
+  });
+
+  it('canonicalizes a slash-less app folder whose destination is an old #/ route', () => {
+    // main.tsx rewrites the hash route first and then canonicalizes the exact app folder.
+    // The combined old-link case lands on the slashed folder with the query route intact.
+    const target = legacyRoute('/WebPages/pages/vibeShare', '', '#/watch/vs1x');
+    assert.equal(target, '/?watch=vs1x');
+    const search = target.slice(target.indexOf('?'));
+    assert.equal(
+      canonicalAppFolder('/WebPages/pages/vibeShare', '/WebPages/pages/vibeShare', search, ''),
+      '/WebPages/pages/vibeShare/?watch=vs1x'
+    );
   });
 });
