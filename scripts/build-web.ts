@@ -4,8 +4,15 @@
 //   npm run build:web -- ../../../folder1/folder2/folder3
 //   npm run build:web -- --out ../../../folder1/folder2/folder3
 //   VIBESHARE_WEB_OUT=/somewhere npm run build:web
-import { spawnSync } from 'node:child_process';
+//
+// The GUI is type-checked first. The page build waits for the type-check, then the
+// service worker is built after the page because the page build clears the output
+// folder. This script does not compile the server, so its bundles wait only for that
+// type-check. The old npm --prefix gui run build:web chain ran all three steps one
+// after another; this reuses the shared web stages from `npm run build` and gets the
+// incremental type-check cache on repeat runs.
 import { resolve } from 'node:path';
+import { guiTypecheckStage, runStages, webStages } from './build-lib.js';
 
 function fail(message: string): never {
   console.error(message);
@@ -34,10 +41,5 @@ for (let i = 0; i < args.length; i += 1) {
 const root = resolve(import.meta.dirname, '..');
 const out = resolve(root, given ?? process.env.VIBESHARE_WEB_OUT ?? 'distribution/web');
 console.log(`Building the web client into ${out}`);
-const result = spawnSync('npm', ['--prefix', 'gui', 'run', 'build:web'], {
-  cwd: root,
-  stdio: 'inherit',
-  shell: process.platform === 'win32',
-  env: { ...process.env, VIBESHARE_WEB_OUT: out },
-});
-process.exit(result.status ?? 1);
+const stages = [guiTypecheckStage(), ...webStages(out)];
+process.exitCode = (await runStages(stages)) ? 0 : 1;

@@ -12,12 +12,12 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "npm run build:node && npm run build:gui && npm run build:web",
-    "build:node": "tsc -p tsconfig.json",
+    "build": "tsx scripts/build-all.ts",
+    "build:node": "tsx scripts/build-node.ts",
     "build:gui": "npm --prefix gui run build",
     "build:web": "tsx scripts/build-web.ts",
     "clean": "tsx scripts/clean.ts",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tests/tsconfig.json --noEmit && npm --prefix gui run typecheck",
+    "typecheck": "tsc -p tsconfig.json --noEmit --incremental --tsBuildInfoFile node_modules/.cache/vibeshare/tsconfig.typecheck.tsbuildinfo && tsc -p tests/tsconfig.json --noEmit && npm --prefix gui run typecheck",
     "check:packages": "tsc -p packages/protocol/tsconfig.json --noEmit && tsc -p packages/sources/tsconfig.json --noEmit",
     "generate:api": "tsx scripts/generate-api-client.ts",
     "test": "tsx --test 'tests/**/*.test.ts'",

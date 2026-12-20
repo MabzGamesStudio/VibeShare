@@ -17,6 +17,10 @@ runner. Its `vibeshare-ios` artifact holds:
 | `simulator-screenshot.png` | The app as it started in the simulator during the build. |
 | `VibeShare.ipa` | A signed build, when the App Store Connect secrets below are set. |
 
+The **simulator** build runs only in the iOS Simulator; run the app from Xcode with your own
+signing team (below), or sign `VibeShare-unsigned.ipa` with AltStore/Sideloadly, to install it
+on a physical iPhone or iPad.
+
 ### TestFlight and the App Store
 
 Add these repository secrets (*Settings → Secrets and variables → Actions*):
@@ -45,13 +49,32 @@ npm run sync                       # builds the web client and copies it into io
 npm run open                       # opens the Xcode project; pick a device and Run
 ```
 
+`npm run sync` runs the repository-root `build:web` (so the root and `gui` dependencies from
+the first line are required) and then `capacitor sync ios`. In Xcode, select the **App** target,
+open **Signing & Capabilities**, enable **Automatically manage signing**, and choose your Apple
+ID team; without a team Xcode cannot install on a physical device. Connect the iPhone, trust
+the computer/developer, enable **Developer Mode** on iOS 16+, select the device, and press
+**Run**. A development build signed with a free Apple ID expires after 7 days.
+
+For a physical-device chunk-streaming test, use iOS/iPadOS 17.4 or later and follow the
+checklist in [`docs/IOS_VVSH.md`](../docs/IOS_VVSH.md). Turn on **Settings → Logs** in the app
+before opening the stream, then check the `media source probe:` and streaming lines.
+
 `scripts/make-icon.ts` draws the app icon and launch screen.
 
 ## How it differs from the web client
 
 - **Nodes need HTTPS**, except nodes on your own network (`http://192.168.…`, `http://name.local`).
-- **Native content plays once it is downloaded**: without service workers the app cannot stream
-  chunk by chunk, so a video starts when its file is complete (every chunk is still checked).
+- **VVSH video streams chunk by chunk on iOS/iPadOS 17.4+**: the app uses WebKit's
+  `ManagedMediaSource` when classic `MediaSource` cannot play the WebM stream, so it fetches
+  the playhead chunk and a small window ahead, verifying each chunk against its Merkle path.
+  This path is implemented but has not yet been confirmed on physical hardware. On older
+  iOS versions, or if WebKit rejects WebM over `ManagedMediaSource`, the player reports an
+  error and does not fetch the whole file by itself. Choosing a bitrate under **Download**
+  still fetches every chunk for offline use. A managed stream disables AirPlay/remote playback,
+  which WebKit requires for chunk streaming.
+- **Other video is downloaded before it plays**: the app has no service worker, so an
+  ordinary (non-VVSH) video or file starts when it is complete (every chunk is still checked).
 - **The storage service** (earning credits by storing data for providers) needs a client that
   keeps running: the desktop app or `vibeshare client`.
 - **Tor**: [Orbot](https://orbot.app) in its VPN mode sends the app's traffic through Tor, so
