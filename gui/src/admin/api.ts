@@ -38,10 +38,19 @@ export async function admin<T>(path: string, init: { method?: string; body?: unk
   return parsed as T;
 }
 
-/** Raw bytes from the node (a .vvsh object), with the same admin token. */
+/** Raw bytes from the node (a .vvsh object/stream), with the same admin token. */
 export async function adminBytes(path: string): Promise<Uint8Array> {
   const response = await fetch(path, { headers: { 'x-admin-token': current } });
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    let detail = '';
+    try {
+      detail = (JSON.parse(text) as { error?: { message?: string } })?.error?.message ?? '';
+    } catch {
+      // not JSON: fall back to the HTTP status
+    }
+    throw new Error(detail || `${response.status} ${response.statusText}`);
+  }
   return new Uint8Array(await response.arrayBuffer());
 }
 

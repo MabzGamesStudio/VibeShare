@@ -83,11 +83,14 @@ function memoryIndexedDb() {
 function browserStubs() {
   const video = () => {
     let seeked: (() => void) | null = null;
+    let current = 0;
     return {
       preload: '',
       muted: true,
       src: '',
       duration: 2,
+      readyState: 2,
+      seeking: false,
       videoWidth: 320,
       videoHeight: 180,
       onloadedmetadata: null as null | (() => void),
@@ -97,13 +100,24 @@ function browserStubs() {
       },
       play: () => Promise.reject(new Error('No media playback in this orchestration test')),
       pause: () => undefined,
+      // Seek-with-events like a real <video>: the thumbnail picker waits for `seeked`.
+      addEventListener(type: string, callback: () => void) {
+        if (type === 'seeked') seeked = callback;
+      },
+      removeEventListener(type: string, callback: () => void) {
+        if (type === 'seeked' && seeked === callback) seeked = null;
+      },
       set onseeked(callback: (() => void) | null) {
         seeked = callback;
       },
       get onseeked() {
         return seeked;
       },
-      set currentTime(_value: number) {
+      get currentTime() {
+        return current;
+      },
+      set currentTime(value: number) {
+        current = value;
         queueMicrotask(() => seeked?.());
       },
       getVideoPlaybackQuality: () => ({ totalVideoFrames: 0 }),

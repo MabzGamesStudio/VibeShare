@@ -22,6 +22,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { claimSourceMetrics } from '../../../src/algorithm/metrics';
 import { SOURCE_CATALOG, sourceKeyOf } from '../../../src/algorithm/sources';
 import type { ContentView, FeedItem, Job, NodeEntry, PublishPreview } from '../../../src/shared/clientapi';
+import { NativeVideoPlayer } from '../components/NativeVideoPlayer';
 import { VvshPlayer } from '../components/VvshPlayer';
 import { parseNodeRef } from '../../../src/shared/noderef';
 import { SUGGESTION_KINDS, type SuggestionKind } from '../../../src/shared/protocol';
@@ -156,8 +157,12 @@ function NativePlayer({
   mediaRef: React.RefObject<HTMLMediaElement | null>;
 }) {
   const mime = view.manifest!.mime;
-  const src = useMediaSrc(view.streamUrl!);
-  const download = useMediaSrc(view.downloadUrl);
+  // A VVSH stream fetches chunks itself; resolving its whole-file /stream URL here (in
+  // page mode that turns into a blob download of the entire stream) is unnecessary work
+  // right before the player loads and can flash/jank the page.
+  const vvsh = Boolean(view.manifest?.vvsh);
+  const src = useMediaSrc(vvsh ? undefined : view.streamUrl);
+  const download = useMediaSrc(vvsh ? undefined : view.downloadUrl);
   const [ratio, measured] = useRatio(view);
   // Images gate on the algorithm nodes' say-so: an image nobody has listed never loads.
   const verified = useVerified(view.item ? baseId(view.item.id) : undefined);
@@ -166,21 +171,24 @@ function NativePlayer({
   // and its preview images show — only after the algorithm nodes vouch for the content.
   if (view.manifest?.vvsh) {
     if (verified === false) return <div className="player"><UnverifiedImage /></div>;
-    if (verified === null) return <div className="player"><span className="image-skeleton" /></div>;
+    // Keep a plain black player box while verification runs. The old light shimmering
+    // skeleton swapped for the (unwrapped, auto-height) VVSH player caused a page-wide
+    // repaint/layout jump that read as a background flash when the stream loaded.
+    if (verified === null) return <div className="player" aria-busy="true" />;
     return <VvshPlayer nodeId={view.provider?.id ?? ''} file={view.manifest.vvsh} name={view.manifest.name} />;
   }
   if (mime.startsWith('video/')) {
     return (
-      <Fit ratio={ratio}>
-        <video
-          ref={mediaRef as React.RefObject<HTMLVideoElement>}
-          src={src}
-          controls
-          autoPlay={autoplay}
-          playsInline
-          onLoadedMetadata={(e) => measured(e.currentTarget.videoWidth, e.currentTarget.videoHeight)}
-        />
-      </Fit>
+      <NativeVideoPlayer
+        src={src}
+        download={download}
+        name={view.manifest!.name}
+        mime={mime}
+        autoplay={autoplay}
+        ratio={ratio}
+        onMeasured={measured}
+        mediaRef={mediaRef}
+      />
     );
   }
   if (mime.startsWith('audio/')) {

@@ -288,7 +288,10 @@ export class Publishing {
 
   /** One object (a tree record or a payload) given its hash, checked against that hash. */
   async vvshObject(node: NodeEntry, hash: string): Promise<Uint8Array> {
-    const response = await this.core.nodes.client(node).fetch(`/v1/vvsh/objects/${encodeURIComponent(hash)}`);
+    // A chunk's tree walk is several sequential object requests. On a phone the default
+    // 15s request timeout is easy to hit when the window fetch queue is busy, and the
+    // abort surfaces as an opaque 500; give VVSH objects a longer per-request budget.
+    const response = await this.core.nodes.client(node).fetch(`/v1/vvsh/objects/${encodeURIComponent(hash)}`, { timeoutMs: 60_000 });
     const data = new Uint8Array(await response.arrayBuffer());
     // Objects are named by their hash, not a content id: what does not hash to the name
     // it came under is never parsed, played or passed on.

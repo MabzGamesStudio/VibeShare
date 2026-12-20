@@ -15,6 +15,8 @@ import { debugLog, setDebugLogs } from '../log';
 import { useApp } from '../state';
 import { selectVvshMediaSource, VVSH_MANAGED_MEDIA_SOURCE_NOTE, vvshSourceNeedsReopen } from './vvshMediaSource';
 import { vvshIsIOS, vvshIOSFullscreenAction, vvshMetadataSeek, type VvshIOSFullscreenVideo } from './vvshPlayback';
+import { nativeControlsMayHide } from './nativeVideoPlayback';
+import { createVvshWindowScheduler, type VvshWindowRequest } from './vvshWindow';
 
 const VIDEO_EXT = /\.(mp4|m4v|webm|mov|mkv|ogv|avi|wav|mp3|m4a|ogg)$/i;
 const EXT_BY_MIME: Record<string, string> = {
@@ -161,6 +163,16 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   };
   // Leaving the page stops every in-flight fetch: nothing keeps asking for chunks.
   const alive = useRef(true);
+  // One ordered prefetch window at a time per source. Timeupdates, waiting and
+  // startstreaming used to start independent window loops; on a deep VVSH tree those
+  // parallel chunk walks queued behind each other and the browser's 15s request timeout
+  // aborted them as an opaque 500. The scheduler coalesces to the newest playhead and
+  // never runs a second window until the active one has appended its chunks in order.
+  const windowScheduler = useRef<VvshWindowRequest | null>(null);
+  const playingRef = useRef(false);
+  const panelRef = useRef<'speed' | 'sound' | 'download' | null>(null);
+  const overControlsRef = useRef(false);
+  const pressingRef = useRef(false);
   /** The only path to video.play(): the viewer must want playback and not be scrubbing. */
   const startPlayback = (v: HTMLVideoElement | null = video.current) => {
     if (!v || !alive.current || !playIntent.current || scrubbingRef.current) return;
@@ -274,10 +286,9 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     }
   };
 
-  /** Only the window from what is playing to a minute ahead — never the chunks behind. */
-  const mseWindow = async (at: number, id: string) => {
-    const st = mse.current;
-    if (!alive.current || !st) return;
+  /** One ordered window drain for one MediaSource: the scheduler never overlaps two. */
+  const mseWindowRun = async (st: NonNullable<typeof mse.current>, at: number, id: string) => {
+    if (!alive.current || mse.current !== st) return;
     // A managed source tells us when it wants data (startstreaming) and when it has
     // enough (endstreaming); fetching during the quiet stretch would defeat that.
     if (mmsOnly && (!st.ready || !mmsStreaming.current)) return;
@@ -294,6 +305,15 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       if (mmsOnly && !mmsStreaming.current) return; // the browser has enough for now
       await mseWant(index, id);
     }
+  };
+
+  /** Request a prefetch window: the scheduler keeps only the newest request and runs
+      it after the active drain, one chunk at a time, in timeline order. */
+  const mseWindow = async (at: number, id: string) => {
+    const st = mse.current;
+    const scheduler = windowScheduler.current;
+    if (!alive.current || !st || !scheduler) return;
+    await scheduler(at, id);
   };
   /** A window that fails after its source was replaced must not report over the newer one. */
   const mseWindowFailed = (error: unknown, forSource: typeof mse.current) => {
@@ -321,6 +341,11 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       ready: false,
     };
     mse.current = st;
+    // Every window request for this source goes through one ordered scheduler. The old
+    // scheduler's in-flight drain sees mse.current !== its source and exits; its pending
+    // requests are irrelevant now. On a seek within this source, the newest request
+    // replaces older pending ones.
+    windowScheduler.current = createVvshWindowScheduler((at, id) => mseWindowRun(st, at, id));
     mmsStreaming.current = false;
     // The events must be in place before the source is given to the element, or the
     // first startstreaming could be missed. On a managed source there is no fallback
@@ -422,6 +447,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   const [fetched, setFetched] = useState(0);
   const [busy, setBusy] = useState(false);
   const [playing, setPlaying] = useState(false);
+  playingRef.current = playing;
   const [error, setError] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState('');
   const queue = useRef<Promise<void>>(Promise.resolve()); // (unused now that fetching runs in parallel lanes)
@@ -459,6 +485,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   // One open panel at a time (speed / sound / download): it fades away a second after the
   // pointer leaves it and closes when anything outside is clicked.
   const [panel, setPanel] = useState<'speed' | 'sound' | 'download' | null>(null);
+  panelRef.current = panel;
   const panelTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const controlsBox = useRef<HTMLDivElement | null>(null);
   const skipSeconds = state?.settings?.vvshSkipSeconds ?? 10;
@@ -512,6 +539,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         v.load();
       }
       mse.current = null;
+      windowScheduler.current = null;
       mmsStreaming.current = false;
       metadataReady.current = false;
       swappingSource.current = false;
@@ -562,20 +590,85 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   const [full, setFull] = useState(false);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  /** The controls fade out when the mouse rests, and back on when it moves — like most players. */
+  /** May the overlay fade now? Only while playing, on a non-iOS layout, and while the
+      viewer is not scrubbing, holding a control, hovering the panel or in a menu. */
+  const mayHide = useCallback(
+    () =>
+      nativeControlsMayHide({
+        playing: playingRef.current,
+        ios,
+        scrubbing: scrubbingRef.current,
+        panelOpen: panelRef.current !== null,
+        overControls: overControlsRef.current,
+        pressing: pressingRef.current,
+      }),
+    [ios]
+  );
+
+  /** The controls fade out while playing when the viewer is idle; any interaction wakes
+      them and resets the timer. A paused player never hides its controls. */
   const wake = useCallback(() => {
     setControlsVisible(true);
     if (hideTimer.current) clearTimeout(hideTimer.current);
-    hideTimer.current = setTimeout(() => setControlsVisible(false), 2600);
-  }, []);
+    hideTimer.current = null;
+    if (!mayHide()) return;
+    hideTimer.current = setTimeout(() => {
+      hideTimer.current = null;
+      if (mayHide()) setControlsVisible(false);
+    }, 2600);
+  }, [mayHide]);
 
   useEffect(() => () => {
     if (hideTimer.current) clearTimeout(hideTimer.current);
   }, []);
 
   useEffect(() => {
-    if (!playing) setControlsVisible(true);
-  }, [playing]);
+    wake();
+  }, [playing, scrubbing, panel, full, wake]);
+
+  // Scrolling or touching anywhere on the page counts as activity: the VibeShare controls
+  // must not vanish under the viewer while they are reading or scrolling the page, and a
+  // button press pins them until the pointer is released. Listen in capture so a control
+  // that stops propagation cannot swallow the wake-up.
+  useEffect(() => {
+    const activity = () => wake();
+    const press = () => {
+      pressingRef.current = true;
+      wake();
+    };
+    const release = () => {
+      pressingRef.current = false;
+      wake();
+    };
+    const blur = () => {
+      pressingRef.current = false;
+      wake();
+    };
+    window.addEventListener('scroll', activity, { passive: true, capture: true });
+    window.addEventListener('wheel', activity, { passive: true, capture: true });
+    window.addEventListener('touchstart', activity, { passive: true, capture: true });
+    window.addEventListener('touchmove', activity, { passive: true, capture: true });
+    window.addEventListener('pointermove', activity, { passive: true, capture: true });
+    window.addEventListener('pointerdown', press, { capture: true });
+    window.addEventListener('pointerup', release, { capture: true });
+    window.addEventListener('pointercancel', release, { capture: true });
+    window.addEventListener('click', activity, { capture: true });
+    window.addEventListener('keydown', activity);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('scroll', activity, { capture: true } as EventListenerOptions);
+      window.removeEventListener('wheel', activity, { capture: true } as EventListenerOptions);
+      window.removeEventListener('touchstart', activity, { capture: true } as EventListenerOptions);
+      window.removeEventListener('touchmove', activity, { capture: true } as EventListenerOptions);
+      window.removeEventListener('pointermove', activity, { capture: true } as EventListenerOptions);
+      window.removeEventListener('pointerdown', press, { capture: true } as EventListenerOptions);
+      window.removeEventListener('pointerup', release, { capture: true } as EventListenerOptions);
+      window.removeEventListener('pointercancel', release, { capture: true } as EventListenerOptions);
+      window.removeEventListener('click', activity, { capture: true } as EventListenerOptions);
+      window.removeEventListener('keydown', activity);
+      window.removeEventListener('blur', blur);
+    };
+  }, [wake]);
 
   useEffect(() => {
     const onFull = () => {
@@ -980,6 +1073,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     maxHeight: shellFull ? '100vh' : '80vh',
     objectFit: 'contain',
     display: 'block',
+    backgroundColor: '#000',
     borderRadius: shellFull ? 0 : ios ? '8px 8px 0 0' : 8,
   };
   const controlsStyle: CSSProperties = ios
@@ -1061,6 +1155,13 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
                 msePump();
                 return;
               }
+              if (windowScheduler.current?.pending()) {
+                // A slow chunk walk is a network wait, not a broken chunk border. Do
+                // not switch to the all-chunk assembled fallback while a window is still
+                // fetching; it will append and playback resumes.
+                debugLog('stream', 'waiting — an ordered chunk window is still fetching, not falling back');
+                return;
+              }
               void playAssembled(v.currentTime, 'playback stalled at a chunk border');
             }, 4000);
           }}
@@ -1134,7 +1235,19 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         />
         {/* On desktop these rows overlay the picture; on iPhone/iPad they are a normal-flow
             panel below it, leaving the native video controls unobstructed. */}
-        <div ref={controlsBox} onMouseMove={wake} style={controlsStyle}>
+        <div
+          ref={controlsBox}
+          onMouseMove={wake}
+          onMouseEnter={() => {
+            overControlsRef.current = true;
+            wake();
+          }}
+          onMouseLeave={() => {
+            overControlsRef.current = false;
+            wake();
+          }}
+          style={controlsStyle}
+        >
           {downloadPct !== null && (
             <div
               style={{ position: 'absolute', top: ios ? 2 : 22, left: 12, right: 12, height: 3, borderRadius: 2, background: 'rgba(255,255,255,0.22)' }}

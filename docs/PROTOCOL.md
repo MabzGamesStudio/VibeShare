@@ -427,6 +427,8 @@ Both node types expose `/v1/admin/*` to the operator, authenticated with `x-admi
 | GET | `/v1/admin/storage/backends` | → the configured backends, their resolved `location`, state, check results and logical/stored/gzip byte counts; also the default `compression` |
 | GET | `/v1/admin/encoder` | → the FFmpeg/GPU encoder probe for the configured path and mode |
 | POST | `/v1/admin/encoder/test` | Probe unsaved `{ ffmpegPath?, mode? }` draft settings; never persists them |
+| GET | `/v1/admin/vvsh/objects/:hash` | → exact stored VVSH object bytes for the operator console (`x-admin-token`; no account charge) |
+| GET | `/v1/admin/vvsh/stream/:spec` | Frames-mode decoded stream bytes for the operator preview. `Range` is supported; `?preview=1` returns the whole stream, capped at 64 MiB (413 `too_large` above that). The public `/v1/vvsh/stream` route keeps its encryption/account rules |
 | GET | `/v1/admin/storage/jobs` | → the storage-service jobs |
 | POST | `/v1/admin/storage/jobs` | Open a job (content, copies, duration, rewards) |
 | POST | `/v1/admin/storage/jobs/:id` | Update a job |

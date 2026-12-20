@@ -12,7 +12,7 @@ import type { VvshRendition } from '../../../src/shared/vvsh.js';
 import { buildVvsh, vvshPlan } from '../../../src/shared/vvsh-encode.js';
 import { base64url } from '../../../src/shared/encoding.js';
 import { api, errorMessage } from '../api';
-import { ContentDataFields, emptyMeta, MetaFields, mergeTopics, NodePicker, describeAlgorithm, describeProvider, SignCard, ThumbPicker, type MetaState } from './PublishFields';
+import { ContentDataFields, emptyMeta, MetaFields, mergeTopics, NodePicker, describeAlgorithm, describeProvider, SignCard, ThumbPicker, videoFrameThumbnail, type MetaState } from './PublishFields';
 import { useApp } from '../state';
 import { splitList } from '../util';
 import {
@@ -33,6 +33,8 @@ import {
 } from '../media/transcode';
 import { clearJob, getBlob, getStoredFile, loadJob, newJobId, putBlob, saveJob, type VvshJob } from '../media/vvshjobs';
 import { vvshProgressView } from './vvshProgress';
+import { VideoFramePicker } from './VideoFramePicker';
+import { midpointSeconds, thumbnailToPublish } from './videoFrames';
 
 /** The video's length as hours:minutes:seconds.milliseconds, as the form shows it. */
 function formatClock(seconds: number): string {
@@ -55,13 +57,15 @@ function snapFps(measured: number): number {
 }
 
 /** Opens the picked video once to read its length, shape and preview thumbnails.
- *  Size and JPEG quality come from the settings below. */
+ *  Size and JPEG quality come from the settings below. It can also capture the
+ *  midpoint frame as the default thumbnail, within imageThumbnail's size budget. */
 async function probeVideo(
   file: Blob,
   splits: number,
   width = 320,
-  quality = 0.72
-): Promise<{ seconds: number; previews: string[]; width: number; height: number; fps: number }> {
+  quality = 0.72,
+  captureThumbnail = false
+): Promise<{ seconds: number; previews: string[]; width: number; height: number; fps: number; thumbnail?: string }> {
   const url = URL.createObjectURL(file);
   try {
     const video = document.createElement('video');
@@ -112,7 +116,9 @@ async function probeVideo(
       canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height);
       previews.push(canvas.toDataURL('image/jpeg', quality));
     }
-    return { seconds, previews, width: sourceWidth, height: sourceHeight, fps };
+    const thumbnail =
+      captureThumbnail && seconds > 0 ? await videoFrameThumbnail(video, midpointSeconds(seconds)) : undefined;
+    return { seconds, previews, width: sourceWidth, height: sourceHeight, fps, thumbnail };
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -159,13 +165,45 @@ export function VvshCompose() {
   /** Provider-side processing percent while a conversion runs there. */
   const [processPct, setProcessPct] = useState<number | null>(null);
   const [result, setResult] = useState<string | null>(null);
+  // The source of a resumed job lives in IndexedDB; keep it once loaded so the frame
+  // picker can show that video even though the file picker is empty after a refresh.
+  const [resumeSource, setResumeSource] = useState<Blob | null>(null);
+  const [framePickerOpen, setFramePickerOpen] = useState(false);
+  // Thumbnail ownership: a user's explicit pick or removal must survive a resumed
+  // publish, while a missing thumbnail on a resumed job gets the midpoint default.
+  const thumbnailRef = useRef<string | undefined>(undefined);
+  const thumbnailTouched = useRef(false);
+  // Ignore a slow probe from a video the user has already replaced or cleared.
+  const chooseSequence = useRef(0);
+
+  const changeThumbnail = (value: string | undefined, byUser: boolean) => {
+    thumbnailTouched.current = byUser;
+    thumbnailRef.current = value;
+    setThumbnail(value);
+  };
+
+  const publishableThumbnail = (midpoint: string | undefined): string | undefined => {
+    const selected = thumbnailRef.current;
+    const touched = thumbnailTouched.current;
+    const chosen = thumbnailToPublish({ selected, touched, midpoint });
+    if (!selected && !touched && chosen) {
+      // Show the automatic default in the picker while it is being published. It
+      // stays a default (not a user choice), so a later explicit pick still wins.
+      thumbnailRef.current = chosen;
+      setThumbnail(chosen);
+    }
+    return chosen;
+  };
 
   // A job left over from an earlier visit (the page closed mid-publish) is picked up here.
   // The whole configuration comes back with it — the chunk length included — so a resumed
   // job keeps encoding into the same timeline its finished chunks were cut for.
   useEffect(() => {
-    void loadJob().then((saved) => {
-      if (saved && saved.status !== 'done') {
+    let active = true;
+    void (async () => {
+      try {
+        const saved = await loadJob();
+        if (!active || !saved || saved.status === 'done') return;
         jobRef.current = saved;
         setJob(saved);
         if (saved.rows?.length) {
@@ -183,8 +221,18 @@ export function VvshCompose() {
         if (saved.chunkSeconds > 0) setChunkSeconds(String(saved.chunkSeconds));
         if (saved.previewSplits > 0) setPreviews(String(saved.previewSplits));
         if (saved.totalSeconds > 0) setSeconds(saved.totalSeconds);
+        // The picker is empty after a refresh, so bring the stored source back for
+        // the frame picker too. Publishing still reads it itself if this has not
+        // finished yet; this copy only drives the thumbnail UI.
+        const stored = await getStoredFile(`${saved.id}:source`).catch(() => null);
+        if (active && stored) setResumeSource(stored);
+      } catch {
+        // IndexedDB is unavailable or the saved job could not be read; the form still works.
       }
-    });
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const persist = async (patch: Partial<VvshJob>) => {
@@ -252,11 +300,18 @@ export function VvshCompose() {
   };
 
   const choose = async (picked: File) => {
+    const sequence = ++chooseSequence.current;
     setFile(picked);
     setSeconds(0);
+    setSource(null);
+    // The previous video's thumbnail must not stay attached to the new one. This is
+    // still a default (not a user pick), so the new midpoint may replace it once read.
+    changeThumbnail(undefined, false);
     try {
-      // The length and the shape come from the video itself — no typing needed.
-      const probe = await probeVideo(picked, 0, previewWidthValue, previewQualityValue);
+      // The length and the shape come from the video itself — no typing needed. The
+      // midpoint frame is captured in the same pass, to be the thumbnail by default.
+      const probe = await probeVideo(picked, 0, previewWidthValue, previewQualityValue, true);
+      if (sequence !== chooseSequence.current) return;
       if (probe.seconds > 0) setSeconds(probe.seconds);
       setSource({ width: probe.width, height: probe.height, fps: snapFps(probe.fps) });
       // The video's own encoding is the only encoding to start: its exact size and frame
@@ -281,6 +336,12 @@ export function VvshCompose() {
       setPreviews(String(Math.min(100, Math.max(10, Math.ceil(probe.seconds / 10)))));
       setPreviewWidth('256');
       setPreviewQuality('0.5');
+      if (!thumbnailTouched.current) {
+        if (probe.thumbnail) changeThumbnail(probe.thumbnail, false);
+        else if (probe.seconds > 0) {
+          toast('The video opened, but its midpoint frame could not be captured. Use “Select thumbnail from video” to try another frame.', 'info');
+        }
+      }
     } catch {
       // Not something the browser can open; the run will say so clearly.
     }
@@ -307,6 +368,7 @@ export function VvshCompose() {
     name: string,
     totalSeconds: number,
     previewImages: string[],
+    thumbnailImage: string | undefined,
     onProgress: (percent: number) => void,
     onProcessing?: (percent: number | null) => void,
     /** Algorithm nodes to put the finished content id in front of (the first run only). */
@@ -328,7 +390,7 @@ export function VvshCompose() {
         sources: splitList(links),
         algorithms: submitTo,
         sign,
-        thumbnail,
+        thumbnail: thumbnailImage,
         createdAt: stamp,
       },
     });
@@ -392,12 +454,22 @@ export function VvshCompose() {
       // exactly this, so a resumed job does not need the file to be chosen again.
       const source: Blob | null = file ?? (resuming ? await getStoredFile(`${resuming.id}:source`) : null);
       if (!source) throw new Error('Pick the video file first');
-      const probed = await probeVideo(source, previewSplits, previewWidthValue, previewQualityValue);
+      // A resumed job has no file and may have no thumbnail yet. Capture its midpoint
+      // in the same probe pass unless the user has already picked or cleared one.
+      const needsDefaultThumbnail = !thumbnailRef.current && !thumbnailTouched.current;
+      const probed = await probeVideo(source, previewSplits, previewWidthValue, previewQualityValue, needsDefaultThumbnail);
       const totalSeconds = probed.seconds || seconds;
       if (!(totalSeconds > 0)) throw new Error('Could not read a length from this video');
       if (!(chunkSecondsValue > 0)) throw new Error('Time per chunk must be 1 or more');
       if (rows.some((row) => !(row.width > 0) || !(row.height > 0))) throw new Error('Every encoding needs a width and a height');
       if (probed.seconds) setSeconds(Math.round(probed.seconds));
+      // A resumed job may not have measured the source yet; this also gives the frame
+      // picker the measured frame rate (it defaults to 30 fps until this is known).
+      if (!file) setSource({ width: probed.width, height: probed.height, fps: snapFps(probed.fps) });
+      const publishThumbnail = publishableThumbnail(probed.thumbnail);
+      if (needsDefaultThumbnail && !publishThumbnail && !thumbnailRef.current && !thumbnailTouched.current) {
+        toast('The video opened, but its midpoint frame could not be captured. It will be published without a thumbnail unless you pick one.', 'info');
+      }
       const id = resuming?.id ?? newJobId();
       const fresh: VvshJob = {
         id,
@@ -427,7 +499,7 @@ export function VvshCompose() {
         // first provider that takes it.
         let submitTo = chosenAlgorithms;
         for (const node of targets) {
-          const published = await uploadVideo('publish', node, source, fresh.name, totalSeconds, probed.previews, (pct) => void persist({ pct }), undefined, submitTo, stamp);
+          const published = await uploadVideo('publish', node, source, fresh.name, totalSeconds, probed.previews, publishThumbnail, (pct) => void persist({ pct }), undefined, submitTo, stamp);
           submitTo = [];
           cid = published.cid;
         }
@@ -501,7 +573,7 @@ export function VvshCompose() {
       let submitTo = chosenAlgorithms;
       for (const node of targets) {
         const committed = await api<{ cid: string; listed: number }>('/api/vvsh/manifest', {
-          body: { nodeId: node.id, manifest, algorithms: submitTo, sign, thumbnail },
+          body: { nodeId: node.id, manifest, algorithms: submitTo, sign, thumbnail: publishThumbnail },
         });
         submitTo = [];
         cid = committed.cid;
@@ -533,8 +605,14 @@ export function VvshCompose() {
       // unfinished job's source is picked back up from there.
       const source: Blob | null = file ?? (job && job.status !== 'done' ? await getStoredFile(`${job.id}:source`) : null);
       if (!source) throw new Error('Pick the video file first');
-      const probed = await probeVideo(source, previewSplits, previewWidthValue, previewQualityValue);
+      const needsDefaultThumbnail = !thumbnailRef.current && !thumbnailTouched.current;
+      const probed = await probeVideo(source, previewSplits, previewWidthValue, previewQualityValue, needsDefaultThumbnail);
       const totalSeconds = probed.seconds || seconds;
+      if (!file) setSource({ width: probed.width, height: probed.height, fps: snapFps(probed.fps) });
+      const publishThumbnail = publishableThumbnail(probed.thumbnail);
+      if (needsDefaultThumbnail && !publishThumbnail && !thumbnailRef.current && !thumbnailTouched.current) {
+        toast('The video opened, but its midpoint frame could not be captured. It will be published without a thumbnail unless you pick one.', 'info');
+      }
       const name = (meta.title.trim() || file?.name?.replace(/\.[^.]+$/, '') || job?.name?.replace(/\.vvsh$/i, '') || 'video') + '.vvsh';
       const stamp = new Date().toISOString();
       let cid = '';
@@ -542,7 +620,7 @@ export function VvshCompose() {
       // first provider that converts the video.
       let submitTo = chosenAlgorithms;
       for (const node of targets) {
-        const answer = await uploadVideo('convert', node, source, name, totalSeconds, probed.previews, setPassPct, setProcessPct, submitTo, stamp);
+        const answer = await uploadVideo('convert', node, source, name, totalSeconds, probed.previews, publishThumbnail, setPassPct, setProcessPct, submitTo, stamp);
         submitTo = [];
         cid = answer.cid;
       }
@@ -570,6 +648,14 @@ export function VvshCompose() {
   // The progress card is always on the page (below the buttons): whatever runs fills it
   // in where the user already is, instead of appearing somewhere they are not looking.
   const canResume = Boolean(job && job.status !== 'done');
+  // The video the thumbnail picker can use: the chosen file, or a resumed job's stored
+  // source. A finished job no longer needs that stored blob in the picker.
+  const videoForThumbnailPicker = file ?? (canResume ? resumeSource : null);
+  useEffect(() => {
+    // If the source disappears while the dialog is open (for example a resumed job
+    // finishes in the background), close it so it cannot reopen for a later file.
+    if (!videoForThumbnailPicker) setFramePickerOpen(false);
+  }, [videoForThumbnailPicker]);
   // The rules for the progress card (result wins, provider progress beats upload
   // progress, and a remembered unfinished job is only shown while nothing else runs)
   // live in a pure helper so they are tested without a browser.
@@ -631,6 +717,7 @@ export function VvshCompose() {
           <button
             className="small"
             onClick={() => {
+              chooseSequence.current += 1;
               setFile(null);
               setSeconds(0);
             }}
@@ -917,7 +1004,24 @@ export function VvshCompose() {
       )}
       </div>
       <div className="form-stack">
-        <ThumbPicker value={thumbnail} onChange={setThumbnail} />
+        <ThumbPicker
+          value={thumbnail}
+          onChange={(picked) => changeThumbnail(picked, true)}
+          onSelectFromVideo={videoForThumbnailPicker ? () => setFramePickerOpen(true) : undefined}
+          videoPicker={
+            framePickerOpen && videoForThumbnailPicker ? (
+              <VideoFramePicker
+                source={videoForThumbnailPicker}
+                fps={source?.fps}
+                onUse={(picked) => {
+                  changeThumbnail(picked, true);
+                  setFramePickerOpen(false);
+                }}
+                onClose={() => setFramePickerOpen(false)}
+              />
+            ) : null
+          }
+        />
         <div className="field">
           <span>Upload to providers</span>
           <NodePicker nodes={enabledProviders} selected={chosenProviders} setSelected={setChosenProviders} describe={describeProvider} />
@@ -941,6 +1045,8 @@ export function VvshCompose() {
                 void clearJob().then(() => {
                   jobRef.current = null;
                   setJob(null);
+                  setResumeSource(null);
+                  setFramePickerOpen(false);
                 });
               }}
             >

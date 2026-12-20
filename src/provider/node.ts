@@ -307,6 +307,10 @@ function suggestionSignature(suggestion: { kind: string; sources?: SourceSuggest
 }
 
 const UPLOAD_TTL_MS = 24 * 3600_000;
+/** The most one public /v1/vvsh/stream range response sends in a single answer. */
+const VVSH_STREAM_CAP = 2 * 1024 * 1024;
+/** A frames-mode admin preview loads the whole decoded stream into a browser Blob; cap it. */
+const ADMIN_VVSH_PREVIEW_CAP = 64 * 1024 * 1024;
 
 /** What one announced content looks like in a fetch response. */
 interface FetchAnnouncement {
@@ -711,6 +715,46 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       at += piece.length;
     }
     return out;
+  }
+
+  /**
+   * One .vvsh stream range answer. Public callers walk the tree and get at most
+   * VVSH_STREAM_CAP per request; the admin console may ask for the whole decoded stream
+   * (`preview=1`) to fetch it with the admin token into a browser Blob, bounded by
+   * ADMIN_VVSH_PREVIEW_CAP so a large video is not pulled into memory.
+   */
+  private async serveVvshStream(ctx: Ctx, hardCap = VVSH_STREAM_CAP, preview = false): Promise<void> {
+    const spec = JSON.parse(new TextDecoder().decode(fromBase64url(String(ctx.params.spec)))) as {
+      r: string;
+      c: number;
+      q: string;
+      d: number;
+    };
+    const total = Math.max(0, spec.d);
+    const range = /bytes=(\d*)-(\d*)/.exec(String(ctx.req.headers.range ?? ''));
+    if (preview && !range && total > hardCap) {
+      throw new HttpError(
+        413,
+        'too_large',
+        `This frames-mode preview is ${(total / MiB).toFixed(1)} MiB; admin previews are capped at ${Math.floor(hardCap / MiB)} MiB. Inspect the tree or play the raw video instead.`
+      );
+    }
+    const start = range && range[1] ? Number(range[1]) : 0;
+    // A range answer is capped: an open-ended `bytes=0-` probe must never turn into one
+    // giant response — the browser asks for the next part when it wants it, so playback
+    // arrives in pieces and only the chunks those pieces fall in are fetched/paid for.
+    const requestedEnd = range && range[2] ? Math.min(Number(range[2]) + 1, total) : total;
+    const end = Math.min(requestedEnd, start + hardCap);
+    const bytes = await this.vvshRange(spec, start, end);
+    const headers: Record<string, string> = {
+      'content-type': 'application/octet-stream',
+      'accept-ranges': 'bytes',
+      'content-length': String(bytes.length),
+      'cache-control': 'private, max-age=3600',
+    };
+    const status = range ? 206 : 200;
+    if (range) headers['content-range'] = `bytes ${start}-${start + Math.max(0, bytes.length - 1)}/${total}`;
+    ctx.res.writeHead(status, headers).end(Buffer.from(bytes));
   }
 
   private uploaderFor(ctx: Ctx): string {
@@ -2466,31 +2510,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     // to chunks by arithmetic, every record is checked against its hash here, and only
     // the chunks that hold the asked-for bytes are read: a seek never pulls the video.
     router.get('/v1/vvsh/stream/:spec', async (ctx) => {
-      const spec = JSON.parse(new TextDecoder().decode(fromBase64url(String(ctx.params.spec)))) as {
-        r: string;
-        c: number;
-        q: string;
-        d: number;
-      };
-      const total = Math.max(0, spec.d);
-      const range = /bytes=(\d*)-(\d*)/.exec(String(ctx.req.headers.range ?? ''));
-      const start = range && range[1] ? Number(range[1]) : 0;
-      // A range answer is capped: an open-ended `bytes=0-` probe must never turn into one
-      // giant response — the browser asks for the next part when it wants it, so playback
-      // arrives in pieces and only the chunks those pieces fall in are fetched/paid for.
-      const HARD_CAP = 2 * 1024 * 1024;
-      const requestedEnd = range && range[2] ? Math.min(Number(range[2]) + 1, total) : total;
-      const end = Math.min(requestedEnd, start + HARD_CAP);
-      const bytes = await this.vvshRange(spec, start, end);
-      const headers: Record<string, string> = {
-        'content-type': 'application/octet-stream',
-        'accept-ranges': 'bytes',
-        'content-length': String(bytes.length),
-        'cache-control': 'private, max-age=3600',
-      };
-      const status = range ? 206 : 200;
-      if (range) headers['content-range'] = `bytes ${start}-${start + Math.max(0, bytes.length - 1)}/${total}`;
-      ctx.res.writeHead(status, headers).end(Buffer.from(bytes));
+      await this.serveVvshStream(ctx);
     });
 
     router.get('/v1/vvsh/objects/:hash', async (ctx) => {
@@ -2515,6 +2535,29 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       if (balance !== undefined) ctx.res.setHeader('x-vs-balance', String(balance));
       if (version !== undefined) ctx.res.setHeader('x-vs-balance-version', String(version));
       ctx.res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': data.length, 'x-vs-charged': String(charged) }).end(data);
+    });
+
+    // The operator console reads VVSH objects and frames-mode stream bytes through
+    // admin-token routes. `/v1/admin/` is the existing plaintext/local exemption, so a
+    // browser can fetch these with x-admin-token (never in the URL); the public `/v1`
+    // VVSH routes keep their encryption/account rules unchanged and are not charged here.
+    router.get('/v1/admin/vvsh/objects/:hash', async (ctx) => {
+      this.requireAdmin(ctx);
+      const hash = String(ctx.params.hash);
+      const data = await this.store.getChunk(hash);
+      if (!data) throw notFound('This node does not have the object');
+      ctx.res
+        .writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(data.length),
+          'cache-control': 'private, no-store',
+        })
+        .end(data);
+    });
+    router.get('/v1/admin/vvsh/stream/:spec', async (ctx) => {
+      this.requireAdmin(ctx);
+      const preview = ctx.query.get('preview') === '1';
+      await this.serveVvshStream(ctx, preview ? ADMIN_VVSH_PREVIEW_CAP : VVSH_STREAM_CAP, preview);
     });
 
     // Calculating a .vvsh here: the client uploads the video and its metadata configuration

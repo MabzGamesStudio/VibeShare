@@ -257,6 +257,25 @@ Unit tests cover iOS detection, WebKit fullscreen selection and metadata/pause d
 (`tests/gui/vvsh-playback.test.ts`); the physical-iPhone probe in §7 still decides how
 WebKit's real native controls and fullscreen events behave.
 
+A second pass fixed the issues that remained on long videos and while browsing:
+
+- **Chunks aborted after ~15 s.** VVSH object reads used the client's default 15 s request
+  timeout while a deep tree walk can issue many sequential object requests. Object reads
+  now have a 60 s budget (`src/client/publish.ts`), and every prefetch request for a
+  MediaSource goes through one ordered scheduler (`gui/src/components/vvshWindow.ts`);
+  a timeupdate can no longer start a second parallel chunk walk that queues behind the
+  first. While an ordered window is still fetching, the stall timer no longer switches to
+  the whole-file fallback.
+- **Controls hid while scrolling.** The VibeShare panel now stays up on iPhone/iPad, and
+  on desktop any page scroll/wheel/touch/pointer/click resets the 2.6 s hide timer; it
+  also stays visible while paused, scrubbing, pressing a control, or with a menu open.
+- **Background flash while the stream loaded.** The verification placeholder is now the
+  same plain black player box (instead of a light shimmer) and the `<video>` surface itself
+  is black from the first render; the Watch page also no longer resolves an unnecessary
+  whole-stream blob for VVSH content in page mode.
+- Ordinary native video files on Watch use the same VibeShare controls (native
+  `controls` + the VibeShare panel below on iPhone/iPad).
+
 ### A2. In-app localhost origin to get a service worker
 
 Run a loopback HTTP server, serve the built client from `http://127.0.0.1:<port>/`, and

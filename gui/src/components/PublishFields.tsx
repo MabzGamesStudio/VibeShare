@@ -30,7 +30,8 @@ function canvasToDataUrl(canvas: HTMLCanvasElement): string {
   return canvas.toDataURL('image/jpeg', 0.3);
 }
 
-function drawScaled(source: CanvasImageSource, width: number, height: number): string {
+/** Draws a source at up to 640px wide and encodes it as a thumbnail JPEG. */
+export function drawScaled(source: CanvasImageSource, width: number, height: number): string {
   const scale = Math.min(1, 640 / width);
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(width * scale);
@@ -43,6 +44,50 @@ export async function imageThumbnail(file: File): Promise<string | undefined> {
   try {
     const bitmap = await createImageBitmap(file);
     return drawScaled(bitmap, bitmap.width, bitmap.height);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Waits until a video is showing the frame at `seconds` (for thumbnails and picking). */
+export function seekVideo(video: HTMLVideoElement, seconds: number, timeoutMs = 15_000): Promise<void> {
+  const target = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+  if (!video.seeking && Math.abs(video.currentTime - target) < 0.001 && video.readyState >= 2) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('error', onError);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onSeeked = () => finish();
+    const onError = () => finish(new Error('The video could not show that frame'));
+    timer = setTimeout(() => finish(new Error('The video took too long to show that frame')), timeoutMs);
+    video.addEventListener('seeked', onSeeked);
+    video.addEventListener('error', onError);
+    try {
+      video.currentTime = target;
+    } catch {
+      finish(new Error('The video could not seek to that frame'));
+    }
+  });
+}
+
+/**
+ * Seeks a video to a time and captures the displayed frame within the same thumbnail
+ * budget as imageThumbnail. Returns undefined instead of throwing so callers can keep
+ * the form usable when a browser cannot show or draw that frame.
+ */
+export async function videoFrameThumbnail(video: HTMLVideoElement, seconds: number): Promise<string | undefined> {
+  try {
+    await seekVideo(video, seconds);
+    if (!(video.videoWidth > 0) || !(video.videoHeight > 0)) return undefined;
+    return drawScaled(video, video.videoWidth, video.videoHeight);
   } catch {
     return undefined;
   }
@@ -225,11 +270,17 @@ export function ThumbPicker({
   value,
   onChange,
   preview,
+  onSelectFromVideo,
+  videoPicker,
 }: {
   value: string | undefined;
   onChange: (value: string | undefined) => void;
   /** What to show in the slot before a thumbnail is picked (the link's own preview). */
   preview?: ReactNode;
+  /** Adds the VVSH-only "Select thumbnail from video" button that opens videoPicker. */
+  onSelectFromVideo?: () => void;
+  /** The video-frame modal opened by that button; other forms leave it out. */
+  videoPicker?: ReactNode;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [note, setNote] = useState('');
@@ -303,10 +354,15 @@ export function ThumbPicker({
           e.target.value = '';
         }}
       />
-      <div className="row" style={{ gap: 6, alignSelf: 'flex-start', marginTop: 12 }}>
+      <div className="row" style={{ gap: 6, alignSelf: 'flex-start', marginTop: 12, flexWrap: 'wrap' }}>
         <button type="button" className="small" onClick={() => void paste()}>
           Paste image from clipboard
         </button>
+        {onSelectFromVideo && (
+          <button type="button" className="small" onClick={onSelectFromVideo}>
+            Select thumbnail from video
+          </button>
+        )}
         {value && (
           <button type="button" className="small" onClick={() => onChange(undefined)}>
             Remove
@@ -314,6 +370,7 @@ export function ThumbPicker({
         )}
       </div>
       {note && <span className="hint">{note}</span>}
+      {videoPicker}
     </div>
   );
 }

@@ -2090,9 +2090,9 @@ function VvshModal({ vvsh, onClose }: { vvsh: VvshFile; onClose: () => void }) {
         // A segmented block stands alone: its init part and the block itself.
         const rendition = meta.bitrates.find((entry) => entry.id === renditionId);
         const init = rendition?.initHash
-          ? await adminBytes(`/v1/vvsh/objects/${encodeURIComponent(rendition.initHash)}`)
+          ? await adminBytes(`/v1/admin/vvsh/objects/${encodeURIComponent(rendition.initHash)}`)
           : new Uint8Array(0);
-        const storedPayload = await adminBytes(`/v1/vvsh/objects/${encodeURIComponent(leaf.hash)}`);
+        const storedPayload = await adminBytes(`/v1/admin/vvsh/objects/${encodeURIComponent(leaf.hash)}`);
         const payload = normalizeVvshWebmChunk(storedPayload, index, meta.chunkSeconds);
         // A preview is a new one-chunk file: timestamps restart at zero and its Duration
         // is this block's few seconds, not the full source video's timeline.
@@ -2104,16 +2104,19 @@ function VvshModal({ vvsh, onClose }: { vvsh: VvshFile; onClose: () => void }) {
         });
         return;
       }
-      // The simplest way to turn any block's bytes into playing video: stream exactly this
-      // block's time span from this node's own range endpoint. The bytes that arrive are
-      // this block's bytes — the browser decodes them like any video, in any browser.
+      // frames-mode slices are part of the original file, so the browser has to decode the
+      // whole stream and seek to this block. Fetch it with the admin token (never in a URL)
+      // into a Blob; the admin route caps previews so a large video cannot be pulled in.
       const rendition = meta.bitrates.find((entry) => entry.id === renditionId) ?? meta.bitrates[0];
-      const spec = base64url(
-        new TextEncoder().encode(JSON.stringify({ r: vvsh.root, c: meta.chunkCount, q: renditionId, d: rendition.decodedBytes ?? 0 }))
-      );
+      const total = rendition?.decodedBytes ?? 0;
+      if (!total) throw new Error('This stream does not declare its decoded size');
+      const spec = base64url(new TextEncoder().encode(JSON.stringify({ r: vvsh.root, c: meta.chunkCount, q: renditionId, d: total })));
+      const stream = await adminBytes(`/v1/admin/vvsh/stream/${spec}?preview=1`);
+      if (stream.length !== total) throw new Error(`The admin preview returned ${stream.length} of ${total} bytes`);
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(stream)], { type: meta.sourceMime || 'video/mp4' }));
       setChunkPlay((old) => {
         if (old && old.url.startsWith('blob:')) URL.revokeObjectURL(old.url);
-        return { url: `/v1/vvsh/stream/${spec}`, label: `chunk ${index} · ${renditionId}`, start, end };
+        return { url, label: `chunk ${index} · ${renditionId} (${stream.length} bytes)`, start, end };
       });
     } catch (e) {
       setError(message(e));
@@ -2130,7 +2133,7 @@ function VvshModal({ vvsh, onClose }: { vvsh: VvshFile; onClose: () => void }) {
       return null;
     });
     setCursorNode(null);
-    void adminBytes(`/v1/vvsh/objects/${encodeURIComponent(cursorHash)}`)
+    void adminBytes(`/v1/admin/vvsh/objects/${encodeURIComponent(cursorHash)}`)
       .then((bytes) => {
         if (!cancelled) setCursorNode(parseVvshNode(bytes, cursorHash));
       })

@@ -81,6 +81,13 @@ has it, the content plays from the platform it came from — its media file, or 
 platform's player. Blocked content and content no algorithm node has reviewed are
 gated according to your settings.
 
+VVSH streams and ordinary native video files use the same VibeShare player controls
+(seek, play/pause, speed, sound, download, fullscreen). On iPhone and iPad the video
+keeps its native controls and the VibeShare controls sit in a panel below it; on
+desktop the controls overlay the picture and fade out while playing after a pause in
+activity. Scrolling the page, touching or clicking any control, dragging the seek
+bar, or leaving a menu open keeps the VibeShare controls awake.
+
 Like/dislike and *Suggest* earn credits on nodes that reward them: the suggest
 modal has one tab for **content provider nodes** (missing source links — platform
 + link, one id can carry several — a duplicate content id, or uploading the
@@ -110,6 +117,11 @@ nodes for review. Files are signed with your key so people can subscribe to you 
 a creator. You can also list content that lives elsewhere (YouTube, Vimeo,
 Dailymotion, SoundCloud, Spotify, TikTok, Instagram, X, Bluesky, Mastodon,
 Twitch, archive.org, PeerTube, IPFS or any link).
+
+For a VVSH video, the frame at the midpoint of the video becomes the default
+thumbnail. *Select thumbnail from video* (next to *Paste image from clipboard*)
+opens a frame picker: scrub through the video, step one frame left or right at its
+measured frame rate, then use the shown frame.
 
 ## Nodes
 
