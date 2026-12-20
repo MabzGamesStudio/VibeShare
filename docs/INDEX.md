@@ -8,6 +8,7 @@ the overview; pick the guide that matches what you are doing.
 | [README.md](../README.md) | What VibeShare is, the three node types, install and run in one page, links to everything else | Everyone, first contact |
 | [QUICKSTART.md](QUICKSTART.md) | Installing and first run per OS (desktop app, command line, Docker, from source, the demo network) | New users and operators |
 | [CLIENT.md](CLIENT.md) | The client app: pages, watch, publish, earning credits, settings, profiles, privacy features, the web and iOS builds | Users |
+| [IOS_VVSH.md](IOS_VVSH.md) | iOS and chunked VVSH streaming: what iOS can decode, options in the Capacitor shell or a native player, Xcode/AI-agent roles, and a recommendation | iOS developers |
 | [NODES.md](NODES.md) | Running provider and algorithm nodes: configuration, the admin console, storage, tiers, peering, payments, crawling | Node operators |
 | [OPERATORS.md](OPERATORS.md) | The operator's reference: every configuration key, Tor, payment methods, storage backends and the storage service in detail, the crawler and platform APIs, the security checklist | Node operators, deep dives |
 | [ENCRYPTION.md](ENCRYPTION.md) | Identity keys (ML-DSA-87), request/data verification, token lifetimes and refresh, encryption schemes, YouTube API listing lifetime | Users, operators, implementers |

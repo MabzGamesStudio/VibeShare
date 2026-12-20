@@ -81,7 +81,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [refresh]);
   useEffect(() => {
     maybeRefresh();
-  }, [maybeRefresh, location.pathname]);
+  }, [maybeRefresh, location.pathname, location.search]);
   // Credits and node status arrive live from the client as answers from nodes change them.
   useEffect(() => onNodesChanged((nodes) => setState((current) => (current ? { ...current, nodes } : current))), []);
   useEffect(() => {

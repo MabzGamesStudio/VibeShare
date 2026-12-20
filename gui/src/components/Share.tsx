@@ -6,7 +6,7 @@ import { formatShareUri } from '../../../src/shared/share';
 import { parseContentId } from '../../../src/shared/sources';
 import { downloadBlob, qrSvg, svgToPng } from '../qr';
 import { useApp } from '../state';
-import { APP_BASE, copyText } from '../util';
+import { APP_BASE, copyText, viewPath } from '../util';
 import { Modal, Switch } from './ui';
 
 export interface ShareTarget {
@@ -122,8 +122,10 @@ function ShareModal({ target, onClose }: { target: ShareTarget; onClose: () => v
   const defaultBase = pageShareBase(state?.settings.shareBaseUrl ?? '');
   const [edited, setEdited] = useState<string | null>(null);
   const native = Boolean(parseContentId(target.id)?.native);
+  // Network content needs a provider to play; the link names one the sharer already has,
+  // so the recipient is offered it too. Native content needs no provider.
   const provider = providers.find((node) => node.enabled);
-  const url = edited ?? shareLink(defaultBase, target.id);
+  const url = edited ?? shareLink(defaultBase, target.id, native ? undefined : provider?.ref);
   const title = target.title ?? 'Content on VibeShare';
   const text = encodeURIComponent(title);
   const link = encodeURIComponent(url);
@@ -218,7 +220,7 @@ function ShareModal({ target, onClose }: { target: ShareTarget; onClose: () => v
       <div className="share-footer form-stack">
         <p className="hint">
           The link opens the VibeShare web client at <strong>{host}</strong>, which plays the content from its own nodes.{' '}
-          <Link to="/settings?tab=sharing" className="link" onClick={onClose}>
+          <Link to={viewPath('settings', { tab: 'sharing' })} className="link" onClick={onClose}>
             Change the address
           </Link>
         </p>

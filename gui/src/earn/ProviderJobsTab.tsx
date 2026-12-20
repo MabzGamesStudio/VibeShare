@@ -1,9 +1,9 @@
 import { Check, Copy, Download, Eye, EyeOff, ExternalLink, Globe, Save, Upload } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { api, errorMessage, streamUrl } from '../api';
 import { CodeBox, CopyButton } from '../components/ui';
-import { copyText } from '../util';
+import { copyText, viewPath } from '../util';
 import { downloadBlob } from '../qr';
 import { useApp } from '../state';
 import { baseKey, checkAccess, checkContentHash, checkCids, checkFilled, checkIndex, checkIndexUrls, checkSite, offerHost, type CheckResult } from './checks';
@@ -493,7 +493,7 @@ export function ProviderJobsTab() {
 
   /** Jumps to the "Store data for providers" card on the Provider nodes tab. */
   const navigate = useNavigate();
-  const viewStoreCard = () => navigate('/earn?tab=providers&card=store-data');
+  const viewStoreCard = () => navigate(viewPath('earn', { tab: 'providers', card: 'store-data' }));
 
   const commit = (list: HostConfig[]) => {
     setHosts(list);
@@ -750,9 +750,9 @@ export function ProviderJobsTab() {
             </p>
           </div>
         </div>
-        <a className="link small" href="/settings?tab=nodes">
+        <Link className="link small" to={viewPath('settings', { tab: 'nodes' })}>
           Open Settings → Nodes
-        </a>
+        </Link>
       </div>
     );
   }

@@ -5,7 +5,7 @@ import type { AlgorithmInfo } from '../../../src/shared/protocol';
 import { api } from '../api';
 import { Empty, StatusDot } from '../components/ui';
 import { useApp } from '../state';
-import { timeAgo, watchPath } from '../util';
+import { timeAgo, viewPath, watchPath } from '../util';
 import { PlatformEarningsTable } from './PlatformEarnings';
 
 interface Contributions {
@@ -75,7 +75,7 @@ export function AlgorithmNodesTab() {
     return (
       <Empty icon={<Sparkles size={42} />} title="No algorithm nodes yet">
         <p className="small muted">Add an algorithm node first — credits are earned and kept on each node separately.</p>
-        <Link className="link" to="/nodes">
+        <Link className="link" to={viewPath('nodes')}>
           Add a node
         </Link>
       </Empty>
@@ -193,7 +193,7 @@ export function AlgorithmNodesTab() {
         {!logging ? (
           <p className="small muted">
             Nothing is logged by default. Turn on “Keep a log of my contributions to algorithm nodes” in{' '}
-            <Link className="link" to="/settings#history">
+            <Link className="link" to={viewPath('settings', undefined, 'history')}>
               Settings → History
             </Link>{' '}
             and this card lists every suggestion and submission of yours.

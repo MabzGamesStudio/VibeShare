@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import type { CreatorView, Subscription } from '../../../src/shared/clientapi';
 import { api } from '../api';
 import { useApp } from '../state';
-import { profilePath } from '../util';
+import { profilePath, viewPath } from '../util';
 import { Avatar } from './ui';
 
 // The icons the subscription records do not all keep, looked up one creator at a time
@@ -95,7 +95,7 @@ export function SubsCarousel({ subscriptions }: { subscriptions: Subscription[] 
   return (
     <div className="carousel">
       <div className="carousel-row">
-        <Link to="/subscriptions/all" className="carousel-tile view-all" aria-label="View all subscriptions">
+        <Link to={viewPath('subscriptions-all')} className="carousel-tile view-all" aria-label="View all subscriptions">
           <span className="carousel-avatar">
             <LayoutGrid size={22} />
           </span>

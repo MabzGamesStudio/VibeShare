@@ -60,6 +60,7 @@ All downloads (per-OS packages, Docker, 32-bit Linux servers, iOS, the web clien
 - **[docs/ENCRYPTION.md](docs/ENCRYPTION.md)** — identity keys (ML-DSA-87), request/data verification, token lifetimes and refresh, encryption schemes, YouTube API data lifetime.
 - **[docs/PROTOCOL.md](docs/PROTOCOL.md)** — the wire protocol: identifiers, node info, accounts, credits, and every route as tables.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — the codebase: module map, import graph, where each kind of change goes.
+- **[docs/IOS_VVSH.md](docs/IOS_VVSH.md)** — iOS and chunked VVSH streaming: what iOS can decode, the Capacitor/native-player options, and a recommendation.
 - **[docs/EXTENDING.md](docs/EXTENDING.md)** — ranking modules, storage backends, payment methods, crawler adapters, hosting platforms, with worked examples.
 - **[docs/INDEX.md](docs/INDEX.md)** — the map of all documentation.
 

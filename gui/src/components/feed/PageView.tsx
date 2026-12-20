@@ -5,6 +5,7 @@ import type { FeedResponse, PageConfig } from '../../../../src/shared/clientapi'
 import { FORMAT_LABELS, type Format } from '../../../../src/shared/taxonomy';
 import { api } from '../../api';
 import { useApp } from '../../state';
+import { viewPath } from '../../util';
 import { AddNodes } from '../AddNodes';
 import { Chips, Empty, Spinner } from '../ui';
 import { GridLayout, ListLayout, MasonryLayout } from './Cards';
@@ -182,7 +183,7 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
         <div className="banner info">
           <Sparkles size={18} />
           <div className="small">
-            Content from other platforms plays from them; add a <Link to="/nodes" className="link">content provider node</Link> to watch
+            Content from other platforms plays from them; add a <Link to={viewPath('nodes')} className="link">content provider node</Link> to watch
             content published on VibeShare.
           </div>
         </div>

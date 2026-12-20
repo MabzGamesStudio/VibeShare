@@ -7,7 +7,7 @@ import { CREATOR_KIND_LABELS } from '../../../src/shared/taxonomy';
 import { api, errorMessage } from '../api';
 import { Avatar, Empty } from '../components/ui';
 import { useApp } from '../state';
-import { profilePath } from '../util';
+import { profilePath, viewPath } from '../util';
 
 /** Creators matching the query, each with a Subscribe button (or Unsubscribe). */
 function AddSubscriptions({ subscriptions }: { subscriptions: Subscription[] }) {
@@ -171,7 +171,7 @@ export function AllSubscriptionsPage() {
           <h1>All subscriptions</h1>
           <p>Every creator you follow, on one page. Search through them, unsubscribe, or add new ones.</p>
         </div>
-        <Link className="button" to="/subscriptions">
+        <Link className="button" to={viewPath('subscriptions')}>
           Back to the feed
         </Link>
       </div>

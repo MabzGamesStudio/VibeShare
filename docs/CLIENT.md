@@ -96,8 +96,10 @@ on this device and fills the field in before anything is uploaded.
 **Share** on any item, the watch page or a short opens a popup: copy the link,
 send it to another app, or show a **QR code** (download as PNG or SVG). Links open
 the [web client](#the-web-client-and-ios) on that content —
-`https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/web/watch/<id>` by
-default; *Settings → Sharing* points them at another hosted copy.
+`https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/?watch=<id>` by
+default; *Settings → Sharing* points them at another hosted copy. Every client
+route is a query parameter on the site root: `?watch=`, `?creator=`, `?group=`,
+`?topic=`, `?page=` and `?view=`.
 
 ## Publishing
 
@@ -198,20 +200,27 @@ exists, and its data is stored encrypted with its password.
 
 ## The web client and iOS
 
-[`distribution/`](../distribution) builds the client into a static website (hash
-routes, so any static host works) that shared links open. It is the whole client —
-pages, shorts, search, publishing, credits — with its backend running in the
-browser: a service worker keeps the visitor's keys and nodes in the browser,
-calls the nodes directly, checks every chunk and streams with seeking.
-`distribution/config.json` names the nodes a first-time visitor starts with and
-where shared links point; `npm run build:web` writes the site to
+[`distribution/`](../distribution) builds the client into a static website that
+shared links open. All client routes are query parameters on the site root
+(`?watch=<id>`, `?creator=<id>`, `?page=<id>`, `?view=settings`…), so every link is
+a request for `index.html` and any static host serves it without fallback rules.
+Links from earlier builds that used paths (`/watch/<id>`) or `#/` hashes still
+open where the host serves `index.html` for them; see
+[distribution/README.md](../distribution/README.md#links-and-static-hosting). It
+is the whole client — pages, shorts, search, publishing, credits — with its
+backend running in the browser: a service worker keeps the visitor's keys and
+nodes in the browser, calls the nodes directly, checks every chunk and streams
+with seeking. `distribution/config.json` names the nodes a first-time visitor
+starts with and where shared links point; `npm run build:web` writes the site to
 `distribution/web/`. Nodes it talks to need HTTPS. Details:
 [distribution/README.md](../distribution/README.md).
 
 The **iOS app** ([`mobile/`](../mobile)) is this web client in a native shell
 (Capacitor), built by the *iOS app* workflow: an unsigned `.ipa` for sideloading,
 a simulator build, and — with App Store Connect secrets — signed TestFlight
-builds. Details: [mobile/README.md](../mobile/README.md).
+builds. Details: [mobile/README.md](../mobile/README.md). For chunked VVSH
+streaming options on iOS (WebM/ManagedMediaSource, native AVPlayer, loopback
+bridge), see [IOS_VVSH.md](IOS_VVSH.md).
 
 Known limits: live streaming is not implemented (streaming is on-demand,
 chunked, seekable); the web client cannot run the storage service (it only runs

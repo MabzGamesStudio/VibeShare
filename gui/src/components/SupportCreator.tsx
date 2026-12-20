@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import type { SupportOption } from '../../../src/shared/protocol';
+import { viewPath } from '../util';
 import { Modal, CopyButton } from './ui';
 
 const TYPE_META: Record<string, { icon: React.ReactNode; label: string; hint: string; hrefPrefix?: string }> = {
@@ -93,7 +94,7 @@ export function SupportCreatorModal({
             style={{ width: '100%', padding: '12px 16px', fontSize: 15 }}
             onClick={() => {
               onClose();
-              navigate(`/wallet?tab=send&to=${encodeURIComponent(creatorId)}`);
+              navigate(viewPath('wallet', { tab: 'send', to: creatorId }));
             }}
           >
             <HandCoins size={18} /> Send credits to this creator

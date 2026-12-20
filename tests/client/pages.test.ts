@@ -27,7 +27,7 @@ describe('page configurations', () => {
     );
     assert.deepEqual(presetPage('videos').fields, ['title', 'creator', 'published'], 'the video home page shows title, time and creator');
     assert.equal(settings.loadPauseMs, 1500, 'a pause before each page of results');
-    assert.equal(settings.shareBaseUrl, 'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/web');
+    assert.equal(settings.shareBaseUrl, 'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare');
   });
 
   it('keep every preset page when older settings are loaded', () => {
@@ -101,10 +101,38 @@ describe('page configurations', () => {
   it('share links open the hosted web client on the content', () => {
     assert.equal(
       shareLink(DEFAULT_SHARE_BASE_URL, 'vs1abc~yt:dQw4w9WgXcQ'),
-      'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/web/watch/vs1abc~yt%3AdQw4w9WgXcQ'
+      'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/?watch=vs1abc~yt%3AdQw4w9WgXcQ',
+      'the content id is a query parameter on the site root, not a path below it'
     );
-    assert.equal(shareLink('https://example.org/app/index.html#/old', 'yt:x'), 'https://example.org/app/watch/yt%3Ax');
-    assert.equal(shareLink('https://example.org/', 'vs1abc', 'vs:provider:vk1x@https://p.example'), 'https://example.org/watch/vs1abc?p=vs%3Aprovider%3Avk1x%40https%3A%2F%2Fp.example');
+    assert.equal(
+      shareLink('https://example.org/app/index.html#/old', 'yt:x'),
+      'https://example.org/app/?watch=yt%3Ax',
+      'an index.html or old hash route in the address becomes the folder itself'
+    );
+    assert.equal(
+      shareLink('https://example.org/', 'vs1abc', 'vs:provider:vk1x@https://p.example'),
+      'https://example.org/?watch=vs1abc&p=vs%3Aprovider%3Avk1x%40https%3A%2F%2Fp.example',
+      'a provider hint rides along as p, after watch'
+    );
+    assert.equal(
+      shareLink('https://example.org/vs?foo=bar', 'yt:x'),
+      'https://example.org/vs/?foo=bar&watch=yt%3Ax',
+      'other query parameters of the sharing address stay, before the content id'
+    );
+    assert.equal(
+      shareLink('https://example.org/vs?watch=old&p=old', 'yt:x'),
+      'https://example.org/vs/?watch=yt%3Ax',
+      'a different content id replaces the old watch and drops its provider hint'
+    );
+    assert.equal(
+      shareLink('https://example.org/vs?watch=old&p=old', 'yt:x', 'yt:new'),
+      'https://example.org/vs/?watch=yt%3Ax&p=yt%3Anew'
+    );
+    assert.equal(
+      shareLink('not an address', 'yt:x'),
+      'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/?watch=yt%3Ax',
+      'an unusable sharing address falls back to the hosted client'
+    );
   });
 
   it('share links use the sharing address of the settings over where the client runs', () => {
@@ -114,7 +142,7 @@ describe('page configurations', () => {
     assert.equal(shareBase('not an address', 'http://localhost:7700'), 'http://localhost:7700', 'only a defined address overrides the domain');
     assert.equal(
       shareLink(shareBase('https://example.org/vs', 'http://localhost:7700'), 'yt:x'),
-      'https://example.org/vs/watch/yt%3Ax'
+      'https://example.org/vs/?watch=yt%3Ax'
     );
   });
 });

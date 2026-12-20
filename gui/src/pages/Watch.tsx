@@ -18,7 +18,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { claimSourceMetrics } from '../../../src/algorithm/metrics';
 import { SOURCE_CATALOG, sourceKeyOf } from '../../../src/algorithm/sources';
 import type { ContentView, Job, NodeEntry, PublishPreview } from '../../../src/shared/clientapi';
@@ -55,7 +55,7 @@ import { StorageTierCard } from '../components/StorageTier';
 import { Avatar, CopyButton, Loading, Modal, Spinner, WatchedBadge } from '../components/ui';
 import { SupportCreatorModal } from '../components/SupportCreator';
 import { useApp } from '../state';
-import { creatorPath, formatBytes, formatDuration, groupPath, profilePath, timeAgo, topicPath } from '../util';
+import { creatorPath, formatBytes, formatDuration, groupPath, profilePath, searchPath, timeAgo, topicPath, viewPath } from '../util';
 
 // The corrections the dropdown offers. `tag` and `topic` have no editor of their own:
 // content warnings post tags on their own and topics are edited as one corrected list.
@@ -338,7 +338,7 @@ function Unavailable({ view, onAdded }: { view: ContentView; onAdded: () => void
           </div>
         )}
         <p className="small" style={{ marginTop: 16 }}>
-          <Link className="link" to="/nodes">
+          <Link className="link" to={viewPath('nodes')}>
             Manage your nodes
           </Link>
         </p>
@@ -1114,8 +1114,7 @@ function InfoDialog({ view, embedIndex, onClose }: { view: ContentView; embedInd
 /** Only VibeShare key ids (vk1…) can receive credits; platform ids cannot. */
 const canReceiveCredits = (id: string) => /^vk[12][a-z2-7]{20,}$/i.test(id);
 
-export function WatchPage() {
-  const { id = '' } = useParams();
+export function WatchPage({ id = '' }: { id?: string }) {
   const navigate = useNavigate();
   const { state, refresh, toast } = useApp();
   const [view, setView] = useState<ContentView | null>(null);
@@ -1274,7 +1273,7 @@ export function WatchPage() {
                   This is a placeholder standing in for {platformOf(view.item?.id ?? view.id).name}'s player. Third-party embeds are turned off for it: an
                   embedded player from another platform brings <strong>third-party tracking cookies</strong> with it. You can allow it — and change your
                   mind at any time — in{' '}
-                  <Link className="link" to="/settings?tab=privacy">
+                  <Link className="link" to={viewPath('settings', { tab: 'privacy' })}>
                     Settings → Privacy
                   </Link>
                   .
@@ -1387,7 +1386,7 @@ export function WatchPage() {
                 return (
                   <Link
                     key={topic}
-                    to={known ? topicPath(id) : `/search?q=${encodeURIComponent('topic:' + topic)}`}
+                    to={known ? topicPath(id) : searchPath('topic:' + topic)}
                     className="badge"
                     title={known ? 'Open this topic' : 'Search this topic'}
                   >

@@ -10,7 +10,7 @@ import type { HistoryItem, SearchHistoryItem } from '../../../src/shared/clienta
 import { api, errorMessage } from '../api';
 import { Empty, Loading } from '../components/ui';
 import { useApp } from '../state';
-import { timeAgo, watchPath } from '../util';
+import { searchPath, timeAgo, watchPath } from '../util';
 
 
 /** The watched and searched histories, with how they are read built in. */
@@ -62,7 +62,7 @@ export function HistorySection() {
           row: (
             <span className="row between" style={{ gap: 10, width: '100%' }}>
               <Link
-                to={`/search?q=${encodeURIComponent(item.query)}`}
+                to={searchPath(item.query)}
                 className="link"
                 style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
                 title={item.query}

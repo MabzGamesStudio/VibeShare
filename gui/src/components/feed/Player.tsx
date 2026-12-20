@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import type { FeedItem } from '../../../../src/shared/clientapi';
 import { platformOf } from '../../../../src/shared/sources';
 import { controlEmbed, nodePreviewOf, placeholderFor, playableFor, previewsEnabled, useMediaSrc, type Playable } from '../../media';
-import { gradientFor } from '../../util';
+import { gradientFor, viewPath } from '../../util';
 import { FormatIcon } from '../ContentCard';
 
 /** A still preview: the thumbnail, or a lovely gradient placeholder with the format's icon. */
@@ -93,7 +93,7 @@ export function MediaView({ item, active, paused = false, muted, loop = true, co
         {placeholderFor(item) && (
           <p className="small faint embed-placeholder-text" style={{ position: 'absolute', bottom: 8, left: 10, right: 10, textAlign: 'center' }}>
             {platformOf(item.id).name} embeds are off (third-party embeds carry tracking cookies) — allow them in{' '}
-            <Link className="link" to="/settings?tab=privacy">
+            <Link className="link" to={viewPath('settings', { tab: 'privacy' })}>
               Settings → Privacy
             </Link>
           </p>

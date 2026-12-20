@@ -17,7 +17,7 @@ OS:
 | **32-bit Linux server nodes** (provider + algorithm) | | `vibeshare-…-linux-ia32.tar.gz` / `linux-armv7l.tar.gz` | |
 | **Docker** (provider, algorithm) | `ghcr.io/mabzgamesstudio/vibeshare` | same | same |
 | **iPhone and iPad** | `VibeShare-unsigned.ipa` from the *iOS app* workflow (install with AltStore or Sideloadly), or TestFlight — see [mobile/README.md](../mobile/README.md) | | |
-| **Web client** (no install) | [mabzgamesstudio.github.io/WebPages/pages/vibeShare/web](https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/web/) — any browser | same | same |
+| **Web client** (no install) | [mabzgamesstudio.github.io/WebPages/pages/vibeShare](https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/) — any browser | same | same |
 
 Or install the command-line build in one line:
 

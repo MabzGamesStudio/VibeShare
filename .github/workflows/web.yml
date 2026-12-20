@@ -15,7 +15,7 @@ on:
         default: MabzGamesStudio/WebPages
       directory:
         description: Folder in that repository
-        default: pages/vibeShare/web
+        default: pages/vibeShare
 
 permissions:
   contents: read

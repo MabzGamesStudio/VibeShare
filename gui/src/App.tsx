@@ -1,11 +1,11 @@
 import { BookMarked, ChevronLeft, ChevronRight, Coins, Compass, History, Lock, Menu, Network, Plus, Search as SearchIcon, Server, Settings as SettingsIcon, Sparkles, Upload, Users } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import type { NodeEntry, SearchHistoryItem } from '../../src/shared/clientapi';
 import { newPageId, presetPage } from '../../src/shared/clientdefaults';
 import { api, traceAction, traceChange, userActionsTraced } from './api';
 import { PageIconView } from './components/feed/icons';
-import { PageEditor, pagePath } from './components/feed/PageEditor';
+import { PageEditor } from './components/feed/PageEditor';
 import { PageView } from './components/feed/PageView';
 import { ShareProvider } from './components/Share';
 import { CookieConsent } from './components/CookieConsent';
@@ -28,15 +28,25 @@ import { WalletPage } from './pages/Wallet';
 import { WatchPage } from './pages/Watch';
 import { useApp } from './state';
 import { parseContentId } from '../../src/shared/sources';
-import { watchPath } from './util';
+import {
+  legacyRoute,
+  pagePath,
+  routeKey,
+  routeKeyOf,
+  searchPath,
+  viewPath,
+  watchPath,
+} from './util';
 
 function NavItem({ to, icon, label, count }: { to: string; icon: React.ReactNode; label: string; count?: number }) {
+  const location = useLocation();
+  const active = routeKeyOf(to) === routeKey(location.search);
   return (
-    <NavLink to={to} end={to === '/'} className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}>
+    <Link to={to} className={`nav-link ${active ? 'active' : ''}`} aria-current={active ? 'page' : undefined}>
       {icon}
       {label}
       {count !== undefined && <span className="nav-count">{count}</span>}
-    </NavLink>
+    </Link>
   );
 }
 
@@ -75,7 +85,7 @@ function TopSearch() {
   }, [mobileOpen]);
   const suggest = Boolean(state?.settings.searchSuggestions);
   useEffect(() => {
-    if (location.pathname === '/search') setQuery(new URLSearchParams(location.search).get('q') ?? '');
+    if (routeKey(location.search) === 'view:search') setQuery(new URLSearchParams(location.search).get('q') ?? '');
   }, [location]);
   useEffect(() => {
     if (!suggest) return setPast([]);
@@ -96,7 +106,7 @@ function TopSearch() {
     setMobileOpen(false);
     // Pasting a content id or link opens it directly.
     if (parseContentId(text)) navigate(watchPath(text));
-    else navigate(`/search?q=${encodeURIComponent(text)}`);
+    else navigate(searchPath(text));
   };
   return (
     <div ref={wrapRef} className={`searchbox-wrap ${mobileOpen ? 'mobile-open' : ''}`}>
@@ -154,7 +164,7 @@ function TopSearch() {
                 setQuery(item.query);
                 setOpen(false);
                 setMobileOpen(false);
-                navigate(`/search?q=${encodeURIComponent(item.query)}`);
+                navigate(searchPath(item.query));
               }}
             >
               <SearchIcon size={13} className="faint" /> {item.query}
@@ -186,14 +196,17 @@ function useBalanceDelta(nodeId: string | undefined, balance: number | undefined
 }
 
 function CreditChip({ nodes, label, icon }: { nodes: NodeEntry[]; label: string; icon: React.ReactNode }) {
+  const location = useLocation();
   const enabled = nodes.filter((node) => node.enabled);
   const primary = enabled[0];
   const title = enabled.length
     ? `${label} credits\n${enabled.map((node) => `${node.name}: ${node.balance ?? '–'}${node.status.online === false ? ' (offline)' : ''}`).join('\n')}`
     : `No ${label.toLowerCase()} node: add one on the Nodes page`;
   const delta = useBalanceDelta(primary?.id, primary?.balance);
+  const to = viewPath(enabled.length ? 'wallet' : 'nodes');
+  const active = routeKeyOf(to) === routeKey(location.search);
   return (
-    <NavLink to={enabled.length ? '/wallet' : '/nodes'} className="credit-chip" title={title}>
+    <Link to={to} className={`credit-chip ${active ? 'active' : ''}`} title={title} aria-current={active ? 'page' : undefined}>
       <StatusDot online={primary ? primary.status.online : undefined} enabled={Boolean(primary)} />
       {icon}
       <span className="credit-label">{label}</span>
@@ -205,29 +218,84 @@ function CreditChip({ nodes, label, icon }: { nodes: NodeEntry[]; label: string;
         </span>
       )}
       {enabled.length > 1 && <span className="credit-more">+{enabled.length - 1}</span>}
-    </NavLink>
+    </Link>
   );
 }
 
-/** A page of the user's page configuration: "/" is the video home page, "/p/<id>" the others. */
-function PageRoute({ id }: { id?: string }) {
-  const params = useParams();
+/** A page of the user's page configuration: the video home page is `/`, the rest `?page=<id>`. */
+function PageRoute({ id }: { id: string }) {
   const { state } = useApp();
   if (!state) return null;
-  const pageId = id ?? params.id;
-  const page = state.settings.pages.find((p) => p.id === pageId);
+  const page = state.settings.pages.find((p) => p.id === id);
   if (!page) {
     return (
       <div className="page">
         <Empty icon={<Compass size={42} />} title="This page does not exist">
           <p>
-            It may have been deleted. <Link to="/settings?tab=pages" className="link">Manage your pages</Link>
+            It may have been deleted. <Link to={viewPath('settings', { tab: 'pages' })} className="link">Manage your pages</Link>
           </p>
         </Empty>
       </div>
     );
   }
   return <PageView key={page.id} page={page} />;
+}
+
+/**
+ * The whole client lives at one address. The query string chooses the destination, so no
+ * route needs a path below the served folder — static hosts can always serve the app.
+ */
+function QueryRoute() {
+  const location = useLocation();
+  const key = routeKey(location.search);
+  const colon = key.indexOf(':');
+  const kind = key.slice(0, colon);
+  const value = key.slice(colon + 1);
+  switch (kind) {
+    case 'watch':
+      return <WatchPage id={value} />;
+    case 'creator':
+      return <CreatorPage id={value} />;
+    case 'group':
+      return <GroupPage id={value} />;
+    case 'topic':
+      return <TopicPage id={value} />;
+    case 'page':
+      // The video page may still be addressed by its old id.
+      return <PageRoute id={value === 'home' ? 'videos' : value} />;
+    case 'view':
+      switch (value) {
+        case 'search':
+          return <SearchPage />;
+        case 'subscriptions':
+          return <SubscriptionsPage />;
+        case 'subscriptions-all':
+          return <AllSubscriptionsPage />;
+        case 'publish':
+          return <PublishPage />;
+        case 'devdata':
+          return <DevDataPage />;
+        case 'library':
+          return <LibraryPage />;
+        case 'history':
+          return <HistoryPage />;
+        case 'nodes':
+          return <NodesPage />;
+        case 'wallet':
+          return <WalletPage />;
+        case 'earn':
+          return <EarnPage />;
+        case 'settings':
+          return <SettingsPage />;
+      }
+  }
+  return <PageRoute id="videos" />;
+}
+
+/** An old path or hash address is rewritten to its query-string address. */
+function LegacyRedirect() {
+  const location = useLocation();
+  return <Navigate replace to={legacyRoute(location.pathname, location.search, location.hash)} />;
 }
 
 export function App() {
@@ -251,7 +319,7 @@ export function App() {
     }
   };
   const location = useLocation();
-  useEffect(() => setOpen(false), [location.pathname]);
+  useEffect(() => setOpen(false), [location.pathname, location.search]);
 
   // The local static data host page exists in developer builds only.
   const [devBuild, setDevBuild] = useState(false);
@@ -322,25 +390,25 @@ export function App() {
           </div>
           <div className="nav-section">Content mediums</div>
           {pages.map((page) => (
-            <NavItem key={page.id} to={pagePath(page)} icon={<PageIconView icon={page.icon} />} label={page.title} />
+            <NavItem key={page.id} to={pagePath(page.id)} icon={<PageIconView icon={page.icon} />} label={page.title} />
           ))}
           <button className="nav-link nav-add" onClick={() => setCreating(true)}>
             <Plus size={19} /> New page
           </button>
           <div className="nav-divider" />
           <div className="nav-section">Content management</div>
-          <NavItem to="/search" icon={<Compass size={19} />} label="Explore" />
-          <NavItem to="/subscriptions" icon={<Users size={19} />} label="Subscriptions" count={state?.subscriptions.length} />
-          <NavItem to="/library" icon={<BookMarked size={19} />} label="Library" />
-          <NavItem to="/history" icon={<History size={19} />} label="History" />
-          <NavItem to="/publish" icon={<Upload size={19} />} label="Publish" />
-          {devBuild && <NavItem to="/devdata" icon={<Server size={19} />} label="Dev data" />}
+          <NavItem to={viewPath('search')} icon={<Compass size={19} />} label="Explore" />
+          <NavItem to={viewPath('subscriptions')} icon={<Users size={19} />} label="Subscriptions" count={state?.subscriptions.length} />
+          <NavItem to={viewPath('library')} icon={<BookMarked size={19} />} label="Library" />
+          <NavItem to={viewPath('history')} icon={<History size={19} />} label="History" />
+          <NavItem to={viewPath('publish')} icon={<Upload size={19} />} label="Publish" />
+          {devBuild && <NavItem to={viewPath('devdata')} icon={<Server size={19} />} label="Dev data" />}
           <div className="nav-section">Network</div>
-          <NavItem to="/nodes" icon={<Network size={19} />} label="Nodes" count={state?.nodes.length} />
-          <NavItem to="/wallet" icon={<Coins size={19} />} label="Credits" />
-          <NavItem to="/earn" icon={<Sparkles size={19} />} label="Earn" />
+          <NavItem to={viewPath('nodes')} icon={<Network size={19} />} label="Nodes" count={state?.nodes.length} />
+          <NavItem to={viewPath('wallet')} icon={<Coins size={19} />} label="Credits" />
+          <NavItem to={viewPath('earn')} icon={<Sparkles size={19} />} label="Earn" />
           <div className="nav-section">More</div>
-          <NavItem to="/settings" icon={<SettingsIcon size={19} />} label="Settings" />
+          <NavItem to={viewPath('settings')} icon={<SettingsIcon size={19} />} label="Settings" />
           <div className="sidebar-footer">
             {state ? (
               <>
@@ -384,7 +452,7 @@ export function App() {
                     <strong>A hidden profile is locked.</strong>{' '}
                     <span className="small">
                       Its data is encrypted on this device — unlock it in{' '}
-                      <Link className="link" to="/settings?tab=profiles">
+                      <Link className="link" to={viewPath('settings', { tab: 'profiles' })}>
                         Settings → Profiles
                       </Link>{' '}
                       with its username and password.
@@ -393,25 +461,9 @@ export function App() {
                 </div>
               )}
               <Routes>
-              <Route path="/" element={<PageRoute id="videos" />} />
-              <Route path="/p/:id" element={<PageRoute />} />
-              <Route path="/search" element={<SearchPage />} />
-              <Route path="/subscriptions" element={<SubscriptionsPage />} />
-              <Route path="/subscriptions/all" element={<AllSubscriptionsPage />} />
-              <Route path="/watch/:id" element={<WatchPage />} />
-              <Route path="/creator/:id" element={<CreatorPage />} />
-              <Route path="/group/:id" element={<GroupPage />} />
-              <Route path="/topic/:id" element={<TopicPage />} />
-              <Route path="/publish" element={<PublishPage />} />
-              <Route path="/devdata" element={<DevDataPage />} />
-              <Route path="/library" element={<LibraryPage />} />
-              <Route path="/history" element={<HistoryPage />} />
-              <Route path="/nodes" element={<NodesPage />} />
-              <Route path="/wallet" element={<WalletPage />} />
-              <Route path="/earn" element={<EarnPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="*" element={<PageRoute id="videos" />} />
-            </Routes>
+                <Route path="/" element={<QueryRoute />} />
+                <Route path="*" element={<LegacyRedirect />} />
+              </Routes>
             </>
           )}
         </div>

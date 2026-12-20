@@ -715,18 +715,33 @@ export function platformOf(id: string): Platform {
   return { key: source.scheme, name: label, page: embed.page || undefined };
 }
 
+/** The `creator` query parameter of a link, before any `#hash` (older links route in the hash). */
+function creatorIdFromQuery(input: string): string | null | undefined {
+  const hashAt = input.indexOf('#');
+  const beforeHash = hashAt >= 0 ? input.slice(0, hashAt) : input;
+  const queryAt = beforeHash.indexOf('?');
+  if (queryAt < 0) return undefined;
+  const raw = new URLSearchParams(beforeHash.slice(queryAt + 1)).get('creator');
+  if (raw === null) return undefined;
+  const id = raw.trim();
+  return id && !/\s/.test(id) ? id.slice(0, 5000) : null;
+}
+
 /**
  * The VibeShare creator a link points at: a creator id (`vk2…`, `name:my-studio`, or a
- * link id like `yt:abcdef`), or a VibeShare page URL carrying `/creator/<id>` (the id is
- * parsed out of it). Anything pointing outside VibeShare is refused — the related-creators
- * carousel only links inside VibeShare.
+ * link id like `yt:abcdef`), or a VibeShare page URL carrying `?creator=<id>` or, from
+ * earlier builds, `/creator/<id>` or `#/creator/<id>` (the id is parsed out of it).
+ * Anything pointing outside VibeShare is refused — the related-creators carousel only
+ * links inside VibeShare.
  */
 export function creatorRefOf(text: string): string | null {
   const input = String(text ?? '').trim();
   if (!input || /\s/.test(input)) return null;
   const isUrl =
-    /^https?:\/\//i.test(input) || /^www\./i.test(input) || input.startsWith('/') || input.startsWith('#/') || /^[a-z0-9-]+(\.[a-z0-9-]+)+\//i.test(input);
+    /^https?:\/\//i.test(input) || /^www\./i.test(input) || input.startsWith('/') || input.startsWith('#/') || input.startsWith('?') || /^[a-z0-9-]+(\.[a-z0-9-]+)+\//i.test(input);
   if (isUrl) {
+    const fromQuery = creatorIdFromQuery(input);
+    if (fromQuery !== undefined) return fromQuery;
     const at = input.indexOf('/creator/');
     if (at < 0) return null;
     const rest = input.slice(at + '/creator/'.length);

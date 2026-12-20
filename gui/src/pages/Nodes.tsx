@@ -9,7 +9,7 @@ import { api, errorMessage } from '../api';
 import { AddNodes } from '../components/AddNodes';
 import { CopyButton, Modal, StatusDot, Switch } from '../components/ui';
 import { useApp } from '../state';
-import { formatBytes, shortId } from '../util';
+import { formatBytes, shortId, viewPath } from '../util';
 
 export const AUTH_LABELS: Record<AuthMode, { label: string; help: string }> = {
   pseudonym: {
@@ -204,7 +204,7 @@ function NodeCard({
         </div>
         {node.accountId && <div className="tiny faint mono" title={node.accountId}>{shortId(node.accountId, 12)}</div>}
         <div className="row" style={{ justifyContent: 'flex-end' }}>
-          <Link className="button small" to={`/wallet?node=${node.id}`}>
+          <Link className="button small" to={viewPath('wallet', { node: node.id })}>
             <Coins size={14} /> Top up
           </Link>
           <CopyButton text={node.ref} label="Reference" />

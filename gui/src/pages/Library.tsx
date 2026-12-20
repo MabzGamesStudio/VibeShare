@@ -7,7 +7,7 @@ import { RemovalModal } from '../components/RequestRemoval';
 import { SaveCidButton } from '../components/SaveCid';
 import { CopyButton, Empty, Loading } from '../components/ui';
 import { useApp } from '../state';
-import { formatBytes, timeAgo, watchPath } from '../util';
+import { formatBytes, timeAgo, viewPath, watchPath } from '../util';
 
 const PAGE = 25;
 
@@ -148,7 +148,7 @@ export function LibraryPage() {
         <h2>Published</h2>
         {data.published.length === 0 ? (
           <Empty icon={<Upload size={36} />} title="Nothing published yet">
-            <Link to="/publish" className="button primary">
+            <Link to={viewPath('publish')} className="button primary">
               Publish something
             </Link>
           </Empty>
@@ -207,7 +207,7 @@ export function LibraryPage() {
           </>
         )}
         <p className="hint" style={{ marginTop: 8 }}>
-          Review status on each algorithm node is shown under <Link to="/earn" className="link">Earn → Algorithm nodes</Link>.
+          Review status on each algorithm node is shown under <Link to={viewPath('earn')} className="link">Earn → Algorithm nodes</Link>.
         </p>
       </div>
 

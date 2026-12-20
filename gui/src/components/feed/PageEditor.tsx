@@ -39,7 +39,7 @@ import { SOURCE_CATALOG } from '../../../../src/algorithm/sources';
 import { sourceSchemeLabel } from '../../../../src/shared/sources';
 import { useApp } from '../../state';
 import { api } from '../../api';
-import { gradientFor } from '../../util';
+import { gradientFor, pagePath, routeKeyOf } from '../../util';
 import { FormatIcon } from '../ContentCard';
 import { Chips, Modal, Spinner, Switch, toggle } from '../ui';
 import { Fields } from './Fields';
@@ -144,10 +144,6 @@ export function AddPickRow({ kind, onAdd }: { kind: 'topic' | 'creator'; onAdd: 
       </button>
     </div>
   );
-}
-
-export function pagePath(page: Pick<PageConfig, 'id'>): string {
-  return page.id === 'videos' || page.id === 'home' ? '/' : `/p/${page.id}`;
 }
 
 const LAYOUT_ICONS: Record<PageLayout, typeof LayoutGrid> = {
@@ -437,7 +433,7 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
       if (!ok) return;
       dirty.current = false;
       onClose();
-      if (location.pathname === pagePath(page)) navigate('/');
+      if (routeKeyOf(`${location.pathname}${location.search}${location.hash}`) === routeKeyOf(pagePath(page.id))) navigate('/');
     })();
   };
   const layout = draft.layout;

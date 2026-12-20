@@ -6,6 +6,7 @@ import type { ProviderInfo } from '../../../src/shared/protocol';
 import { api } from '../api';
 import { Empty, StatusDot } from '../components/ui';
 import { useApp } from '../state';
+import { viewPath } from '../util';
 import { UrlJobsCard, UrlJobsList } from './UrlJobs';
 
 /**
@@ -33,7 +34,7 @@ export function ProviderNodesTab() {
     return (
       <Empty icon={<HardDrive size={42} />} title="No provider nodes yet">
         <p className="small muted">Add a provider node first — credits are earned and kept on each node separately.</p>
-        <Link className="link" to="/nodes">
+        <Link className="link" to={viewPath('nodes')}>
           Add a node
         </Link>
       </Empty>

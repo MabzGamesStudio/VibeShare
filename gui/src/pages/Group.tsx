@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import type { GroupView } from '../../../src/shared/clientapi';
 import type { CreatorInfo, GroupSuggestion, GroupSuggestionResponse } from '../../../src/shared/protocol';
 import { CREATOR_KIND_LABELS } from '../../../src/shared/taxonomy';
@@ -212,8 +212,7 @@ function SuggestGroup({ group, nodeId, onSaved }: { group: CreatorInfo; nodeId: 
 }
 
 /** A group page: what a creator page shows, plus its members and their content together. */
-export function GroupPage() {
-  const { id = '' } = useParams();
+export function GroupPage({ id = '' }: { id?: string }) {
   const { state, refresh, toast } = useApp();
   const [view, setView] = useState<GroupView | null>(null);
   const [error, setError] = useState<string | null>(null);

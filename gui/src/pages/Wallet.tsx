@@ -9,7 +9,7 @@ import { FoldableId } from '../components/FoldableId';
 import { CodeBox, Empty, Loading, Spinner, StatusDot } from '../components/ui';
 import { CryptoSafetyNotice } from '../components/CryptoSafetyNotice';
 import { useApp } from '../state';
-import { timeAgo } from '../util';
+import { timeAgo, viewPath } from '../util';
 import { AUTH_LABELS } from './Nodes';
 
 /** How many receipts one page shows. */
@@ -371,9 +371,9 @@ function NodeWallet({ node }: { node: NodeEntry }) {
         <h3>Get credits</h3>
         <p className="small" style={{ marginBottom: 14 }}>
           Credits only work on {node.name}. The operator decides the prices and how to pay. You can also earn them on the{' '}
-          <a className="link" href="/earn">
+          <Link className="link" to={viewPath('earn')}>
             Earn
-          </a>{' '}
+          </Link>{' '}
           page.
         </p>
         {methods.length === 0 ? (
@@ -509,7 +509,7 @@ function SendCredits({ initialTo, initialNodeId }: { initialTo: string; initialN
         <Empty icon={<Coins size={40} />} title="No nodes to send from">
           <p>
             Add one on the{' '}
-            <Link to="/nodes" className="link">
+            <Link to={viewPath('nodes')} className="link">
               Nodes page
             </Link>
             .
@@ -625,7 +625,7 @@ export function WalletPage() {
       ) : !nodes.length ? (
         <Empty icon={<Coins size={40} />} title={tab === 'provider' ? 'No content provider nodes' : 'No algorithm search nodes'}>
           <p>
-            Add one on the <Link to="/nodes" className="link">Nodes page</Link>.
+            Add one on the <Link to={viewPath('nodes')} className="link">Nodes page</Link>.
           </p>
         </Empty>
       ) : (
@@ -636,7 +636,11 @@ export function WalletPage() {
                 key={node.id}
                 className="check-item"
                 style={{ justifyContent: 'space-between', background: node.id === selected?.id ? 'var(--accent-soft)' : undefined }}
-                onClick={() => setParams({ node: node.id })}
+                onClick={() => {
+                  const nextParams = new URLSearchParams(params);
+                  nextParams.set('node', node.id);
+                  setParams(nextParams);
+                }}
               >
                 <span className="row" style={{ gap: 8 }}>
                   <StatusDot online={node.status.online} enabled={node.enabled} />

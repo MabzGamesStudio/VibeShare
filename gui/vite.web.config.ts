@@ -1,7 +1,7 @@
 // The static web client: the GUI with normal routes and the client backend running in
-// the browser (service worker), built into ../distribution/web for any static host
-// (GitHub Pages… — deep links come in through the generated 404.html). Run:
-// npm run build:web (in the repository root).
+// the browser (service worker), built into ../distribution/web for any static host.
+// Routes live in the query string; the generated 404.html is an optional fallback for
+// hosts configured to serve it as an error page. Run: npm run build:web (repository root).
 import { copyFileSync, existsSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { defineConfig, normalizePath, type Plugin } from 'vite';
@@ -36,10 +36,12 @@ function siteFiles(): Plugin {
       const config = resolve(__dirname, '../distribution/config.json');
       if (existsSync(config)) copyFileSync(config, resolve(WEB_OUT, 'config.json'));
       writeFileSync(resolve(WEB_OUT, '.nojekyll'), '');
-      // Deep links (`/watch/<id>`) arrive as unknown paths on a static host, which serves
-      // this page: it finds the folder the client is served from, loads that index.html
-      // with the folder as its base for every relative URL, and keeps the deep link in
-      // the address bar — the app then routes it normally.
+      // Deep links (`/watch/<id>`) arrive as unknown paths on a static host. If the host
+      // is configured to serve this page as its error page, it finds the folder the
+      // client is served from, loads that index.html with the folder as its base for
+      // every relative URL, and keeps the deep link in the address bar — the app then
+      // routes it normally. GitHub project sites do not use this folder-level page for
+      // their 404s (they need 404.html at the repository root).
       writeFileSync(
         resolve(WEB_OUT, '404.html'),
         `<!doctype html>
@@ -88,12 +90,19 @@ function siteFiles(): Plugin {
   };
 }
 
+// The artifact is checked in, and its hashed file names include the "page built" stamp.
+// A normal build stamps the current minute; CI rebuilds with the stamp already in the
+// committed artifact so that the same sources produce byte-for-byte the same files.
+const buildStamp =
+  process.env.VIBESHARE_BUILD_STAMP?.trim() ||
+  new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+
 export default defineConfig({
   plugins: [react(), webModules(), siteFiles()],
   base: './',
   define: {
     __VIBESHARE_WEB__: 'true',
-    __VS_BUILD__: JSON.stringify(new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC'),
+    __VS_BUILD__: JSON.stringify(buildStamp),
   },
   build: {
     outDir: WEB_OUT,

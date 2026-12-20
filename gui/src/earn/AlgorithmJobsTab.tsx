@@ -1,5 +1,6 @@
 import { Clock, FileText, Flame, Sparkles, TrendingUp } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { viewPath } from '../util';
 import { PlatformEarningsTable } from './PlatformEarnings';
 
 /**
@@ -119,7 +120,7 @@ export function AlgorithmJobsTab() {
           </li>
           <li>
             Content with missing data can be uploaded from a file or pulled from a URL in the same modal. Your review status per node is
-            on <Link className="link" to="/earn">Earn → Algorithm nodes</Link>.
+            on <Link className="link" to={viewPath('earn')}>Earn → Algorithm nodes</Link>.
           </li>
         </ul>
       </div>

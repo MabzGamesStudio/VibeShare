@@ -6,6 +6,7 @@ import { Feed } from '../components/Feed';
 import { SubsCarousel } from '../components/SubsCarousel';
 import { Empty } from '../components/ui';
 import { useApp } from '../state';
+import { viewPath } from '../util';
 
 export function SubscriptionsPage() {
   const { state } = useApp();
@@ -24,7 +25,7 @@ export function SubscriptionsPage() {
       {subscriptions.length === 0 ? (
         <Empty icon={<Users size={42} />} title="No subscriptions yet">
           <p>
-            Open any content or creator page and press Subscribe — or <Link to="/subscriptions/all">add subscriptions</Link> from the creators you
+            Open any content or creator page and press Subscribe — or <Link to={viewPath('subscriptions-all')}>add subscriptions</Link> from the creators you
             know.
           </p>
         </Empty>

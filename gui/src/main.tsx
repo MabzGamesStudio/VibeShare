@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
 import { App } from './App';
 import { AppProvider } from './state';
-import { APP_BASE_PATH } from './util';
+import { APP_BASE_PATH, legacyRoute } from './util';
 import './styles.css';
 
 const root = createRoot(document.getElementById('root')!);
@@ -17,12 +17,10 @@ const root = createRoot(document.getElementById('root')!);
  */
 const base = APP_BASE_PATH;
 
-// Links made before the routes moved off the #hash (`…/#/watch/x`) still open.
-const legacy = /^#(\/.*)$/.exec(location.hash);
-if (legacy) {
-  const suffix = legacy[1].replace(/^\//, '');
-  const search = suffix.includes('?') ? '' : location.search;
-  history.replaceState(null, '', `${base === '/' ? '' : base}/${suffix}${search}`);
+// Links made before the routes moved to the query string (`…/#/watch/x`) still open.
+if (/^#\//.test(location.hash)) {
+  const target = legacyRoute(location.pathname, location.search, location.hash);
+  history.replaceState(null, '', `${base === '/' ? '' : base}${target}`);
 }
 
 function render() {
@@ -38,8 +36,8 @@ function render() {
 }
 
 if (__VIBESHARE_WEB__) {
-  // The web client: normal routes (any static host serves it; 404.html catches deep
-  // links), backend in the browser.
+  // The web client: every destination is the same served page with a different query
+  // string, so the static host never has to resolve a route path; backend in the browser.
   root.render(<div className="boot">Starting VibeShare…</div>);
   import('./web/start')
     .then(({ startBackend }) => startBackend())

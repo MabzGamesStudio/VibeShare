@@ -9,9 +9,13 @@ import { RATINGS, topicIdOf, type Rating } from './taxonomy.js';
 import { defaultEncryptionConfig, normalizeEncryptionConfig, validateEncryptionConfig, type EncryptionConfig } from './encryption.js';
 
 /** Where shared links point unless the user (or the web build) configures another hosted client. */
-export const DEFAULT_SHARE_BASE_URL = 'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/web';
+export const DEFAULT_SHARE_BASE_URL = 'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare';
 /** Earlier defaults, moved to the current one when settings are loaded. */
-const OLD_SHARE_BASE_URLS = ['https://mabzgamesstudio.github.io/webpages/vibeshare'];
+const OLD_SHARE_BASE_URLS = [
+  'https://mabzgamesstudio.github.io/webpages/vibeshare',
+  'https://mabzgamesstudio.github.io/webpages/vibeshare/web',
+  'https://mabzgamesstudio.github.io/webpages/pages/vibeshare/web',
+];
 
 /** Topics excluded by default in every customization; the user can take them out. */
 export const DEFAULT_BLOCKED_TOPICS = ['ai-slop', 'rage-bait'];
@@ -385,12 +389,33 @@ export function shareBase(configured: string, clientBase?: string): string {
   return (globalThis as { window?: { location?: { origin?: string } } }).window?.location?.origin ?? '';
 }
 
-/** The link that opens a content id in a hosted web client (normal routes). */
+/**
+ * The link that opens a content id in a hosted web client. The destination travels in
+ * the query string of the folder the client is served from, so a static host answers a
+ * shared link without needing any per-content path. A provider hint (`p`) used to be an
+ * optional choice of source; it is replaced or dropped with the link rather than carried
+ * over to a different content id. Other query parameters on the sharing address stay.
+ */
 export function shareLink(baseUrl: string, contentId: string, providerHint?: string): string {
   // Only a completely empty base (nothing to build on) falls back to the default host.
-  const base = (baseUrl || DEFAULT_SHARE_BASE_URL).replace(/#.*$/, '').replace(/\/index\.html$/, '').replace(/\/+$/, '');
-  const hint = providerHint ? `?p=${encodeURIComponent(providerHint)}` : '';
-  return `${base}/watch/${encodeURIComponent(contentId)}${hint}`;
+  let base: URL;
+  try {
+    base = new URL((baseUrl || DEFAULT_SHARE_BASE_URL).trim());
+  } catch {
+    base = new URL(DEFAULT_SHARE_BASE_URL);
+  }
+  base.hash = '';
+  // Sharing is always relative to the client folder: `/app/index.html#/old` and `/app`
+  // both mean `/app/`, and the root host becomes `/?watch=…`.
+  const path = `${base.pathname.replace(/\/index\.html$/i, '').replace(/\/+$/, '')}/`;
+  const params: [string, string][] = [];
+  base.searchParams.forEach((value, key) => {
+    if (key !== 'watch' && key !== 'p') params.push([key, value]);
+  });
+  params.push(['watch', contentId]);
+  if (providerHint) params.push(['p', providerHint]);
+  const query = params.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
+  return `${base.origin}${path}?${query}`;
 }
 
 /** A short random id for a new page. */

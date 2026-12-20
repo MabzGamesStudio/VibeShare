@@ -17,7 +17,7 @@ import {
 import { legacyRatingOfTopics } from '../../../src/shared/age-rating';
 import { AgeRatingPicker } from './AgeRatingPicker';
 import { useApp } from '../state';
-import { formatBytes, splitList } from '../util';
+import { formatBytes, splitList, viewPath } from '../util';
 import { Chips, Switch, toggle } from './ui';
 
 const MAX_THUMB = 190 * 1024;
@@ -329,7 +329,7 @@ export function NodePicker({
   setSelected: (ids: string[]) => void;
   describe: (node: NodeEntry) => string;
 }) {
-  if (!nodes.length) return <p className="small muted">None enabled. <Link className="link" to="/nodes">Add nodes</Link></p>;
+  if (!nodes.length) return <p className="small muted">None enabled. <Link className="link" to={viewPath('nodes')}>Add nodes</Link></p>;
   return (
     <div className="check-list">
       {nodes.map((node) => (

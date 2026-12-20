@@ -20,7 +20,11 @@ export function EarnPage() {
   const [params, setParams] = useSearchParams();
   const wanted = params.get('tab');
   const tab: EarnTab = EARN_TABS.some(([id]) => id === wanted) ? (wanted as EarnTab) : 'provider-jobs';
-  const setTab = (id: EarnTab) => setParams({ tab: id });
+  const setTab = (id: EarnTab) => {
+    const nextParams = new URLSearchParams(params);
+    nextParams.set('tab', id);
+    setParams(nextParams);
+  };
   // ?card=… names the card to bring into view once the tab renders (the card's element
   // id is its name): the wizard links here to show a published job where it is listed.
   const card = params.get('card');

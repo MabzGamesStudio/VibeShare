@@ -172,12 +172,22 @@ describe('linking to related creators on VibeShare', async () => {
     return { key: signer.id, ts, sig: signData(signer, claimSigningPayload(node.identity.id, 'name:labs', ts)) };
   };
 
-  it('takes a creator id, a link id or a /creator/ page link — never a link to another platform', () => {
+  it('takes a creator id, a link id or a creator page link — never a link to another platform', () => {
     assert.equal(creatorRefOf('name:friend'), 'name:friend');
     assert.equal(creatorRefOf('yt:abcdef'), 'yt:abcdef');
+    // Current query links: `/?creator=<id>`, optionally with other params.
+    assert.equal(creatorRefOf('https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/?creator=name%3Afriend'), 'name:friend');
+    assert.equal(creatorRefOf('https://vibeshare.app/?creator=yt%3Aabcdef&watch=vs1abc'), 'yt:abcdef');
+    assert.equal(creatorRefOf('/?creator=name:friend'), 'name:friend');
+    // Earlier path and hash routes still resolve.
+    assert.equal(creatorRefOf('https://vibeshare.app/creator/name:friend'), 'name:friend');
     assert.equal(creatorRefOf('https://vibeshare.app/#/creator/name:friend'), 'name:friend');
     assert.equal(creatorRefOf('http://127.0.0.1:7700/#/creator/name%3Afriend?x=1'), 'name:friend');
     assert.equal(creatorRefOf('/creator/name:friend'), 'name:friend');
+    // A link with no creator (empty, malformed or another parameter) is refused.
+    assert.equal(creatorRefOf('/?creator='), null);
+    assert.equal(creatorRefOf('/?creator=name%20friend'), null);
+    assert.equal(creatorRefOf('https://vibeshare.app/?watch=vs1abc'), null);
     assert.equal(creatorRefOf('https://youtube.com/@someone'), null);
     assert.equal(creatorRefOf('www.tiktok.com/@someone'), null);
     assert.equal(creatorRefOf(''), null);

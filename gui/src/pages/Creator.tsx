@@ -1,6 +1,6 @@
 import { Coins, ExternalLink, Wand2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { SOURCE_CATALOG } from '../../../src/algorithm/sources';
 import type { CreatorView } from '../../../src/shared/clientapi';
 import type { AccountLinkProposal, AlgorithmInfo, CreatorAccount, CreatorContentSuggestion, CreatorIconSuggestion, CreatorInfo } from '../../../src/shared/protocol';
@@ -568,8 +568,7 @@ function SuggestIcon({ creator, nodeId }: { creator: CreatorInfo; nodeId: string
   );
 }
 
-export function CreatorPage() {
-  const { id = '' } = useParams();
+export function CreatorPage({ id = '' }: { id?: string }) {
   const navigate = useNavigate();
   const { state, refresh, toast } = useApp();
   const [view, setView] = useState<CreatorView | null>(null);

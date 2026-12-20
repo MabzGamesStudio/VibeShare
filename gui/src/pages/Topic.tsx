@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import type { TopicView } from '../../../src/shared/clientapi';
 import type { TopicInfo, TopicSuggestion, TopicSuggestionResponse } from '../../../src/shared/protocol';
 import { api, errorMessage } from '../api';
@@ -122,8 +122,7 @@ function SuggestTopic({ topic, nodeId, onSaved }: { topic: TopicInfo; nodeId: st
  * description and the buttons to suggest a description or a topic icon. A topic is
  * subscribed to exactly like a creator.
  */
-export function TopicPage() {
-  const { id = '' } = useParams();
+export function TopicPage({ id = '' }: { id?: string }) {
   const { state, refresh, toast } = useApp();
   const [view, setView] = useState<TopicView | null>(null);
   const [error, setError] = useState<string | null>(null);

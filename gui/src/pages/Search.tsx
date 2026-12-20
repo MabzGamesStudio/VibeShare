@@ -237,7 +237,10 @@ export function SearchPage() {
     const q = text.trim();
     browseAfterSearch.current = !q;
     setArmed(true);
-    setParams(q ? { q } : {});
+    const nextParams = new URLSearchParams(params);
+    if (q) nextParams.set('q', q);
+    else nextParams.delete('q');
+    setParams(nextParams);
   };
 
   // The creators, groups and topics that match the query — a part of the search, so they

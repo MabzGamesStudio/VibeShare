@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errorMessage, streamUrl } from '../api';
 import { useApp } from '../state';
+import { viewPath } from '../util';
 import { contentUrl, loadHosts, loadUrlJobs, pushHostedContent, recordUrlJobs, saveHosts, saveUrlJobs, type HostConfig, type UrlJobEntry } from './hosting';
 
 /**
@@ -218,7 +219,7 @@ export function UrlJobsCard({ providerId }: { providerId: string }) {
       {hosts.length === 0 ? (
         <p className="small muted">
           No data hosting URLs connected yet — set one up first in{' '}
-          <Link className="link" to="/earn?tab=provider-jobs">
+          <Link className="link" to={viewPath('earn', { tab: 'provider-jobs' })}>
             Earn → Provider jobs
           </Link>
           .
@@ -406,7 +407,7 @@ export function UrlJobsList() {
       {jobs.length === 0 ? (
         <p className="small muted">
           No URL jobs yet — fetch a job's content id and publish it in{' '}
-          <Link className="link" to="/earn?tab=provider-jobs">
+          <Link className="link" to={viewPath('earn', { tab: 'provider-jobs' })}>
             Earn → Provider jobs
           </Link>
           , or find and upload jobs with the URL jobs card above.
