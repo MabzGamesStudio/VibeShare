@@ -372,7 +372,7 @@ export function SearchPage() {
         <div>
           <h1>{query ? `“${query}”` : 'Explore'}</h1>
         </div>
-        <div className="row">
+        <div className="row explore-controls">
           {/* Plain row items — the dropdown and the Filters button line up on one baseline. */}
           <select
             aria-label="Sort results"

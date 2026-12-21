@@ -76,7 +76,7 @@ import {
   type EncoderConfig,
 } from './encoder.js';
 import type { VvshBuildConfig } from '../shared/vvsh-encode.js';
-import { decodeVvshChunk, decodeVvshFrames } from '../shared/vvsh-encode.js';
+import { decodeVvshChunk, decodeVvshFrames, isAudioOnlyVvsh, vvshConfigProblem } from '../shared/vvsh-encode.js';
 import type { VvshConvertQuote, VvshHash } from '../shared/vvsh.js';
 import { parseVvshNode, pathToChunk } from '../shared/vvsh.js';
 import { canonicalJson, fromBase64url } from '../shared/encoding.js';
@@ -616,15 +616,19 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     config: VvshBuildConfig;
   } {
     const defaults = this.config.vvsh.defaults;
+    const config: VvshBuildConfig = {
+      bitrates: body.config?.bitrates?.length ? body.config.bitrates : defaults.bitrates,
+      chunkSeconds: body.config?.chunkSeconds || defaults.chunkSeconds,
+      previewSplits: body.config?.previewSplits ?? defaults.previewSplits,
+      gop: body.config?.gop,
+    };
+    // Reject a mixed video/audio-only configuration before quoting or charging it.
+    const problem = vvshConfigProblem(config);
+    if (problem) throw badRequest(problem);
     return {
       bytes: Math.max(0, Number(body.bytes ?? 0)),
       totalSeconds: Math.max(0, Number(body.totalSeconds ?? 0)),
-      config: {
-        bitrates: body.config?.bitrates?.length ? body.config.bitrates : defaults.bitrates,
-        chunkSeconds: body.config?.chunkSeconds || defaults.chunkSeconds,
-        previewSplits: body.config?.previewSplits ?? defaults.previewSplits,
-        gop: body.config?.gop,
-      },
+      config,
     };
   }
 
@@ -2665,8 +2669,13 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
         job.at = Date.now();
         void (async () => {
           try {
-            if ((await vvshEncoderBackend()) !== 'ffmpeg') {
-              job.warnings.push('FFmpeg with VP9/Opus is unavailable on this provider; conversion used the slower Mediabunny fallback');
+            const audioOnly = isAudioOnlyVvsh(job.input.config);
+            if ((await vvshEncoderBackend(job.input.config)) !== 'ffmpeg') {
+              job.warnings.push(
+                audioOnly
+                  ? 'FFmpeg with Opus is unavailable on this provider; conversion used the slower Mediabunny fallback'
+                  : 'FFmpeg with VP9/Opus is unavailable on this provider; conversion used the slower Mediabunny fallback'
+              );
             }
             const source = Buffer.concat(job.pieces);
             job.pieces.length = 0;

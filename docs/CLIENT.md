@@ -37,9 +37,10 @@ sticky or allowed to scroll away.
 - **Shorts**: one vertical video at a time, filling the screen. Swipe (or scroll,
   or use ↑/↓) to the next or previous one; the short in view plays and the others
   stop. Tap to pause, one tap for sound, like, share or open the details. On a
-  phone the page itself does not scroll — only the shorts list does — and a
-  **Fullscreen** button beside *Customize* hides the top bar and page header so
-  only the content fills the screen; **Exit fullscreen** returns (or press Escape).
+  phone the page itself does not scroll — only the shorts list does. A
+  **Fullscreen** button beside *Customize* works on every screen width and hides the
+  top bar and page header so only the content fills the screen; the icon-only
+  **Exit fullscreen** button returns (or press Escape).
 - **Images**: an endless one-column feed of images (videos in it play as they
   scroll into view).
 - Layouts: grid, list, vertical swipe, one-column feed, masonry wall. Thumbnails
@@ -63,7 +64,8 @@ creator, a group or a topic with the *+* buttons in *Customize*.
 
 ## Explore, search and subscriptions
 
-**Explore** searches with filters. Queries understand `#tag`, `@creator`,
+**Explore** searches with filters. The relevance/sort selector and the **Filters**
+button share one row, including on phones. Queries understand `#tag`, `@creator`,
 `format:music` and `topic:science`. Pasting a content id or a link opens it
 directly. Algorithm nodes also look your query up on other platforms, so creators
 and titles from elsewhere show up too. Every feed/search surface starts with a few
@@ -90,11 +92,27 @@ platform's player. Blocked content and content no algorithm node has reviewed ar
 gated according to your settings.
 
 VVSH streams and ordinary native video files use the same VibeShare player controls
-(seek, play/pause, speed, sound, download, fullscreen). On iPhone and iPad the video
-keeps its native controls and the VibeShare controls sit in a panel below it; on
-desktop the controls overlay the picture and fade out while playing after a pause in
-activity. Scrolling the page, touching or clicking any control, dragging the seek
-bar, or leaving a menu open keeps the VibeShare controls awake.
+(seek, play/pause, speed, sound, quality for VVSH, download, fullscreen). Every
+format uses the same square icon buttons; play and the time stay on the left, and the
+other buttons sit together on the right with the spare row width between the two
+groups. On iPhone and iPad the video keeps its native controls and the VibeShare
+controls sit in a panel below it; on desktop they overlay the picture and fade out
+while playing after a pause in activity. Scrolling the page, touching or clicking any
+control, dragging the seek bar, or leaving a menu open keeps the VibeShare controls
+awake.
+
+Chunked VVSH prefetches ahead in parallel batches (up to 12 chunk walks at once,
+using the Prefetch ahead setting — 60 seconds by default). The window is measured in
+media seconds and scales with playback speed (2× playback fills twice as much
+ahead), is recomputed from the live playhead before every batch, and a seek aborts
+the old batch and rebuilds the window from the new position; changing speed asks
+for the wider or narrower window immediately. With **Default quality → Auto**, playback starts on
+the default (highest) encoding; once the first batch has been measured, the player
+estimates aggregate download speed and, if it cannot carry the current encoding at
+the current playback rate, steps down to the best lower encoding for subsequent
+chunks. An explicit quality choice is never changed. Chunk requests are ordinary
+HTTP over TCP (no UDP/WebTransport path); parallel requests and the normal HTTP
+connection pool are what make the window fast.
 
 Like/dislike and *Suggest* earn credits on nodes that reward them: the suggest
 modal has one tab for **content provider nodes** (missing source links — platform
@@ -129,7 +147,17 @@ Twitch, archive.org, PeerTube, IPFS or any link).
 For a VVSH video, the frame at the midpoint of the video becomes the default
 thumbnail. *Select thumbnail from video* (next to *Paste image from clipboard*)
 opens a frame picker: scrub through the video, step one frame left or right at its
-measured frame rate, then use the shown frame.
+measured frame rate, then use the shown frame. The bright crop box is the thumbnail
+cutout: drag it (or focus it and use the arrow keys) to pan, and use the zoom slider,
+−/+ buttons or Reset crop to scale it. The cutout stays locked to the video frame's
+aspect ratio, is captured from the video's full-resolution pixels at the chosen time,
+and keeps the same 640px-wide/190KB JPEG thumbnail budget.
+
+In the VVSH **Encodings** section, **Audio only (no video)** stores just one Opus
+audio track and no video track, so the .vvsh plays as audio. Its bitrate is
+configurable (6–510 kbps, 128 kbps by default); video encodings are ignored while
+the toggle is on and are kept for turning it off again. A stream cannot mix video
+and audio-only encodings. Preview images still come from the picked video file.
 
 ## Nodes
 
@@ -189,6 +217,19 @@ size, IPFS gateway, theme, the share address, debug logs and tracing
 own nodes, settings, history and client id — public, locked with a username and
 a password, or **hidden**: then it does not appear anywhere, not even that it
 exists, and its data is stored encrypted with its password.
+
+**Import / export profile** (in the same Profiles section) moves a profile to
+another device. The export tab lets you pick the profile and which data groups to
+send (all are selected by default; no video/image media or caches are ever part of
+the export), requires the profile's username/password when it has one, and makes you
+acknowledge that the export is plaintext and includes the private key when Identity
+is selected. It then shows the export as a cycling **dynamic QR**; both the sender
+and receiver can set the number of chunks, and the sender can set the QR width and
+height. The import tab scans those frames with the camera (or shows the decoded
+data), collects out-of-order/duplicate frames, and imports the result as a new
+profile; switch to it from the Profiles list. Frame data is plaintext, so show it
+only to the device you are moving the profile to. A protected profile keeps its
+original username/password for the first switch on the new device.
 
 ## Privacy and safety
 

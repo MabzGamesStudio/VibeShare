@@ -85,6 +85,13 @@ export interface EncoderProbe {
   codecs: { vp9: boolean; opus: boolean };
   /** FFmpeg can run the required CPU VP9/Opus encode; this is also the fallback's precondition. */
   usable: boolean;
+  /**
+   * FFmpeg can run an audio-only VVSH encode (executable + libopus). Video codecs are not
+   * needed: an audio-only conversion has no video track to encode.
+   */
+  audioUsable: boolean;
+  /** What an audio-only conversion will use with this configuration. */
+  audioEffective: EncoderEffective;
   error: string | null;
   gpu: EncoderGpuInfo;
   /** What the next VVSH conversion will really use with this configuration. */
@@ -498,6 +505,8 @@ async function runProbe(settings: EncoderConfig, options: EncoderProbeOptions): 
     version: versionResult.code === 0 ? parseVersion(versionResult.stdout) : null,
     codecs: { vp9: false, opus: false },
     usable: false,
+    audioUsable: false,
+    audioEffective: audioEffectiveEncoder(false, null),
     error: null,
     gpu: {
       available: false,
@@ -514,15 +523,21 @@ async function runProbe(settings: EncoderConfig, options: EncoderProbeOptions): 
     probe.error = failureText(versionResult, executable);
     probe.gpu.reason = `FFmpeg is not usable: ${probe.error}`;
     probe.effective = effectiveEncoder(settings, false, probe.gpu, probe.error);
+    probe.audioEffective = audioEffectiveEncoder(false, probe.error);
     return probe;
   }
   if (encodersResult.code !== 0 || encodersResult.error) {
     probe.error = `Could not list FFmpeg encoders: ${failureText(encodersResult, executable)}`;
     probe.gpu.reason = `FFmpeg is not usable: ${probe.error}`;
     probe.effective = effectiveEncoder(settings, false, probe.gpu, probe.error);
+    probe.audioEffective = audioEffectiveEncoder(false, probe.error);
     return probe;
   }
   probe.codecs = parseCodecs(encodersResult.stdout);
+  // An audio-only stream needs only libopus; it may run on an FFmpeg build that has no
+  // VP9 encoder at all. Video still requires both codecs.
+  probe.audioUsable = probe.codecs.opus;
+  probe.audioEffective = audioEffectiveEncoder(probe.audioUsable, probe.codecs.opus ? null : 'FFmpeg is missing required encoder(s): libopus.');
   const missing = REQUIRED_ENCODERS.filter((name) => (name === 'libvpx-vp9' ? !probe.codecs.vp9 : !probe.codecs.opus));
   if (missing.length) {
     probe.error = `FFmpeg is missing required encoder(s): ${missing.join(', ')}.`;
@@ -567,6 +582,8 @@ export async function probeEncoder(settings: EncoderConfig = currentEncoderConfi
       version: null,
       codecs: { vp9: false, opus: false },
       usable: false,
+      audioUsable: false,
+      audioEffective: audioEffectiveEncoder(false, message),
       error: `The FFmpeg probe failed: ${message}`,
       gpu: { available: false, selected: null, reason: `FFmpeg is not usable: ${message}`, hwaccels: [], devices: [], encoders: [] },
       effective: effectiveEncoder(config, false, { available: false, selected: null, reason: '', hwaccels: [], devices: [], encoders: [] }, message),
@@ -587,6 +604,17 @@ export async function probeEncoder(settings: EncoderConfig = currentEncoderConfi
   } finally {
     if (probeInFlight.get(key) === probing) probeInFlight.delete(key);
   }
+}
+
+/** Effective encoder for an audio-only stream: FFmpeg only needs libopus. */
+function audioEffectiveEncoder(usable: boolean, error: string | null): EncoderEffective {
+  if (usable) return { backend: 'ffmpeg', codec: 'libopus', gpu: false };
+  return {
+    backend: 'mediabunny',
+    codec: null,
+    gpu: false,
+    reason: `FFmpeg with libopus is not usable${error ? ` (${error})` : ''}; using the Mediabunny fallback.`,
+  };
 }
 
 /** The last probe for the current settings, for the synchronous admin status summary. */

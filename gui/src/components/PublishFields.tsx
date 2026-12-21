@@ -19,6 +19,7 @@ import { AgeRatingPicker } from './AgeRatingPicker';
 import { useApp } from '../state';
 import { formatBytes, splitList, viewPath } from '../util';
 import { Chips, Switch, toggle } from './ui';
+import { cropPixels, fullFrameCrop, type CropState } from './videoCrop';
 
 const MAX_THUMB = 190 * 1024;
 
@@ -30,14 +31,18 @@ function canvasToDataUrl(canvas: HTMLCanvasElement): string {
   return canvas.toDataURL('image/jpeg', 0.3);
 }
 
-/** Draws a source at up to 640px wide and encodes it as a thumbnail JPEG. */
-export function drawScaled(source: CanvasImageSource, width: number, height: number): string {
+function drawScaledRegion(source: CanvasImageSource, sx: number, sy: number, width: number, height: number): string {
   const scale = Math.min(1, 640 / width);
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(width * scale);
-  canvas.height = Math.round(height * scale);
-  canvas.getContext('2d')!.drawImage(source, 0, 0, canvas.width, canvas.height);
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
+  canvas.getContext('2d')!.drawImage(source, sx, sy, width, height, 0, 0, canvas.width, canvas.height);
   return canvasToDataUrl(canvas);
+}
+
+/** Draws a source at up to 640px wide and encodes it as a thumbnail JPEG. */
+export function drawScaled(source: CanvasImageSource, width: number, height: number): string {
+  return drawScaledRegion(source, 0, 0, width, height);
 }
 
 export async function imageThumbnail(file: File): Promise<string | undefined> {
@@ -78,19 +83,47 @@ export function seekVideo(video: HTMLVideoElement, seconds: number, timeoutMs = 
   });
 }
 
+async function captureVideoRegion(
+  video: HTMLVideoElement,
+  seconds: number,
+  crop: CropState | undefined
+): Promise<string | undefined> {
+  try {
+    await seekVideo(video, seconds);
+    const width = video.videoWidth;
+    const height = video.videoHeight;
+    if (!(width > 0) || !(height > 0)) return undefined;
+    const region = cropPixels(crop ?? fullFrameCrop(), width, height);
+    if (!region) return undefined;
+    // Draw the source region itself (not the on-screen preview), so a tighter crop
+    // uses the video's full-resolution pixels up to the 640px thumbnail width.
+    return drawScaledRegion(video, region.x, region.y, region.width, region.height);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Seeks a video to a time and captures the displayed frame within the same thumbnail
  * budget as imageThumbnail. Returns undefined instead of throwing so callers can keep
  * the form usable when a browser cannot show or draw that frame.
  */
 export async function videoFrameThumbnail(video: HTMLVideoElement, seconds: number): Promise<string | undefined> {
-  try {
-    await seekVideo(video, seconds);
-    if (!(video.videoWidth > 0) || !(video.videoHeight > 0)) return undefined;
-    return drawScaled(video, video.videoWidth, video.videoHeight);
-  } catch {
-    return undefined;
-  }
+  return captureVideoRegion(video, seconds, undefined);
+}
+
+/**
+ * The crop-aware capture used by the frame picker: the cutout keeps the full frame's
+ * aspect ratio and is drawn from the video's own pixels at the chosen time. The canvas
+ * is capped at 640px wide (and never upscaled) and encoded under the same 190KB JPEG
+ * budget as imageThumbnail.
+ */
+export async function videoFrameCropThumbnail(
+  video: HTMLVideoElement,
+  seconds: number,
+  crop: CropState = fullFrameCrop()
+): Promise<string | undefined> {
+  return captureVideoRegion(video, seconds, crop);
 }
 
 /** Reads the duration of audio/video, and grabs a frame of video as the thumbnail. */

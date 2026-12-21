@@ -11,6 +11,7 @@
 // This module is deliberately free of DOM types: the tests compile with the Node
 // tsconfig, which does not include lib.dom. The player casts the selected constructor
 // to its DOM types.
+import { vvshCodecsAreAudioOnly } from '../../../src/shared/vvsh.js';
 /** The availability rule behind the managed path, for logs and error messages. */
 export const VVSH_MANAGED_MEDIA_SOURCE_NOTE =
   'ManagedMediaSource needs Safari/WebKit 17.1+, and WebM media-segment playback through it needs iPhone/iPadOS 17.4+';
@@ -55,10 +56,16 @@ export interface VvshSourceUnavailable {
 
 export type VvshMediaSourceChoice = VvshSourceSelection | VvshSourceUnavailable;
 
-/** The MSE MIME type for a WebM stream, or '' when the metadata declares no codecs. */
+/**
+ * The MSE MIME type for a WebM stream, or '' when the metadata declares no codecs.
+ * Audio-only streams (no video codec in the list, e.g. `opus`) use `audio/webm`, which is
+ * what MediaSource expects for a SourceBuffer that carries only audio. The <video>
+ * element can play it; it just has no picture.
+ */
 export function vvshMseMime(codecs: string | undefined | null): string {
   const value = (codecs ?? '').trim();
-  return value ? `video/webm; codecs="${value}"` : '';
+  if (!value) return '';
+  return `${vvshCodecsAreAudioOnly(value) ? 'audio' : 'video'}/webm; codecs="${value}"`;
 }
 
 function resolve(value: unknown): VvshMediaSourceConstructor | string {

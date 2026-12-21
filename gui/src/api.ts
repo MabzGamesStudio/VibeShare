@@ -182,13 +182,16 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+export async function api<T>(path: string, init: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
   const trace = currentActionTrace();
   const response = await send(path, {
     method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'),
     // The user action's trace id (when one is current) joins this call to its timeline.
     headers: { ...authHeaders(), ...(trace ? { 'x-vs-trace': trace } : {}), 'content-type': 'application/json' },
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    // A seek can abandon an old prefetch batch: passing its signal through lets the
+    // network request be cancelled instead of merely ignored when it arrives.
+    ...(init.signal ? { signal: init.signal } : {}),
   });
   const text = await response.text();
   let parsed: unknown;

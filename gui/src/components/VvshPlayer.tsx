@@ -17,6 +17,7 @@ import { selectVvshMediaSource, VVSH_MANAGED_MEDIA_SOURCE_NOTE, vvshSourceNeedsR
 import { vvshIsIOS, vvshIOSFullscreenAction, vvshMetadataSeek, type VvshIOSFullscreenVideo } from './vvshPlayback';
 import { nativeControlsMayHide } from './nativeVideoPlayback';
 import { createVvshWindowScheduler, type VvshWindowRequest } from './vvshWindow';
+import { chooseLowerVvshQuality } from './vvshQuality';
 
 const VIDEO_EXT = /\.(mp4|m4v|webm|mov|mkv|ogv|avi|wav|mp3|m4a|ogg)$/i;
 const EXT_BY_MIME: Record<string, string> = {
@@ -26,6 +27,7 @@ const EXT_BY_MIME: Record<string, string> = {
   'video/x-matroska': '.mkv',
   'video/ogg': '.ogv',
   'video/x-msvideo': '.avi',
+  'audio/webm': '.webm',
   'audio/mpeg': '.mp3',
   'audio/mp4': '.m4a',
   'audio/wav': '.wav',
@@ -64,12 +66,18 @@ async function fetchChunk(
   file: VvshFile,
   index: number,
   rendition: string,
-  stillCurrent?: () => boolean
+  stillCurrent?: () => boolean,
+  signal?: AbortSignal,
+  /** A seek target starts its own fetch so aborting an old window cannot kill it. */
+  fresh = false
 ): Promise<Uint8Array> {
   const key = `${nodeId}:${file.root}:${index}:${rendition}`;
-  const running = inflight.get(key);
-  if (running) return running;
-  const task = fetchChunkOnce(nodeId, file, index, rendition, stillCurrent);
+  if (!fresh) {
+    const running = inflight.get(key);
+    if (running) return running;
+  }
+  const task = fetchChunkOnce(nodeId, file, index, rendition, stillCurrent, signal);
+  if (fresh) return task;
   inflight.set(key, task);
   void task
     .catch(() => undefined)
@@ -77,7 +85,14 @@ async function fetchChunk(
   return task;
 }
 
-async function fetchChunkOnce(nodeId: string, file: VvshFile, index: number, rendition: string, stillCurrent?: () => boolean): Promise<Uint8Array> {
+async function fetchChunkOnce(
+  nodeId: string,
+  file: VvshFile,
+  index: number,
+  rendition: string,
+  stillCurrent?: () => boolean,
+  signal?: AbortSignal
+): Promise<Uint8Array> {
   const started = performance.now();
   // A branch already verified for a nearby chunk shortens the walk: the answer's path
   // says which branch sits above which chunks (its first hash is at `pathDepth`).
@@ -94,6 +109,7 @@ async function fetchChunkOnce(nodeId: string, file: VvshFile, index: number, ren
   }
   const answer = await api<{ data: string; path: string[]; pathDepth: number }>('/api/vvsh/chunk', {
     body: { nodeId, root: file.root, chunkCount: file.meta.chunkCount, index, rendition, ...(from ? { from } : {}) },
+    ...(signal ? { signal } : {}),
   });
   // A request that finished after its window was invalidated is not part of the new
   // playhead's sequence: do not advance the shared walk hint or print it as if it were
@@ -185,6 +201,14 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   const windowScheduler = useRef<VvshWindowRequest | null>(null);
   /** Bumped by every explicit seek; stale target fetches do not append or report. */
   const seekEpoch = useRef(0);
+  /** The current parallel prefetch batch; aborted on a seek/unmount so old walks stop. */
+  const batchAbort = useRef<AbortController | null>(null);
+  /** Indices of that batch, released from `requested` if its walk is aborted. */
+  const batchIndices = useRef<number[]>([]);
+  /** Assigned once switchTo exists; the prefetch loop can ask for a lower encoding. */
+  const switchToRef = useRef<((id: string, at: number) => Promise<void>) | null>(null);
+  /** Recent prefetch batches' aggregate bytes/elapsed milliseconds (auto quality). */
+  const qualitySamples = useRef<{ bytes: number; ms: number }[]>([]);
   const playingRef = useRef(false);
   const panelRef = useRef<'speed' | 'sound' | 'download' | 'quality' | null>(null);
   const overControlsRef = useRef(false);
@@ -212,6 +236,10 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     initHash: string;
     requested: Set<number>;
     appended: Set<number>;
+    /** Downloaded chunks waiting for their turn in timeline order (parallel prefetch). */
+    fetched: Map<number, { bytes: Uint8Array; note: string }>;
+    /** Next chunk index that may be appended; catches up with already-appended chunks. */
+    nextAppend: number;
     queue: { bytes: Uint8Array; note: string; index?: number }[];
     working: boolean;
     /** The last append was rejected; the queue head is still there for a retry. */
@@ -277,33 +305,82 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     msePump();
   };
 
+  /** Append downloaded chunks strictly in timeline order (a seek sets the cursor). */
+  const mseFlush = (st: NonNullable<typeof mse.current>) => {
+    if (!alive.current || mse.current !== st) return;
+    while (st.appended.has(st.nextAppend)) st.nextAppend++;
+    for (;;) {
+      const ready = st.fetched.get(st.nextAppend);
+      if (!ready) return;
+      st.fetched.delete(st.nextAppend);
+      mseAppend(ready.bytes, ready.note, st.nextAppend);
+      st.nextAppend++;
+    }
+  };
+
   /**
-   * One chunk a moment needs: fetched (verified against the tree) and appended alone.
-   * `stillCurrent` is false after a newer seek (or invalidation): the bytes are dropped
-   * rather than appended behind the new playhead. `priority` is the chunk being sought:
-   * it may join a window fetch that is already in flight for the same chunk, even though
-   * `requested` already holds the index.
+   * Stops the parallel batch from the old playhead. Its rejected chunk walks release the
+   * requests that are no longer buffered, so the new playhead's window can fetch them
+   * immediately instead of waiting for the aborted walkers to reject first.
    */
-  const mseWant = async (index: number, id: string, stillCurrent?: () => boolean, priority = false) => {
+  const abortBatch = () => {
+    batchAbort.current?.abort();
+    batchAbort.current = null;
     const st = mse.current;
-    if (!alive.current || !st) return;
+    if (st) {
+      for (const index of batchIndices.current) {
+        if (!st.fetched.has(index) && !st.appended.has(index) && !st.queue.some((entry) => entry.index === index)) {
+          st.requested.delete(index);
+        }
+      }
+    }
+    batchIndices.current = [];
+  };
+
+  /**
+   * One chunk a moment needs: fetched (verified against the tree) and buffered for its
+   * place in the timeline. `stillCurrent` is false after a newer seek (or invalidation):
+   * the bytes are dropped rather than appended behind the new playhead. `priority` is the
+   * chunk being sought: it may join a window fetch that is already in flight for the same
+   * chunk, even though `requested` already holds the index. Returns the downloaded bytes
+   * (for the aggregate throughput estimate; 0 when nothing new was downloaded).
+   */
+  const mseWant = async (
+    index: number,
+    id: string,
+    stillCurrent?: () => boolean,
+    priority = false,
+    signal?: AbortSignal
+  ): Promise<number> => {
+    const st = mse.current;
+    if (!alive.current || !st) return 0;
     const live = () => alive.current && mse.current === st && (!stillCurrent || stillCurrent());
-    if (!priority) {
-      if (st.requested.has(index)) return;
-    } else if (st.appended.has(index) || st.queue.some((entry) => entry.index === index)) {
-      // Already buffered/queued: the seek target is where it needs to be.
-      return;
+    const settled = () => st.appended.has(index) || st.queue.some((entry) => entry.index === index) || st.fetched.has(index);
+    if (priority) {
+      if (settled()) {
+        mseFlush(st);
+        return 0;
+      }
+    } else if (st.requested.has(index)) {
+      return 0;
     }
     st.requested.add(index); // before the fetch: nobody fetches the same chunk twice
     try {
-      const block = await fetchChunk(nodeId, file, index, id, stillCurrent);
+      // A seek target bypasses the shared in-flight map: the old window may be aborted
+      // at the same moment, and a fresh target fetch must survive that abort.
+      const block = await fetchChunk(nodeId, file, index, id, stillCurrent, signal, priority);
       if (!live()) {
         // A seek moved the playhead while this window was fetching: never append a chunk
-        // behind it. Keep requested if a priority fetch of the same index appended it.
-        if (!st.appended.has(index) && !st.queue.some((entry) => entry.index === index)) st.requested.delete(index);
+        // behind it. Keep requested if another current fetch already buffered the index.
+        // An aborted batch's indices were already released by abortBatch(); a late
+        // resolver must not clear a request the new window has since started for one.
+        if (!signal?.aborted && !settled()) st.requested.delete(index);
         debugLog('chunk', `chunk ${index} dropped — the playhead moved before it arrived`);
-        return;
+        return 0;
       }
+      // Another path (the seek target) may have buffered/appended this same chunk while
+      // this window was joining its in-flight fetch. Never append it twice.
+      if (settled()) return 0;
       // The debug log names every segment that reaches the browser: which chunk, how
       // many bytes, and where it sits on the timeline — that is where a stop shows up.
       let at = '?';
@@ -314,56 +391,106 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         // not a WebM segment (a frames-mode stream plays elsewhere)
       }
       st.requested.add(index);
-      mseAppend(block, `chunk ${index} · ${block.length} bytes · first cluster t=${at}`, index);
+      st.fetched.set(index, { bytes: block, note: `chunk ${index} · ${block.length} bytes · first cluster t=${at}` });
+      mseFlush(st);
+      return block.length;
     } catch (error) {
-      // A failed request is not an appended chunk: the next window may retry it. Do not
-      // erase an index that another still-current fetch already appended/queued.
-      if (!st.appended.has(index) && !st.queue.some((entry) => entry.index === index)) st.requested.delete(index);
+      // A failed request is not a buffered chunk: the next window may retry it. Do not
+      // erase an index that another still-current fetch already buffered/appended, and
+      // let an explicitly aborted batch leave its released indices to the new window.
+      if (!signal?.aborted && !settled()) st.requested.delete(index);
       throw error;
     }
   };
 
-  /** One ordered window drain for one MediaSource: the scheduler never overlaps two,
-      and each chunk is chosen from the playhead's CURRENT position so a seek never lets
-      an old window keep fetching chunks behind it. */
+  /**
+   * One ordered prefetch window for one MediaSource. A batch of chunks is requested in
+   * parallel (up to 12 at once, so the default 60 s / 5 s window starts in one burst) while
+   * mseFlush still appends them in timeline order. Before every batch the window is
+   * recomputed from the live playhead and playback speed, so nothing behind the playhead
+   * is requested and steady playback keeps filling proportionally to the playback rate.
+   * The scheduler never overlaps two window runs.
+   */
   const mseWindowRun = async (st: NonNullable<typeof mse.current>, at: number, id: string, isCurrent: () => boolean) => {
     const live = () => alive.current && mse.current === st && isCurrent();
     if (!live()) return;
     // A managed source tells us when it wants data (startstreaming) and when it has
     // enough (endstreaming); fetching during the quiet stretch would defeat that.
     if (mmsOnly && (!st.ready || !mmsStreaming.current)) return;
-    const ahead = Math.max(meta.chunkSeconds, prefetchSeconds);
+    // 60 s ahead at 1× is 60 s of media, but at 2× the viewer consumes it in 30 s. Scale
+    // the window by playbackRate so the buffer covers the same wall-clock time.
+    const playbackRate = Math.max(0.25, Number(video.current?.playbackRate) || 1);
+    const ahead = Math.max(meta.chunkSeconds, prefetchSeconds * playbackRate);
     let loggedRange = '';
-    // Recompute every iteration rather than freezing an old `missing` list: playback
-    // advances and seeks move the "behind us" boundary. A chunk is only ever requested
-    // when its index is at or ahead of the current playhead; already-requested ones are
-    // skipped, so ahead chunks fill in timeline order.
     while (live()) {
       if (mmsOnly && !mmsStreaming.current) return;
       const v = video.current;
       const playhead = v && Number.isFinite(v.currentTime) ? v.currentTime : at;
       const from = chunkAt(meta, playhead);
       const to = Math.min(meta.chunkCount - 1, chunkAt(meta, playhead + ahead));
-      let next: number | undefined;
+      const missing: number[] = [];
       for (let index = from; index <= to; index++) {
-        if (!st.requested.has(index)) {
-          next = index;
-          break;
-        }
+        if (!st.requested.has(index)) missing.push(index);
       }
       const range = `${from}–${to}`;
       if (range !== loggedRange) {
-        debugLog('fetch', `window chunks ${range} for ${id} (next ${next ?? 'none'})`);
+        // The count is what is left in the window, before this pass launches its batch.
+        debugLog('fetch', `window chunks ${range} for ${id} (${missing.length} missing, up to 12 parallel)`);
         loggedRange = range;
       }
-      if (next === undefined) return;
-      await mseWant(next, id, isCurrent);
+      if (!missing.length) return;
+      // Start a burst of chunk walks. Each chunk walk is itself sequential (a Merkle
+      // path), but 12 at once is what turns the old serial network timeline into a
+      // parallel one; appends remain ordered through st.fetched + mseFlush.
+      const batch = missing.slice(0, 12);
+      const controller = new AbortController();
+      batchAbort.current?.abort();
+      batchAbort.current = controller;
+      batchIndices.current = batch;
+      const startedAt = performance.now();
+      const results = await Promise.allSettled(batch.map((index) => mseWant(index, id, isCurrent, false, controller.signal)));
+      const elapsed = Math.max(1, performance.now() - startedAt);
+      if (batchAbort.current === controller) batchAbort.current = null;
+      // A newer seek may already have installed its own batch while this old allSettled
+      // was unwinding; only clear the indices if they are still ours.
+      if (batchIndices.current === batch) batchIndices.current = [];
+      const bytes = results.reduce((total, result) => total + (result.status === 'fulfilled' ? result.value : 0), 0);
+      if (live() && bytes > 0) {
+        qualitySamples.current.push({ bytes, ms: elapsed });
+        if (qualitySamples.current.length > 4) qualitySamples.current.shift();
+      }
+      const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+      if (failure && live()) throw failure.reason;
       if (!live()) return;
+      // Auto quality: aggregate bytes per second over the recent parallel batches (not a
+      // single chunk's latency) decides whether the next window should step down.
+      if (autoRef.current && qualitySamples.current.length) {
+        const totalBytes = qualitySamples.current.reduce((total, sample) => total + sample.bytes, 0);
+        const totalMs = qualitySamples.current.reduce((total, sample) => total + sample.ms, 0);
+        const bytesPerSecond = totalMs > 0 ? totalBytes / (totalMs / 1000) : 0;
+        const lower = chooseLowerVvshQuality(meta.bitrates, active.current, bytesPerSecond, playbackRate);
+        const switchQuality = switchToRef.current;
+        if (lower && switchQuality) {
+          debugLog(
+            'quality',
+            `auto — ${Math.round(bytesPerSecond / 1024)} KiB/s at ${playbackRate.toFixed(2)}×, ${active.current} → ${lower}`
+          );
+          void switchQuality(lower, video.current?.currentTime ?? at).catch((error) => {
+            // A failed quality change must not become an unhandled rejection; surface it
+            // only if this source is still the one being played.
+            if (alive.current && mse.current === st) setError(errorMessage(error));
+          });
+          return;
+        }
+      }
+      // If the window had more missing chunks than one batch, loop and recompute from
+      // the (possibly advanced) playhead; already-requested chunks are skipped.
     }
   };
 
   /** Request a prefetch window: the scheduler keeps only the newest request and runs
-      it after the active drain, one chunk at a time, in timeline order. */
+      it after the active drain; each window requests its missing chunks in parallel and
+      appends them in timeline order. */
   const mseWindow = async (at: number, id: string) => {
     const st = mse.current;
     const scheduler = windowScheduler.current;
@@ -389,6 +516,8 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       initHash: rendition.initHash ?? '',
       requested: new Set<number>(),
       appended: new Set<number>(),
+      fetched: new Map<number, { bytes: Uint8Array; note: string }>(),
+      nextAppend: chunkAt(meta, at),
       queue: [] as { bytes: Uint8Array; note: string; index?: number }[],
       working: false,
       /** The last append was rejected; the queue head is still there for a retry. */
@@ -396,6 +525,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       ready: false,
     };
     mse.current = st;
+    qualitySamples.current = [];
     // Every window request for this source goes through one ordered scheduler. The old
     // scheduler's in-flight drain sees mse.current !== its source and exits; its pending
     // requests are irrelevant now. On a seek within this source, the newest request
@@ -474,7 +604,9 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       const init = Uint8Array.from(await ensureInit(id));
       if (mse.current !== st) return;
       mseAppend(init, 'init segment');
-      await mseWant(chunkAt(meta, at), id); // the chunk being played goes first, always
+      // The chunk being played goes first, always; it fetches fresh so an aborted old
+      // window cannot take the new source's target down with it.
+      await mseWant(chunkAt(meta, at), id, undefined, true);
       if (mse.current !== st) return;
       st.ready = true;
       // This source has now positioned itself: the explicit seek is resolved. If the viewer
@@ -545,6 +677,12 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     const at = video.current?.currentTime ?? seconds;
     void mseWindow(at, active.current).catch((error) => mseWindowFailed(error, st));
   };
+  // The prefetch window is proportional to playback speed; when that changes, ask for
+  // the window again immediately instead of waiting for the next timeupdate.
+  useEffect(() => {
+    refreshChunkFlow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rate]);
   const [downloadPct, setDownloadPct] = useState<number | null>(null);
   // One open panel at a time (speed / sound / download): it fades away a second after the
   // pointer leaves it and closes when anything outside is clicked.
@@ -592,6 +730,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       alive.current = false;
       playIntent.current = false;
       pendingSeek.current = null;
+      abortBatch();
       window.clearTimeout(stallTimer.current);
       // Dropping the element is not enough: the browser keeps its media loader (and the
       // range requests behind it) running after the node is gone. Taking the source off
@@ -809,6 +948,8 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     [meta]
   );
 
+  switchToRef.current = switchTo;
+
   /** From one moment of the video: fetch what is missing up to it, then play there. */
   const playFrom = useCallback(
     async (at: number, initial = false) => {
@@ -819,6 +960,9 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       // An old stall timer must not switch to the whole-file fallback while the new
       // seek target is still being fetched.
       window.clearTimeout(stallTimer.current);
+      // Cancel any parallel batch from the previous playhead. The target fetch below is
+      // a fresh request, so it cannot be killed by this abort.
+      abortBatch();
       if (native.current) {
         debugLog('seek', `seek to ${at.toFixed(1)}s — range streaming: only the bytes this seek needs are fetched`);
         const v = video.current;
@@ -888,6 +1032,10 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         }
         // The reopen branch above covers a missing source; this keeps the resume on a known one.
         if (!st) return;
+        // The seek target becomes the next append position; chunks still buffered behind
+        // it stay unappended and any already-appended ones are skipped by mseFlush.
+        st.nextAppend = chunkAt(meta, at);
+        mseFlush(st);
         try {
           // The seek target is a priority fetch: if an invalidated old window is already
           // fetching this same chunk, join it instead of treating the index as "requested"
@@ -969,7 +1117,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
               durationSeconds: meta.totalSeconds,
             })
           : exportVvshStream(pieces);
-      const url = URL.createObjectURL(new Blob([Uint8Array.from(whole)], { type: meta.codec === 'vvsh-webm/1' ? 'video/webm' : (meta.sourceMime ?? 'video/mp4') }));
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(whole)], { type: meta.codec === 'vvsh-webm/1' ? (meta.audioOnly ? 'audio/webm' : 'video/webm') : (meta.sourceMime ?? 'video/mp4') }));
       // Position the assembled file at the moment that was reached once its metadata is
       // known; whether it plays is still the viewer's intent (a pause clears that).
       pendingSeek.current = at;
@@ -1071,14 +1219,14 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   // On iPhone/iPad every row button is a square and the whole row stays on one line.
   // The size is a viewport-relative min(): it is 36px on a wide tablet and shrinks
   // proportionally as the screen narrows, with its Lucide icon sized in em.
+  // All player formats use the same square, viewport-relative buttons/icons as the iOS
+  // VibeShare row. Only the placement differs: overlay on desktop, in-flow below on iOS.
   const ctl = 'min(36px, 7vw)';
-  const ctlBtn: CSSProperties = ios
-    ? { ...iconBtn, width: ctl, height: ctl, minWidth: 0, padding: 0, gap: 0, justifyContent: 'center', flex: '0 0 auto', fontSize: ctl }
-    : iconBtn;
-  const ctlIcon = ios ? '0.58em' : 16;
-  const ctlGap = ios ? `calc(${ctl} * 0.22)` : 8;
-  const ctlInnerGap = ios ? `calc(${ctl} * 0.16)` : 6;
-  const panelBottom = ios ? `calc(${ctl} + 8px)` : 34;
+  const ctlBtn: CSSProperties = { ...iconBtn, width: ctl, height: ctl, minWidth: 0, padding: 0, gap: 0, justifyContent: 'center', flex: '0 0 auto', fontSize: ctl };
+  const ctlIcon = '0.58em';
+  const ctlGap = `calc(${ctl} * 0.22)`;
+  const ctlInnerGap = `calc(${ctl} * 0.16)`;
+  const panelBottom = `calc(${ctl} + 8px)`;
   const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3];
   const setSpeed = (value: number) => {
     setRate(value);
@@ -1392,43 +1540,33 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
               onKeyUp={finishScrub}
             />
           </div>
-          <div className="row between" style={{ gap: ctlGap, alignItems: 'center', flexWrap: 'nowrap', width: ios ? '100%' : undefined }}>
-            <button style={ctlBtn} title={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>
-              {playing ? <Pause size={ctlIcon} /> : <Play size={ctlIcon} />}
-            </button>
-            <div
-              className="row"
-              style={{
-                gap: ctlInnerGap,
-                alignItems: 'center',
-                flexWrap: 'nowrap',
-                flex: ios ? '1 1 auto' : undefined,
-                minWidth: ios ? 0 : undefined,
-              }}
-            >
+          <div className="row between" style={{ gap: ctlGap, alignItems: 'center', flexWrap: 'nowrap', width: '100%' }}>
+            {/* Play + time stay together on the left; the rest are right-aligned after the
+                available space. Extra/short width goes between these two groups. */}
+            <div className="row" style={{ gap: ctlInnerGap, alignItems: 'center', flexWrap: 'nowrap', flex: '0 1 auto', minWidth: 0 }}>
+              <button style={ctlBtn} title={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>
+                {playing ? <Pause size={ctlIcon} /> : <Play size={ctlIcon} />}
+              </button>
               <span
                 style={{
                   color: '#fff',
-                  fontSize: ios ? `calc(${ctl} * 0.42)` : 12,
+                  fontSize: 'clamp(10px, 2.8vw, 12px)',
                   fontVariantNumeric: 'tabular-nums',
                   opacity: 0.9,
                   whiteSpace: 'nowrap',
-                  flexShrink: ios ? 1 : undefined,
-                  minWidth: ios ? 0 : undefined,
-                  overflow: ios ? 'hidden' : undefined,
-                  textOverflow: ios ? 'ellipsis' : undefined,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
                 }}
               >
                 {fmt(seconds)} / {fmt(video.current?.duration || meta.totalSeconds)}
               </span>
+            </div>
+            <div className="row" style={{ gap: ctlInnerGap, alignItems: 'center', flexWrap: 'nowrap', flex: '0 0 auto' }}>
               <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('speed')} onMouseLeave={releasePanel}>
                 <button style={ctlBtn} title="Playback speed" onClick={() => setPanel((open) => (open === 'speed' ? null : 'speed'))}>
                   <Gauge size={ctlIcon} />
-                  {!ios && (
-                    <span style={{ fontSize: 11, width: 38, textAlign: 'center', display: 'inline-block', fontVariantNumeric: 'tabular-nums' }}>
-                      {rate}×
-                    </span>
-                  )}
                 </button>
                 {panel === 'speed' && (
                   <div
@@ -1489,67 +1627,51 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
                   </div>
                 )}
               </div>
-              {ios ? (
-                <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('quality')} onMouseLeave={releasePanel}>
-                  <button style={ctlBtn} title="Encoding" onClick={() => setPanel((open) => (open === 'quality' ? null : 'quality'))}>
-                    <Layers size={ctlIcon} />
-                  </button>
-                  {panel === 'quality' && (
-                    <div
-                      style={{
-                        position: 'absolute',
-                        bottom: panelBottom,
-                        right: 0,
-                        background: 'rgba(18,18,18,0.95)',
-                        borderRadius: 8,
-                        padding: 6,
-                        minWidth: 150,
-                        zIndex: 4,
+              <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('quality')} onMouseLeave={releasePanel}>
+                <button style={ctlBtn} title="Encoding" onClick={() => setPanel((open) => (open === 'quality' ? null : 'quality'))}>
+                  <Layers size={ctlIcon} />
+                </button>
+                {panel === 'quality' && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      bottom: panelBottom,
+                      right: 0,
+                      background: 'rgba(18,18,18,0.95)',
+                      borderRadius: 8,
+                      padding: 6,
+                      minWidth: 150,
+                      zIndex: 4,
+                    }}
+                    onMouseEnter={() => keepPanel('quality')}
+                    onMouseLeave={releasePanel}
+                  >
+                    <button
+                      style={{ ...iconBtn, width: '100%', justifyContent: 'space-between', background: 'transparent' }}
+                      onClick={() => {
+                        setPanel(null);
+                        changeRendition('auto');
                       }}
-                      onMouseEnter={() => keepPanel('quality')}
-                      onMouseLeave={releasePanel}
                     >
+                      <span>Auto</span>
+                      {rendition === 'auto' && <span style={{ fontSize: 11, opacity: 0.7 }}>current</span>}
+                    </button>
+                    {meta.bitrates.map((entry) => (
                       <button
+                        key={entry.id}
                         style={{ ...iconBtn, width: '100%', justifyContent: 'space-between', background: 'transparent' }}
                         onClick={() => {
                           setPanel(null);
-                          changeRendition('auto');
+                          changeRendition(entry.id);
                         }}
                       >
-                        <span>Auto</span>
-                        {rendition === 'auto' && <span style={{ fontSize: 11, opacity: 0.7 }}>current</span>}
+                        <span>{entry.label}</span>
+                        {rendition === entry.id && <span style={{ fontSize: 11, opacity: 0.7 }}>current</span>}
                       </button>
-                      {meta.bitrates.map((entry) => (
-                        <button
-                          key={entry.id}
-                          style={{ ...iconBtn, width: '100%', justifyContent: 'space-between', background: 'transparent' }}
-                          onClick={() => {
-                            setPanel(null);
-                            changeRendition(entry.id);
-                          }}
-                        >
-                          <span>{entry.label}</span>
-                          {rendition === entry.id && <span style={{ fontSize: 11, opacity: 0.7 }}>current</span>}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <select
-                  value={rendition}
-                  onChange={(e) => changeRendition(e.target.value)}
-                  title="Encoding"
-                  style={{ ...iconBtn, padding: '4px 5px', appearance: 'auto', maxWidth: 110 }}
-                >
-                  <option value="auto">Auto</option>
-                  {meta.bitrates.map((entry) => (
-                    <option key={entry.id} value={entry.id}>
-                      {entry.label}
-                    </option>
-                  ))}
-                </select>
-              )}
+                    ))}
+                  </div>
+                )}
+              </div>
               <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('download')} onMouseLeave={releasePanel}>
                 <button style={ctlBtn} title="Download" onClick={() => setPanel((open) => (open === 'download' ? null : 'download'))}>
                   <Download size={ctlIcon} />

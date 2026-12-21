@@ -11,6 +11,10 @@ export interface VvshJob {
   rows: { id: string; height: number; width?: number; fit?: 'crop' | 'squish'; fps: number; kbps: number; customFps?: boolean; customHeight?: boolean; customWidth?: boolean }[];
   chunkSeconds: number;
   previewSplits: number;
+  /** Audio-only publish: one Opus track, no video; `rows` are still the video choices. */
+  audioOnly?: boolean;
+  /** Opus bitrate (kbps) of an audio-only job. */
+  audioKbps?: number;
   sourceMime: string;
   status: 'working' | 'done' | 'error';
   stage: string;

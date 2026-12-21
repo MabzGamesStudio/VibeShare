@@ -3,6 +3,7 @@
 // routes in a service worker. Browser-safe.
 import { API_VERSION } from '../shared/api-version.js';
 import type { CommentPostRequest, ExternalPublishRequest, NodeEntry, PublishRequest, Settings } from '../shared/clientapi.js';
+import type { ProfileExportField } from '../shared/profile-export.js';
 import { MiB, type Manifest, type ManifestMeta } from '../shared/content.js';
 import { isDevBuild } from '../shared/node/devbuild.js';
 import { base64url, fromBase64url } from '../shared/encoding.js';
@@ -730,11 +731,20 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
   // Profiles (each keeps its own nodes, settings, history and client id)
   on('GET', '/api/profiles', () => ({ profiles: core.profileSummaries(), active: core.store.data.data.activeProfile }));
   on('POST', '/api/profiles', async (request) => ({ profiles: await core.createProfile(await request.json()) }));
+  // Import before the parameter routes so `/api/profiles/import` is never read as an id.
+  on('POST', '/api/profiles/import', async (request) => {
+    const body = await request.json<{ envelope?: unknown }>();
+    return core.importProfile(body.envelope);
+  });
   // Opens a hidden profile: the only way to one is its username and password.
   on('POST', '/api/profiles/unlock', async (request) => core.unlockHidden(await request.json()));
   on('PATCH', '/api/profiles/:id', async (request) => ({ profiles: await core.updateProfile({ ...(await request.json()), id: request.params.id }) }));
   on('DELETE', '/api/profiles/:id', async (request) => ({ profiles: await core.deleteProfile(request.params.id, await request.json()) }));
   on('POST', '/api/profiles/:id/switch', async (request) => core.switchProfile({ ...(await request.json()), id: request.params.id }));
+  on('POST', '/api/profiles/:id/export', async (request) => {
+    const body = await request.json<{ fields?: ProfileExportField[]; username?: string; password?: string }>();
+    return { envelope: await core.exportProfile(request.params.id, body) };
+  });
   on('GET', '/api/identity/export', () => ({
     seed: formatSeed(core.store.identity.seed, core.store.identity.algorithm),
     id: core.store.identity.id,

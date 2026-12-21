@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { log } from '../shared/node/log.js';
 import type { TraceStore } from '../shared/node/tracing-node.js';
-import { vvshPlan, type VvshBuildConfig } from '../shared/vvsh-encode.js';
+import { isAudioOnlyVvsh, validateVvshConfig, vvshPlan, type VvshBuildConfig } from '../shared/vvsh-encode.js';
+import { countClusterFrames, splitWebm } from '../shared/webm.js';
 import {
   currentEncoderConfig,
   hardwareInputArgs,
@@ -76,6 +77,11 @@ export function ffmpegAvailable(traces?: TraceStore): Promise<boolean> {
   // The probe itself is cached (and invalidated when the configured executable/mode
   // changes), so this no longer memoizes a result that could outlive a config save.
   return probeEncoder(currentEncoderConfig(), { traces }).then((probe) => probe.usable, () => false);
+}
+
+/** True when FFmpeg can encode an audio-only VVSH stream (executable + libopus). */
+export function ffmpegAudioAvailable(traces?: TraceStore): Promise<boolean> {
+  return probeEncoder(currentEncoderConfig(), { traces }).then((probe) => probe.audioUsable, () => false);
 }
 
 // ---------------------------------------------------------------------------
@@ -147,8 +153,48 @@ function renditionArgs(
   rendition: VvshBuildConfig['bitrates'][number],
   totalSeconds: number,
   hardware: HardwareSelection | undefined,
-  outputPattern: string
+  outputPattern: string,
+  audioOnly = false
 ): string[] {
+  if (audioOnly) {
+    // Audio only: drop every video stream explicitly, encode the first audio track with
+    // libopus at the row's bitrate, and cut the same chunk slots as the video path.
+    const audioKbps = Math.max(1, Math.round(Number(rendition.kbps)));
+    return [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-nostats',
+      '-progress',
+      'pipe:1',
+      '-fflags',
+      '+genpts',
+      '-i',
+      'pipe:0',
+      '-vn',
+      '-map',
+      '0:a:0',
+      '-t',
+      String(totalSeconds),
+      '-c:a',
+      'libopus',
+      '-b:a',
+      `${audioKbps}k`,
+      '-af',
+      'aresample=async=1:first_pts=0',
+      '-f',
+      'segment',
+      '-segment_time',
+      String(config.chunkSeconds),
+      '-segment_format',
+      'webm',
+      '-segment_start_number',
+      '0',
+      '-reset_timestamps',
+      '1',
+      outputPattern,
+    ];
+  }
   const height = Math.max(0, Math.min(4320, Math.round(Number(rendition.height ?? 0))));
   const width = Math.max(0, Math.min(7680, Math.round(Number(rendition.width ?? 0))));
   const fps = Math.max(1, Math.min(240, Number(rendition.fps ?? 30)));
@@ -249,13 +295,14 @@ async function encodeRenditions(
   chunkCount: number,
   onProgress: ((rendition: number, chunk: number, fraction: number) => void) | undefined,
   traces: TraceStore | undefined,
-  hardware: HardwareSelection | undefined
+  hardware: HardwareSelection | undefined,
+  audioOnly = false
 ): Promise<Record<string, Uint8Array[]>> {
   const output: Record<string, Uint8Array[]> = {};
   for (const [renditionIndex, rendition] of config.bitrates.entries()) {
     const dir = await mkdtemp(join(tmpdir(), 'vibeshare-ffmpeg-'));
     try {
-      const args = renditionArgs(config, rendition, totalSeconds, hardware, join(dir, 'chunk-%06d.webm'));
+      const args = renditionArgs(config, rendition, totalSeconds, hardware, join(dir, 'chunk-%06d.webm'), audioOnly);
       // FFmpeg reports encoded media time while it works. Map it onto the same
       // (rendition, chunk, fraction) units the Mediabunny fallback uses, so clients
       // see progress while the encoder is running rather than only at rendition end.
@@ -284,6 +331,27 @@ async function encodeRenditions(
       };
       await processOutput(executable, args, source, traces, onStdout);
       const names = (await readdir(dir)).filter((name) => /^chunk-\d+\.webm$/.test(name)).sort();
+      if (audioOnly) {
+        // The audio segment muxer writes one extra, frame-less segment when the audio
+        // ends exactly on a chunk boundary (a 6 s file in 3 s chunks gives two real
+        // pieces plus an init-only third file). Drop trailing empty pieces only; real
+        // audio chunks are never discarded, and a short/absent tail still fails the
+        // count check below instead of publishing a partial stream.
+        while (names.length > chunkCount) {
+          const last = names[names.length - 1];
+          let frames = 0;
+          try {
+            for (const cluster of splitWebm(await readFile(join(dir, last))).clusters) {
+              const counted = countClusterFrames(cluster);
+              frames += counted.key + counted.delta;
+            }
+          } catch {
+            frames = 1; // not a readable WebM piece: never treat it as empty
+          }
+          if (frames) break;
+          names.pop();
+        }
+      }
       if (names.length !== chunkCount) {
         throw new Error(`FFmpeg produced ${names.length} chunks for ${rendition.label || rendition.id}; expected ${chunkCount}`);
       }
@@ -299,11 +367,15 @@ async function encodeRenditions(
       output[rendition.id] = chunks;
     } catch (error) {
       // This catch exists to report the failing rendition — trace the same detail.
+      let message = error instanceof Error ? error.message : String(error);
+      if (audioOnly && /matches no streams|does not contain any stream/i.test(message)) {
+        message = 'The source has no audio track to make an audio-only .vvsh stream.';
+      }
       traces?.trace('error', 'provider.ffmpeg', 'rendition failed', {
-        error: (error as Error).message,
+        error: message,
         data: { rendition: rendition.id },
       });
-      throw new Error(`Could not encode ${rendition.label || rendition.id} with FFmpeg: ${error instanceof Error ? error.message : String(error)}`);
+      throw new Error(`Could not encode ${rendition.label || rendition.id} with FFmpeg: ${message}`);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -320,8 +392,13 @@ export async function transcodeVvshFfmpeg(
   traces?: TraceStore
 ): Promise<Record<string, Uint8Array[]>> {
   if (!source.length) throw new Error('The uploaded video is empty');
+  validateVvshConfig(config);
+  const audioOnly = isAudioOnlyVvsh(config);
   const probe = await probeEncoder(currentEncoderConfig(), { traces });
-  if (!probe.usable) throw new Error('FFmpeg with libvpx-vp9 and libopus is not available');
+  // Audio-only needs libopus only; the video path still requires libvpx-vp9 + libopus.
+  if (audioOnly ? !probe.audioUsable : !probe.usable) {
+    throw new Error(audioOnly ? 'FFmpeg with libopus is not available' : 'FFmpeg with libvpx-vp9 and libopus is not available');
+  }
   const { chunkCount } = vvshPlan(totalSeconds, config);
   const executable = probe.executable.path;
   // Reported progress must not move backwards. A hardware attempt that fails halfway
@@ -336,10 +413,10 @@ export async function transcodeVvshFfmpeg(
         onProgress(rendition, chunk, fraction);
       }
     : undefined;
-  const hardware = hardwareFor(probe);
+  const hardware = audioOnly ? undefined : hardwareFor(probe);
   if (hardware) {
     try {
-      return await encodeRenditions(executable, source, config, totalSeconds, chunkCount, report, traces, hardware);
+      return await encodeRenditions(executable, source, config, totalSeconds, chunkCount, report, traces, hardware, audioOnly);
     } catch (error) {
       // A hardware encoder can pass its probe and still reject a particular input or
       // fail to cut chunks on keyframes. Never fail the conversion for that: retry the
@@ -352,5 +429,5 @@ export async function transcodeVvshFfmpeg(
       });
     }
   }
-  return encodeRenditions(executable, source, config, totalSeconds, chunkCount, report, traces, undefined);
+  return encodeRenditions(executable, source, config, totalSeconds, chunkCount, report, traces, undefined, audioOnly);
 }

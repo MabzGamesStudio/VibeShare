@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { admin, startProvider, tempDir } from '../helpers.js';
@@ -59,20 +59,23 @@ function missingRun(): RunCommand {
 }
 
 /** Writes a tiny executable FFmpeg stand-in (POSIX only) that emits real -progress blocks. */
-function fakeFfmpeg(dir: string, options: { hardware?: string; failGpuTranscode?: boolean; gpuMarker?: string } = {}): string {
+function fakeFfmpeg(dir: string, options: { hardware?: string; failGpuTranscode?: boolean; gpuMarker?: string; logArgs?: string; opusOnly?: boolean } = {}): string {
   const file = join(dir, 'fake-ffmpeg.mjs');
   const script = `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 const has = (flag) => args.includes(flag);
 const value = (flag) => { const at = args.indexOf(flag); return at >= 0 ? args[at + 1] : undefined; };
 const HARDWARE = ${JSON.stringify(options.hardware ?? '')};
 const FAIL_GPU = ${options.failGpuTranscode ? 'true' : 'false'};
 const MARKER = ${JSON.stringify(options.gpuMarker ?? '')};
+const LOG = ${JSON.stringify(options.logArgs ?? '')};
+const OPUS_ONLY = ${options.opusOnly ? 'true' : 'false'};
 function main() {
+  if (LOG) appendFileSync(LOG, JSON.stringify(args) + '\\n');
   if (has('-version')) { process.stdout.write('ffmpeg version fake-7.1 Copyright (c) fake\\n'); return 0; }
   if (has('-encoders')) {
-    process.stdout.write('Encoders:\\n V....D libvpx-vp9           libvpx VP9 (codec vp9)\\n A....D libopus              libopus Opus (codec opus)\\n');
+    process.stdout.write('Encoders:\\n' + (OPUS_ONLY ? '' : ' V....D libvpx-vp9           libvpx VP9 (codec vp9)\\n') + ' A....D libopus              libopus Opus (codec opus)\\n');
     if (HARDWARE) process.stdout.write(' V....D ' + HARDWARE + '           Fake hardware VP9 (codec vp9)\\n');
     return 0;
   }
@@ -366,6 +369,46 @@ describe('FFmpeg progress', () => {
       const units = calls.map(([rendition, chunk, fraction]) => rendition * 2 + chunk + fraction);
       assert.deepEqual(units, [...units].sort((a, b) => a - b), 'a fallback retry never rewinds the reported progress');
       assert.ok(units[0] > 0, 'progress from the aborted hardware attempt was reported before the CPU retry');
+    } finally {
+      setEncoderSettingsSource(undefined);
+      clearEncoderProbeCache();
+      cleanup();
+    }
+  });
+
+  it('encodes audio-only with libopus only, no video codec or filters', { skip: process.platform === 'win32' }, async () => {
+    const { dir, cleanup } = tempDir();
+    try {
+      const log = join(dir, 'ffmpeg-args.log');
+      const script = fakeFfmpeg(dir, { logArgs: log, opusOnly: true });
+      setEncoderSettingsSource(() => ({ ffmpegPath: script, mode: 'cpu' }));
+      clearEncoderProbeCache();
+      const probe = await probeEncoder(currentEncoderConfig(), { force: true });
+      assert.equal(probe.usable, false, 'the video path still requires libvpx-vp9');
+      assert.equal(probe.audioUsable, true, 'an audio-only stream only needs libopus');
+      assert.deepEqual(probe.audioEffective, { backend: 'ffmpeg', codec: 'libopus', gpu: false });
+      assert.equal(probe.effective.backend, 'mediabunny');
+
+      const calls: [number, number, number][] = [];
+      const output = await transcodeVvshFfmpeg(
+        new Uint8Array([1, 2, 3, 4]),
+        { chunkSeconds: 3, previewSplits: 0, bitrates: [{ id: 'audio', label: 'Audio', kbps: 96, audioOnly: true }] },
+        6,
+        (rendition, chunk, fraction) => calls.push([rendition, chunk, fraction])
+      );
+      assert.equal(output.audio?.length, 2);
+      assert.deepEqual(calls.at(-1), [0, 1, 1]);
+      const invocations = readFileSync(log, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as string[]);
+      const encode = invocations.find((args) => args.includes('segment'));
+      assert.ok(encode, 'an encode was actually invoked');
+      assert.ok(encode.includes('-vn'), 'video output is disabled');
+      assert.equal(encode[encode.indexOf('-map') + 1], '0:a:0', 'only the first audio track is mapped');
+      assert.equal(encode[encode.indexOf('-c:a') + 1], 'libopus');
+      assert.equal(encode[encode.indexOf('-b:a') + 1], '96k', 'the configured Opus bitrate is used');
+      assert.ok(!encode.includes('-c:v') && !encode.includes('-vf') && !encode.includes('libvpx-vp9'), 'no video codec/filter is passed');
     } finally {
       setEncoderSettingsSource(undefined);
       clearEncoderProbeCache();

@@ -2,7 +2,7 @@
 // no-executable fallback. Browsers use MediaRecorder when no local FFmpeg is configured.
 import { log } from '../shared/node/log.js';
 import type { TraceStore } from '../shared/node/tracing-node.js';
-import type { VvshBuildConfig } from '../shared/vvsh-encode.js';
+import { isAudioOnlyVvsh, type VvshBuildConfig } from '../shared/vvsh-encode.js';
 import { transcodeVvshChunks } from '../shared/vvsh-transcode.js';
 import { currentEncoderConfig, probeEncoder } from './encoder.js';
 import { transcodeVvshFfmpeg } from './ffmpeg.js';
@@ -34,11 +34,12 @@ async function registerMediabunnyServer(): Promise<void> {
   }
 }
 
-export { ffmpegAvailable } from './ffmpeg.js';
+export { ffmpegAudioAvailable, ffmpegAvailable } from './ffmpeg.js';
 
-/** Which implementation this Node-side converter will actually use. */
-export async function vvshEncoderBackend(): Promise<'ffmpeg' | 'mediabunny'> {
-  return (await probeEncoder(currentEncoderConfig(), { traces })).effective.backend;
+/** Which implementation this Node-side converter will actually use for this config. */
+export async function vvshEncoderBackend(config?: VvshBuildConfig): Promise<'ffmpeg' | 'mediabunny'> {
+  const probe = await probeEncoder(currentEncoderConfig(), { traces });
+  return config && isAudioOnlyVvsh(config) ? probe.audioEffective.backend : probe.effective.backend;
 }
 
 export async function transcodeVvshWebm(
@@ -55,14 +56,20 @@ export async function transcodeVvshWebm(
   try {
     let webm: Record<string, Uint8Array[]>;
     let encoder: 'ffmpeg' | 'mediabunny';
+    const audioOnly = isAudioOnlyVvsh(config);
     const plan = await probeEncoder(currentEncoderConfig(), { traces });
-    if (plan.effective.backend === 'ffmpeg') {
+    const backend = audioOnly ? plan.audioEffective.backend : plan.effective.backend;
+    if (backend === 'ffmpeg') {
       encoder = 'ffmpeg';
       webm = await transcodeVvshFfmpeg(source, config, totalSeconds, onProgress, traces);
     } else {
       encoder = 'mediabunny';
       if (!warned) {
-        log.warn('FFmpeg with libvpx-vp9/libopus is unavailable; using the slower Mediabunny fallback encoder');
+        log.warn(
+          audioOnly
+            ? 'FFmpeg with libopus is unavailable; using the slower Mediabunny fallback encoder for audio-only'
+            : 'FFmpeg with libvpx-vp9/libopus is unavailable; using the slower Mediabunny fallback encoder'
+        );
         warned = true;
       }
       await registerMediabunnyServer();

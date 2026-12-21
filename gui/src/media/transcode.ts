@@ -36,9 +36,16 @@ export interface EncodeRow {
   kbps: number;
   /** How a width×height of another shape than the video treats it. */
   fit: 'crop' | 'squish';
+  /** Audio only: no video track; `kbps` is the Opus audio bitrate. */
+  audioOnly?: boolean;
   customFps?: boolean;
   customHeight?: boolean;
   customWidth?: boolean;
+}
+
+/** The synthetic row an audio-only stream encodes: one Opus track, no video. */
+export function audioEncodeRow(kbps: number): EncodeRow {
+  return { id: 'audio', height: 0, width: 0, fit: 'crop', fps: 30, kbps, audioOnly: true };
 }
 
 /** What a fixed width×height does to a video of another shape. */
@@ -111,7 +118,8 @@ export function defaultKbps(height: number, fps: number): number {
 }
 
 export function estimateBytes(row: EncodeRow, seconds: number, audioKbps = 128): number {
-  return Math.round(((row.kbps + audioKbps) * 1000 * Math.max(0, seconds)) / 8);
+  // An audio-only row's kbps already is the audio bitrate (there is no video bitrate).
+  return Math.round((((row.audioOnly ? 0 : row.kbps) + (row.audioOnly ? row.kbps : audioKbps)) * 1000 * Math.max(0, seconds)) / 8);
 }
 
 export function packSegments(chunks: Uint8Array[]): Uint8Array {

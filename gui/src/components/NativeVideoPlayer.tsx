@@ -76,16 +76,14 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
   panelRef.current = panel;
   secondsRef.current = seconds;
   const audible = !muted && volume > 0;
-  // iPhone/iPad: one row, every button square and scaling down with the viewport. The
-  // icon is sized in em against the button's font size so it shrinks with the button.
+  // The same square, viewport-relative buttons/icons as the VVSH player on every format.
+  // The icon is sized in em against the button's font size so it shrinks with the button.
   const ctl = 'min(36px, 7vw)';
-  const ctlBtn: CSSProperties = ios
-    ? { ...iconButton, width: ctl, height: ctl, minWidth: 0, padding: 0, gap: 0, justifyContent: 'center', flex: '0 0 auto', fontSize: ctl }
-    : iconButton;
-  const ctlIcon = ios ? '0.58em' : 16;
-  const ctlGap = ios ? `calc(${ctl} * 0.22)` : 8;
-  const ctlInnerGap = ios ? `calc(${ctl} * 0.16)` : 6;
-  const panelBottom = ios ? `calc(${ctl} + 8px)` : 34;
+  const ctlBtn: CSSProperties = { ...iconButton, width: ctl, height: ctl, minWidth: 0, padding: 0, gap: 0, justifyContent: 'center', flex: '0 0 auto', fontSize: ctl };
+  const ctlIcon = '0.58em';
+  const ctlGap = `calc(${ctl} * 0.22)`;
+  const ctlInnerGap = `calc(${ctl} * 0.16)`;
+  const panelBottom = `calc(${ctl} + 8px)`;
 
   /** The page's existing mediaRef and the player's own ref both point at this video. */
   const setVideo = useCallback(
@@ -456,35 +454,28 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
           onBlur={finishScrub}
         />
       </div>
-      <div className="row between" style={{ gap: ctlGap, alignItems: 'center', flexWrap: 'nowrap', width: ios ? '100%' : undefined }}>
-        <button type="button" style={ctlBtn} title={playing ? 'Pause' : 'Play'} aria-label={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>
-          {playing ? <Pause size={ctlIcon} /> : <Play size={ctlIcon} />}
-        </button>
-        <div
-          className="row"
-          style={{
-            gap: ctlInnerGap,
-            alignItems: 'center',
-            flexWrap: 'nowrap',
-            flex: ios ? '1 1 auto' : undefined,
-            minWidth: ios ? 0 : undefined,
-          }}
-        >
+      <div className="row between" style={{ gap: ctlGap, alignItems: 'center', flexWrap: 'nowrap', width: '100%' }}>
+        <div className="row" style={{ gap: ctlInnerGap, alignItems: 'center', flexWrap: 'nowrap', flex: '0 1 auto', minWidth: 0 }}>
+          <button type="button" style={ctlBtn} title={playing ? 'Pause' : 'Play'} aria-label={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>
+            {playing ? <Pause size={ctlIcon} /> : <Play size={ctlIcon} />}
+          </button>
           <span
             style={{
               color: '#fff',
-              fontSize: ios ? `calc(${ctl} * 0.42)` : 12,
+              fontSize: 'clamp(10px, 2.8vw, 12px)',
               fontVariantNumeric: 'tabular-nums',
               opacity: 0.9,
               whiteSpace: 'nowrap',
-              flexShrink: ios ? 1 : undefined,
-              minWidth: ios ? 0 : undefined,
-              overflow: ios ? 'hidden' : undefined,
-              textOverflow: ios ? 'ellipsis' : undefined,
+              flexShrink: 1,
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
             }}
           >
             {formatPlayerTime(seconds)} / {formatPlayerTime(duration)}
           </span>
+        </div>
+        <div className="row" style={{ gap: ctlInnerGap, alignItems: 'center', flexWrap: 'nowrap', flex: '0 0 auto' }}>
           <div style={{ position: 'relative' }} onMouseEnter={holdPanel} onMouseLeave={releasePanel}>
             <button
               type="button"
@@ -494,11 +485,6 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
               onClick={() => togglePanel('speed')}
             >
               <Gauge size={ctlIcon} />
-              {!ios && (
-                <span style={{ fontSize: 11, width: 38, textAlign: 'center', display: 'inline-block', fontVariantNumeric: 'tabular-nums' }}>
-                  {rate}×
-                </span>
-              )}
             </button>
             {panel === 'speed' && (
               <div

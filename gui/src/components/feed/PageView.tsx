@@ -50,8 +50,8 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
   // a kept list (a refresh is never answered from memory).
   const [refresh, setRefresh] = useState(0);
   const [editing, setEditing] = useState(false);
-  // On a phone the shorts page can take over the whole screen (no top bar, page header or
-  // outer scroll); body.shorts-fullscreen carries the styling and is always cleaned up.
+  // The shorts page can take over the whole screen at any width (no top bar, page header
+  // or outer scroll); body.shorts-fullscreen carries the styling and is always cleaned up.
   const [shortsFull, setShortsFull] = useState(false);
   const newMix = () => {
     setSeed(Math.random().toString(36).slice(2));
@@ -113,21 +113,19 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
     measure();
     window.addEventListener('resize', measure);
     return () => window.removeEventListener('resize', measure);
-    // Fullscreen hides the site bar, so measure again when it is entered or left (a
-    // phone-to-desktop resize during fullscreen must not keep a stale 0px offset).
+    // Fullscreen hides the site bar, so measure again when it is entered or left.
   }, [shortsFull]);
 
-  // The page must be a shorts page on a phone to go fullscreen. Entering adds a body
-  // class that hides the site bar, sidebar and page header and fixes the page over the
-  // viewport; every way out (button, Escape, resizing to desktop, leaving the page or
-  // changing its layout) removes it again.
+  // The page must be a shorts page to go fullscreen. Entering adds a body class that
+  // hides the site bar, sidebar and page header and fixes the page over the viewport;
+  // every way out (button, Escape, leaving the page or changing its layout) removes it.
   const isShorts = page.layout === 'shorts';
   const exitShortsFullscreen = () => {
     document.body.classList.remove('shorts-fullscreen');
     setShortsFull(false);
   };
   const enterShortsFullscreen = () => {
-    if (!isShorts || !window.matchMedia('(max-width: 820px)').matches) return;
+    if (!isShorts) return;
     document.body.classList.add('shorts-fullscreen');
     setShortsFull(true);
   };
@@ -155,18 +153,13 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
   }, [shortsFull, isShorts, algorithms.length, state, settings]);
   useEffect(() => {
     if (!shortsFull) return;
-    const onResize = () => {
-      if (!window.matchMedia('(max-width: 820px)').matches) exitShortsFullscreen();
-    };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
       exitShortsFullscreen();
     };
-    window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKey);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -265,7 +258,7 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
         />
         {shortsFull && (
           <button type="button" className="shorts-fullscreen-exit" onClick={exitShortsFullscreen} title="Exit fullscreen" aria-label="Exit fullscreen">
-            <Minimize2 size={16} /> Exit fullscreen
+            <Minimize2 size={18} />
           </button>
         )}
         {editor}

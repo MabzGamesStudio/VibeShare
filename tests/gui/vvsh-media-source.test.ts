@@ -9,6 +9,7 @@ import {
 } from '../../gui/src/components/vvshMediaSource.js';
 
 const MIME = 'video/webm; codecs="vp9,opus"';
+const AUDIO_MIME = 'audio/webm; codecs="opus"';
 
 interface FakeSource extends VvshMediaSourceConstructor {
   calls: string[];
@@ -35,6 +36,35 @@ describe('VVSH MediaSource selection', () => {
     assert.equal(vvshMseMime(''), '');
     assert.equal(vvshMseMime(undefined), '');
     assert.equal(vvshMseMime(null), '');
+    // Audio-only codec lists are an audio SourceBuffer, not a video one, even though the
+    // same <video> element plays them.
+    assert.equal(vvshMseMime('opus'), AUDIO_MIME);
+    assert.equal(vvshMseMime(' opus '), AUDIO_MIME);
+    assert.equal(vvshMseMime('opus,vorbis'), 'audio/webm; codecs="opus,vorbis"');
+    assert.equal(vvshMseMime('opus,vp9'), 'video/webm; codecs="opus,vp9"');
+    assert.equal(vvshMseMime('av01.0.04M.08,opus'), 'video/webm; codecs="av01.0.04M.08,opus"');
+  });
+
+  it('probes classic and managed sources with audio/webm for an audio-only stream', () => {
+    const classic = fakeSource(true);
+    const managed = fakeSource(true);
+    const choice = selectVvshMediaSource(true, 'opus', { MediaSource: classic, ManagedMediaSource: managed });
+    assert.equal(choice.ok, true);
+    if (!choice.ok) return;
+    assert.equal(choice.kind, 'classic');
+    assert.equal(choice.mime, AUDIO_MIME);
+    assert.deepEqual(classic.calls, [AUDIO_MIME]);
+    assert.deepEqual(managed.calls, [AUDIO_MIME]);
+    assert.match(choice.probe, /isTypeSupported\(audio\/webm; codecs="opus"\) returned true/);
+
+    // The iPhone/MMS path has to be probed with the same audio MIME, not a video one.
+    const audioManaged = fakeSource(true);
+    const managedOnly = selectVvshMediaSource(true, 'opus', { MediaSource: fakeSource(false), ManagedMediaSource: audioManaged });
+    assert.equal(managedOnly.ok, true);
+    if (!managedOnly.ok) return;
+    assert.equal(managedOnly.kind, 'managed');
+    assert.equal(managedOnly.mime, AUDIO_MIME);
+    assert.deepEqual(audioManaged.calls, [AUDIO_MIME]);
   });
 
   it('prefers classic MediaSource when both can play, and records the probe of both', () => {

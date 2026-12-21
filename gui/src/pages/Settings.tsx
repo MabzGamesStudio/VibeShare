@@ -14,6 +14,7 @@ import {
 } from '../../../src/shared/taxonomy';
 import { api, errorMessage, IS_STATIC } from '../api';
 import { PageIconView } from '../components/feed/icons';
+import { ProfileTransferCard } from '../components/ProfileTransferCard';
 import { AddPickRow, LevelSlider, PageEditor, PickButtons, type PickEntry } from '../components/feed/PageEditor';
 import { SeenFiltersSection } from '../components/SeenFilters';
 import { EncryptionSchemePicker } from '../components/EncryptionSchemePicker';
@@ -1589,6 +1590,7 @@ export function SettingsPage() {
       {tab === 'profiles' && (
         <>
           <ProfilesCard />
+          <ProfileTransferCard />
           <SharingCard />
 
       <div className="card form-stack">

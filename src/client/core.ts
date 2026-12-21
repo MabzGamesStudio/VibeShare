@@ -49,6 +49,7 @@ import type {
   TopicSuggestionResponse,
 } from '../shared/protocol.js';
 import type { ClientState } from '../shared/clientapi.js';
+import type { ProfileExportEnvelope, ProfileExportField } from '../shared/profile-export.js';
 import type { CreatorKind } from '../shared/taxonomy.js';
 import { SOFTWARE } from '../shared/protocol.js';
 import type { Manifest, ManifestMeta } from '../shared/content.js';
@@ -348,6 +349,16 @@ export class ClientCore {
   /** Deletes a profile, but only with its username and password (typed confirmation for a public profile). */
   deleteProfile(id: string, credentials: { username?: string; password?: string }): Promise<ProfileSummary[]> {
     return this.profiles.deleteProfile(id, credentials);
+  }
+
+  /** Exports one profile's selected data (default all) as a portable envelope. */
+  exportProfile(id: string, body: { fields?: ProfileExportField[]; username?: string; password?: string } = {}): Promise<ProfileExportEnvelope> {
+    return this.profiles.exportProfile(id, body);
+  }
+
+  /** Imports an envelope as a new, non-active profile; never overwrites an existing one. */
+  importProfile(envelope: unknown): Promise<{ profiles: ProfileSummary[]; imported: { id: string; name: string } }> {
+    return this.profiles.importProfile(envelope);
   }
 
   async removeNode(id: string, release: boolean): Promise<void> {

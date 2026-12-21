@@ -9,13 +9,14 @@ import type { NodeEntry } from '../../../src/shared/clientapi';
 import type { Manifest, ManifestMeta } from '../../../src/shared/content.js';
 import type { ProviderInfo } from '../../../src/shared/protocol';
 import type { VvshRendition } from '../../../src/shared/vvsh.js';
-import { buildVvsh, vvshPlan } from '../../../src/shared/vvsh-encode.js';
+import { AUDIO_ONLY, buildVvsh, vvshConfigProblem, vvshPlan } from '../../../src/shared/vvsh-encode.js';
 import { base64url } from '../../../src/shared/encoding.js';
 import { api, errorMessage } from '../api';
 import { ContentDataFields, emptyMeta, MetaFields, mergeTopics, NodePicker, describeAlgorithm, describeProvider, SignCard, ThumbPicker, videoFrameThumbnail, type MetaState } from './PublishFields';
 import { useApp } from '../state';
 import { splitList } from '../util';
 import {
+  audioEncodeRow,
   defaultKbps,
   estimateBytes,
   fitReport,
@@ -33,6 +34,7 @@ import {
 } from '../media/transcode';
 import { clearJob, getBlob, getStoredFile, loadJob, newJobId, putBlob, saveJob, type VvshJob } from '../media/vvshjobs';
 import { vvshProgressView } from './vvshProgress';
+import { Switch } from './ui';
 import { VideoFramePicker } from './VideoFramePicker';
 import { midpointSeconds, thumbnailToPublish } from './videoFrames';
 
@@ -155,6 +157,9 @@ export function VvshCompose() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [providers.length, algorithms.length]);
   const [rows, setRows] = useState<EncodeRow[]>(DEFAULT_ROWS);
+  /** Audio only: one Opus track in the .vvsh, no video track. Video rows stay for toggling back. */
+  const [audioOnly, setAudioOnly] = useState(false);
+  const [audioKbps, setAudioKbps] = useState(String(AUDIO_ONLY.defaultKbps));
   const [chunkSeconds, setChunkSeconds] = useState('5');
   const [previews, setPreviews] = useState('100');
   const [job, setJob] = useState<VvshJob | null>(null);
@@ -218,6 +223,8 @@ export function VvshCompose() {
             }))
           );
         }
+        if (saved.audioOnly) setAudioOnly(true);
+        if (saved.audioKbps) setAudioKbps(String(saved.audioKbps));
         if (saved.chunkSeconds > 0) setChunkSeconds(String(saved.chunkSeconds));
         if (saved.previewSplits > 0) setPreviews(String(saved.previewSplits));
         if (saved.totalSeconds > 0) setSeconds(saved.totalSeconds);
@@ -271,21 +278,30 @@ export function VvshCompose() {
   const seenConfigs = new Map<string, number>();
   for (const row of rows) seenConfigs.set(rowId(row.height, row.fps), (seenConfigs.get(rowId(row.height, row.fps)) ?? 0) + 1);
   const duplicates = [...seenConfigs.entries()].filter(([, count]) => count > 1).map(([id]) => id);
-  const bitrates: VvshRendition[] = rows.map((row) => ({
-    id: row.id,
-    label: `${row.height}p${row.fps}`,
-    height: row.height,
-    width: row.width > 0 ? row.width : undefined,
-    fit: row.fit,
-    kbps: row.kbps,
-    fps: row.fps,
-  }));
-  const plan = useMemo(
-    () => (seconds > 0 && chunkSecondsValue > 0 && rows.length ? vvshPlan(seconds, { bitrates, chunkSeconds: chunkSecondsValue, previewSplits }) : null),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rows, chunkSecondsValue, previewSplits, seconds]
-  );
+  const audioKbpsValue = Number(audioKbps);
+  const audioRendition: VvshRendition = { id: 'audio', label: 'Audio', kbps: audioKbpsValue, audioOnly: true };
+  const bitrates: VvshRendition[] = audioOnly
+    ? [audioRendition]
+    : rows.map((row) => ({
+        id: row.id,
+        label: `${row.height}p${row.fps}`,
+        height: row.height,
+        width: row.width > 0 ? row.width : undefined,
+        fit: row.fit,
+        kbps: row.kbps,
+        fps: row.fps,
+      }));
   const config = { bitrates, chunkSeconds: chunkSecondsValue, previewSplits };
+  /** Clear problem with an audio-only configuration (e.g. bitrate out of range). Video keeps its own row checks. */
+  const configProblem = vvshConfigProblem(config);
+  const plan = useMemo(
+    () =>
+      seconds > 0 && chunkSecondsValue > 0 && bitrates.length && !configProblem
+        ? vvshPlan(seconds, { bitrates, chunkSeconds: chunkSecondsValue, previewSplits })
+        : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rows, audioOnly, audioKbps, chunkSecondsValue, previewSplits, seconds]
+  );
 
   const updateRow = (index: number, patch: Partial<EncodeRow>) => {
     setRows((current) =>
@@ -351,7 +367,7 @@ export function VvshCompose() {
   const buildMeta = (totalSeconds: number, name: string): ManifestMeta => ({
     title: meta.title.trim() || name.replace(/\.vvsh$/i, '') || 'video',
     description: meta.description.trim() || undefined,
-    format: 'video',
+    format: audioOnly ? 'audio' : 'video',
     rating: meta.rating,
     topics: mergeTopics(meta),
     language: meta.language.trim() || undefined,
@@ -383,7 +399,7 @@ export function VvshCompose() {
         name,
         totalSeconds,
         config,
-        sourceMime: source.type || 'video/mp4',
+        sourceMime: audioOnly ? 'audio/webm' : source.type || 'video/mp4',
         previews: previewImages,
         encoder: mode === 'publish' ? 'ffmpeg' : undefined,
         meta: buildMeta(totalSeconds, name),
@@ -449,6 +465,7 @@ export function VvshCompose() {
     running.current = true;
     try {
       setResult(null);
+      if (configProblem) throw new Error(configProblem);
       const resuming = existing && existing.status !== 'done' ? existing : null;
       // After a reload the picker is empty — the video itself is kept in IndexedDB for
       // exactly this, so a resumed job does not need the file to be chosen again.
@@ -461,7 +478,7 @@ export function VvshCompose() {
       const totalSeconds = probed.seconds || seconds;
       if (!(totalSeconds > 0)) throw new Error('Could not read a length from this video');
       if (!(chunkSecondsValue > 0)) throw new Error('Time per chunk must be 1 or more');
-      if (rows.some((row) => !(row.width > 0) || !(row.height > 0))) throw new Error('Every encoding needs a width and a height');
+      if (!audioOnly && rows.some((row) => !(row.width > 0) || !(row.height > 0))) throw new Error('Every encoding needs a width and a height');
       if (probed.seconds) setSeconds(Math.round(probed.seconds));
       // A resumed job may not have measured the source yet; this also gives the frame
       // picker the measured frame rate (it defaults to 30 fps until this is known).
@@ -478,7 +495,9 @@ export function VvshCompose() {
         rows,
         chunkSeconds: chunkSecondsValue,
         previewSplits,
-        sourceMime: 'video/webm',
+        audioOnly,
+        audioKbps: audioOnly ? audioKbpsValue : undefined,
+        sourceMime: audioOnly ? 'audio/webm' : 'video/webm',
         status: 'working',
         stage: 'Encoding',
         pct: 0,
@@ -512,18 +531,24 @@ export function VvshCompose() {
       // 1) Each quality is encoded once and kept — a resumed job does not redo them.
       // One WebM recording per chunk, so every chunk plays on its own (sparse playback).
       const webm: Record<string, Uint8Array[]> = {};
-      for (const row of rows) {
+      // Audio only encodes one synthetic Opus row; the video rows stay untouched for
+      // when the toggle is turned off again. They are never mixed in one .vvsh.
+      const encodingRows = audioOnly ? [audioEncodeRow(audioKbpsValue)] : rows;
+      for (const row of encodingRows) {
         // The cache key carries the whole encode configuration: chunks recorded for a
         // different chunk length or size are never spliced into this timeline (that is
         // how a resumed job used to break playback — its old chunks sat in the wrong
-        // time slots and the video played only the first seconds).
-        const key = `${id}:enc3:${row.id}:${chunkSecondsValue}:${row.width}x${row.height}`;
+        // time slots and the video played only the first seconds). Audio chunks are
+        // keyed by their Opus bitrate and kept apart from video cache entries.
+        const key = row.audioOnly
+          ? `${id}:enc-audio:${row.id}:${chunkSecondsValue}:${row.kbps}`
+          : `${id}:enc3:${row.id}:${chunkSecondsValue}:${row.width}x${row.height}`;
         const done = await getBlob(key);
         if (done) {
           webm[row.id] = unpackSegments(done);
           continue;
         }
-        await persist({ stage: `Encoding ${row.height}p ${row.fps}fps`, pct: 0 });
+        await persist({ stage: row.audioOnly ? `Encoding audio (${row.kbps} kbps)` : `Encoding ${row.height}p ${row.fps}fps`, pct: 0 });
         const chunks = await transcodeSegments(source, row, config.chunkSeconds, (fraction) => void persist({ pct: Math.round(fraction * 99) }), totalSeconds);
         await putBlob(key, packSegments(chunks));
         webm[row.id] = chunks;
@@ -531,7 +556,7 @@ export function VvshCompose() {
       }
       // 2) Build and upload object by object; every hash is recorded, so a resume skips it.
       await persist({ stage: 'Uploading', pct: 0 });
-      const estimate = Math.max(1, (plan?.chunkCount ?? 1) * (rows.length + 1) + 64);
+      const estimate = Math.max(1, (plan?.chunkCount ?? 1) * (encodingRows.length + 1) + 64);
       const { file: vvsh } = await buildVvsh(
         new Uint8Array(0),
         {
@@ -540,7 +565,7 @@ export function VvshCompose() {
           previews: probed.previews,
           previewWidth: previewWidthValue,
           previewQuality: previewQualityValue,
-          sourceMime: 'video/webm',
+          sourceMime: audioOnly ? 'audio/webm' : 'video/webm',
           webm,
         },
         async (hash, data) => {
@@ -593,7 +618,11 @@ export function VvshCompose() {
   const runPassthrough = async () => {
     const targets = providers.filter((n) => chosenProviders.includes(n.id));
     if (!targets.length) return;
-    if (rows.some((row) => !(row.width > 0) || !(row.height > 0))) {
+    if (configProblem) {
+      toast(configProblem, 'error');
+      return;
+    }
+    if (!audioOnly && rows.some((row) => !(row.width > 0) || !(row.height > 0))) {
       toast('Every encoding needs a width and a height', 'error');
       return;
     }
@@ -664,7 +693,7 @@ export function VvshCompose() {
     processPct,
     passPct,
     job,
-    rows: rows.length,
+    rows: bitrates.length,
   });
 
   return (
@@ -827,7 +856,39 @@ export function VvshCompose() {
         </div>
       </details>
       <div className="field">
-        <span style={{ display: 'block', marginBottom: 10 }}>Encodings — one row per quality: resolution and frame rate</span>
+        <span style={{ display: 'block', marginBottom: 10 }}>Encodings — audio only, or one row per video quality</span>
+        <div className="card form-stack" style={{ padding: 12, marginBottom: 10 }}>
+          <Switch checked={audioOnly} onChange={setAudioOnly} label="Audio only (no video)" />
+          <span className="hint">
+            Stores a single Opus audio track and no video track. Video encodings below are ignored while this is on (kept for when you turn it off);
+            preview images are still taken from the picked file.
+          </span>
+          {audioOnly && (
+            <label className="field" style={{ maxWidth: 280 }}>
+              Audio bitrate (kbps)
+              <input
+                type="number"
+                min={AUDIO_ONLY.minKbps}
+                max={AUDIO_ONLY.maxKbps}
+                step={1}
+                value={audioKbps}
+                placeholder={String(AUDIO_ONLY.defaultKbps)}
+                onChange={(e) => setAudioKbps(e.target.value)}
+              />
+              <span className="hint">
+                {AUDIO_ONLY.minKbps}–{AUDIO_ONLY.maxKbps} kbps, whole number · Opus · {AUDIO_ONLY.defaultKbps} by default
+                {seconds > 0 && Number.isFinite(audioKbpsValue) && audioKbpsValue > 0
+                  ? ` · ≈ ${(estimateBytes(audioEncodeRow(audioKbpsValue), seconds) / (1024 * 1024)).toFixed(2)} MB for ${seconds.toFixed(0)}s`
+                  : ''}
+              </span>
+            </label>
+          )}
+          <span className="banner danger small" style={{ minHeight: 38, visibility: configProblem ? 'visible' : 'hidden' }}>
+            {configProblem ?? '\u00a0'}
+          </span>
+        </div>
+        {audioOnly ? null : (
+        <>
         {rows.map((row, index) => {
           const report = fitReport(source, row.width, row.height, row.fit);
           const change = row.fit === 'crop' ? report.cropPct : report.squishPct;
@@ -995,10 +1056,13 @@ export function VvshCompose() {
         <span className="banner warning small" style={{ minHeight: 38, visibility: duplicates.length > 0 ? 'visible' : 'hidden' }}>
           Two encodings are configured the same ({duplicates.join(', ')}) — one of them is redundant and only adds bytes.
         </span>
+        </>
+        )}
       </div>
       {plan && (
         <span className="hint">
-          {plan.chunkCount} chunk{plan.chunkCount === 1 ? '' : 's'} × {bitrates.length} encoding{bitrates.length === 1 ? '' : 's'} · {plan.previewCount} preview
+          {audioOnly ? 'Audio only · Opus · ' : ''}
+          {plan.chunkCount} chunk{plan.chunkCount === 1 ? '' : 's'} × {bitrates.length} {audioOnly ? 'audio ' : ''}encoding{bitrates.length === 1 ? '' : 's'} · {plan.previewCount} preview
           {plan.previewCount === 1 ? '' : 's'}
         </span>
       )}
@@ -1032,10 +1096,10 @@ export function VvshCompose() {
         </div>
         <SignCard sign={sign} setSign={setSign} />
         <div className="row">
-          <button className="primary small" disabled={(!file && !canResume) || !chosenProviders.length || !rows.length || job?.status === 'working'} onClick={() => void run(job)}>
+          <button className="primary small" disabled={(!file && !canResume) || !chosenProviders.length || !bitrates.length || Boolean(configProblem) || job?.status === 'working'} onClick={() => void run(job)}>
             {job && job.status !== 'done' ? 'Resume publishing' : 'Process & publish'}
           </button>
-          <button className="small" disabled={(!file && !canResume) || !chosenProviders.length || !rows.length || job?.status === 'working'} onClick={() => void runPassthrough()}>
+          <button className="small" disabled={(!file && !canResume) || !chosenProviders.length || !bitrates.length || Boolean(configProblem) || job?.status === 'working'} onClick={() => void runPassthrough()}>
             Convert on the provider
           </button>
           {job && job.status !== 'done' && (

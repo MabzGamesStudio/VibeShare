@@ -28,6 +28,8 @@ On first start a node creates in its data directory:
 
 **Video conversion.** Provider-side VVSH conversion prefers the `ffmpeg` executable with `libvpx-vp9` and `libopus`; set `VIBESHARE_FFMPEG=/path/to/ffmpeg` when it is not on `PATH`. The Docker image installs it. Without a usable executable/codecs the provider logs a warning and uses its pinned Mediabunny/NodeAV fallback where that native codec is available. Every rendition is encoded at its configured resolution, frame rate and bitrate into standalone WebM chunks. Uploads are indexed pieces with one client retry; conversion then runs as a polled job, so no long conversion response depends on a reverse-proxy timeout.
 
+**Audio-only VVSH.** A publisher can choose **Audio only (no video)**: the VVSH stream then holds a single Opus audio rendition (configurable 6–510 kbps, 128 kbps default) and no video track. Audio-only conversion works with an FFmpeg that has `libopus` even when it has no VP9 encoder (video conversion still needs both), and falls back to the same Mediabunny/NodeAV encoder and browser MediaRecorder paths as video. Video and audio-only rows cannot be mixed in one stream; the provider validates the configuration before quoting. Audio-only metadata carries `codecs: "opus"` and `audioOnly: true`; players use an `audio/webm` SourceBuffer on the same `<video>` element.
+
 **32-bit Linux.** The `linux-ia32` and `linux-armv7l` release archives are server-only distributions for the provider and algorithm nodes. They include their own Node runtime and launchers. NodeAV's native codecs do not ship for 32-bit Linux, so install FFmpeg (VP9 + Opus) before using provider conversion on those systems.
 
 ## Settings both node types share

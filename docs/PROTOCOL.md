@@ -616,6 +616,8 @@ The client node serves its GUI and a local API on `127.0.0.1:7700`. The API requ
 | POST | `/api/vvsh/object`, PUT `/api/vvsh/object` | Build/store one `.vvsh` object locally |
 | POST | `/api/vvsh/manifest` | Build the signed manifest (the content id) |
 
+An audio-only VVSH configuration is `{ chunkSeconds, previewSplits?, bitrates: [{ id: "audio", label: "Audio", kbps: 128, audioOnly: true }] }`: exactly one audio-only row, with no height/width/fps and a whole-number Opus bitrate from 6 to 510 kbps. Mixing video and audio-only rows is rejected with a clear error before quoting or conversion. The built stream keeps `codec: "vvsh-webm/1"` and sets `codecs: "opus"` and `audioOnly: true`; its binary metadata layout is unchanged (audio-only is derived from the codec list on parse), and the manifest's own mime stays `video/x-vvsh`.
+
 ### Profiles, identity, storage worker, thumbnails and streams
 
 | Method | Path | Request → Response |
@@ -623,6 +625,8 @@ The client node serves its GUI and a local API on `127.0.0.1:7700`. The API requ
 | GET | `/api/profiles`, POST `/api/profiles` | List / create profiles (public, protected, hidden) |
 | POST | `/api/profiles/unlock` | `{ username, password }` — unlock a hidden profile |
 | PATCH | `/api/profiles/:id`, DELETE `/api/profiles/:id`, POST `/api/profiles/:id/switch` | Update / delete / switch profile |
+| POST | `/api/profiles/:id/export` | `{ fields?, username?, password? }` → `{ envelope }` — selected profile data (default all groups); protected/hidden profiles require their credentials, and the envelope carries the salted access hash, never the password |
+| POST | `/api/profiles/import` | `{ envelope }` → `{ profiles, imported: { id, name } }` — imports as a new non-active profile; selected fields only, duplicate names get an “(imported)” suffix, protected access is preserved, and an imported hidden profile becomes a normal protected profile |
 | GET | `/api/identity/export`, POST `/api/identity/import` | The `vibeshare-seed-…` backup and restore (new backups include the key algorithm) |
 | GET | `/api/services` | The storage-service worker's status (jobs held, earnings) |
 | POST | `/api/services/sync`, `/api/services/verify`, `/api/services/release` | Sync now; verify/release an assignment |

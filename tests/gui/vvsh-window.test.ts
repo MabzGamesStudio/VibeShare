@@ -151,6 +151,12 @@ describe('player seek invalidation wiring', () => {
     assert.match(player, /mseWant\(chunkAt\(meta, at\), active\.current, still, true\)/, 'the seek target is a priority fetch that can join an old in-flight fetch');
     assert.match(player, /mseWindowRun\(st, at, id, context\.isCurrent\)/, 'window runs receive their generation validity');
     assert.match(player, /const playhead = v && Number\.isFinite\(v\.currentTime\) \? v\.currentTime : at;/, 'the window recomputes from the live playhead');
-    assert.match(player, /await mseWant\(next, id, isCurrent\);/, 'each chosen chunk is checked against the current generation');
+    assert.match(player, /prefetchSeconds \* playbackRate/, 'the ahead window grows proportionally with playback speed');
+    assert.match(player, /missing\.slice\(0, 12\)/, 'the default window starts up to twelve chunk walks in parallel');
+    assert.match(player, /Promise\.allSettled\(batch\.map/, 'the parallel batch is collected before deciding quality');
+    assert.match(player, /mseWant\(index, id, isCurrent, false, controller\.signal\)/, 'each chosen chunk is checked against the current generation and its batch signal');
+    assert.match(player, /batchAbort\.current\?\.abort\(\)/, 'a seek aborts the previous parallel batch');
+    assert.match(player, /chooseLowerVvshQuality\(meta\.bitrates, active\.current/, 'auto quality uses the measured aggregate throughput');
+    assert.match(player, /st\.nextAppend = chunkAt\(meta, at\);/, 'a seek positions the ordered append cursor');
   });
 });

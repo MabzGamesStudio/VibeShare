@@ -8,6 +8,7 @@
 // the generator's contract, run `npm run generate:api`, and commit the result.
 import type { BloomStatus, ClientState, CommentPostRequest, CommentsResponse, ContentView, CreatorView, ExternalPublishRequest, FeedResponse, GroupView, HistoryItem, Job, LibraryItem, NodeEntry, PageFilters, PageSource, ProfileSummary, PublishPreview, PublishRequest, SavedState, SearchHistoryItem, Settings, Subscription, ToastMessage, TopicView } from './clientapi.js';
 import type { Manifest } from './content.js';
+import type { ProfileExportEnvelope, ProfileExportField } from './profile-export.js';
 import type { AccountFilterState, AccountLinkProposal, AccountLinkResponse, BloomStorageState, CreatorContentResponse, CreatorContentSuggestion, CreatorIconResponse, CreatorIconSuggestion, CreatorInfo, GroupSuggestion, GroupSuggestionResponse, Invoice, PaymentReceipt, Preferences, TopicCreateResponse, TopicInfo, TopicSuggestion, TopicSuggestionResponse } from './protocol.js';
 import type { VvshBuildConfig } from './vvsh-encode.js';
 import type { VvshConvertQuote, VvshFile, VvshFrameStats } from './vvsh.js';
@@ -127,10 +128,12 @@ export interface ClientApiSpec {
   'patch-settings': { method: 'PATCH'; path: '/api/settings'; request: Partial<Settings>; response: Settings };
   'get-profiles': { method: 'GET'; path: '/api/profiles'; request: void; response: { profiles: ProfileSummary[]; active: string } };
   'post-profiles': { method: 'POST'; path: '/api/profiles'; request: { name?: string; username?: string; password?: string; hidden?: boolean }; response: { profiles: ProfileSummary[] } };
+  'post-profiles-import': { method: 'POST'; path: '/api/profiles/import'; request: { envelope: ProfileExportEnvelope }; response: { profiles: ProfileSummary[]; imported: { id: string; name: string } } };
   'post-profiles-unlock': { method: 'POST'; path: '/api/profiles/unlock'; request: { username?: string; password?: string }; response: ClientState };
   'patch-profiles-id': { method: 'PATCH'; path: '/api/profiles/:id'; request: { name?: string; username?: string; password?: string; makePublic?: boolean }; response: { profiles: ProfileSummary[] } };
   'delete-profiles-id': { method: 'DELETE'; path: '/api/profiles/:id'; request: { username?: string; password?: string }; response: { profiles: ProfileSummary[] } };
   'post-profiles-id-switch': { method: 'POST'; path: '/api/profiles/:id/switch'; request: { username?: string; password?: string }; response: ClientState };
+  'post-profiles-id-export': { method: 'POST'; path: '/api/profiles/:id/export'; request: { fields?: ProfileExportField[]; username?: string; password?: string }; response: { envelope: ProfileExportEnvelope } };
   'get-identity-export': { method: 'GET'; path: '/api/identity/export'; request: void; response: { seed: string; id: string } };
   'post-identity-import': { method: 'POST'; path: '/api/identity/import'; request: { seed?: string }; response: { id: string } };
   'get-cache': { method: 'GET'; path: '/api/cache'; request: void; response: { bytes: number; chunks: number; limit: number } };
@@ -253,10 +256,12 @@ export const CLIENT_API: { [K in keyof ClientApiSpec]: { method: ClientApiSpec[K
   'patch-settings': { method: 'PATCH', path: '/api/settings' },
   'get-profiles': { method: 'GET', path: '/api/profiles' },
   'post-profiles': { method: 'POST', path: '/api/profiles' },
+  'post-profiles-import': { method: 'POST', path: '/api/profiles/import' },
   'post-profiles-unlock': { method: 'POST', path: '/api/profiles/unlock' },
   'patch-profiles-id': { method: 'PATCH', path: '/api/profiles/:id' },
   'delete-profiles-id': { method: 'DELETE', path: '/api/profiles/:id' },
   'post-profiles-id-switch': { method: 'POST', path: '/api/profiles/:id/switch' },
+  'post-profiles-id-export': { method: 'POST', path: '/api/profiles/:id/export' },
   'get-identity-export': { method: 'GET', path: '/api/identity/export' },
   'post-identity-import': { method: 'POST', path: '/api/identity/import' },
   'get-cache': { method: 'GET', path: '/api/cache' },
