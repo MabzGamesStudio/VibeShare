@@ -183,7 +183,7 @@ describe('the background subscriptions job', () => {
       try {
         assert.equal((await latest(off, ['ig:ann', 'ig:bob'])).status, 200);
         assert.equal(calls.search + calls.media, 0, 'an exhausted adapter is not called at all');
-        assert.equal(off.crawler.status().subscriptionsJob.queued, 0, 'its creators are skipped quietly');
+        assert.equal(off.crawler.status().subscriptionsJob.queued, 2, 'its creators stay queued until their platforms can be fetched');
         assert.equal(off.crawler.status().subscriptionsJob.running, false);
       } finally {
         await off.stop();

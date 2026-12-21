@@ -68,6 +68,20 @@ export function vvshMseMime(codecs: string | undefined | null): string {
   return `${vvshCodecsAreAudioOnly(value) ? 'audio' : 'video'}/webm; codecs="${value}"`;
 }
 
+/**
+ * The codec list a MediaSource for one rendition needs. Audio-only rows are Opus only
+ * (even when the file's global `codecs` names the video codecs of its video rows); video
+ * rows use the file's video codec list.
+ */
+export function vvshRenditionCodecs(
+  globalCodecs: string | undefined | null,
+  rendition: { audioOnly?: boolean } | undefined
+): string | undefined {
+  if (rendition?.audioOnly) return 'opus';
+  const value = (globalCodecs ?? '').trim();
+  return value || undefined;
+}
+
 function resolve(value: unknown): VvshMediaSourceConstructor | string {
   if (value === undefined || value === null) return 'is not available';
   if (typeof value !== 'function') return 'is not a constructor';
@@ -148,14 +162,19 @@ export function selectVvshMediaSource(
 export interface VvshResumableSource {
   initHash: string;
   ready: boolean;
+  /** The SourceBuffer MIME the source was opened with, when known. */
+  mime?: string;
 }
 
 /**
  * Whether a seek must open a fresh MediaSource. A matching init hash is not enough: a
  * source whose first append or first chunk failed is not ready, and sourceopen has already
- * passed, so resuming it would wait for a window it can never request. Reopening leaves the
+ * passed, so resuming it would wait for a window it can never request. Switching between
+ * a video row and an audio-only row also needs a new SourceBuffer type (video/webm vs
+ * audio/webm), so the MIME must match too when both sides know it. Reopening leaves the
  * old source's listeners and loops behind: they ignore it once the player points at the new one.
  */
-export function vvshSourceNeedsReopen(source: VvshResumableSource | null, initHash: string): boolean {
-  return !source || source.initHash !== initHash || !source.ready;
+export function vvshSourceNeedsReopen(source: VvshResumableSource | null, initHash: string, mime?: string): boolean {
+  if (!source || source.initHash !== initHash || !source.ready) return true;
+  return mime !== undefined && source.mime !== undefined && source.mime !== mime;
 }

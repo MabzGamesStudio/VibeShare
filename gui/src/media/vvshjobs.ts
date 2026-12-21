@@ -1,3 +1,6 @@
+import { restoreJobRows, type EncodeRow, type JobRowShape } from './vvshConfig.js';
+export { restoreJobRows } from './vvshConfig.js';
+
 // The publishing workspace, kept in the browser's IndexedDB. While a video is being
 // encoded and uploaded, the picked file, every finished encoding and the exact progress
 // of the job live here — so closing or refreshing the page loses nothing and publishing
@@ -8,12 +11,26 @@ export interface VvshJob {
   id: string;
   name: string;
   totalSeconds: number;
-  rows: { id: string; height: number; width?: number; fit?: 'crop' | 'squish'; fps: number; kbps: number; customFps?: boolean; customHeight?: boolean; customWidth?: boolean }[];
+  rows: {
+    id: string;
+    height: number;
+    width?: number;
+    fit?: 'crop' | 'squish';
+    fps: number;
+    kbps: number;
+    /** This row is an audio-only Opus track; height/width/fps are then unused. */
+    audioOnly?: boolean;
+    customFps?: boolean;
+    customHeight?: boolean;
+    customWidth?: boolean;
+  }[];
   chunkSeconds: number;
   previewSplits: number;
-  /** Audio-only publish: one Opus track, no video; `rows` are still the video choices. */
+  /**
+   * Legacy fields from the earlier top-level audio-only mode. New jobs describe audio
+   * rows in `rows` (per-row `audioOnly`); restore migrates old jobs into one audio row.
+   */
   audioOnly?: boolean;
-  /** Opus bitrate (kbps) of an audio-only job. */
   audioKbps?: number;
   sourceMime: string;
   status: 'working' | 'done' | 'error';

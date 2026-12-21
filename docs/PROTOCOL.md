@@ -368,7 +368,7 @@ Answers to requests made with a session token carry `x-vs-balance` (the account'
 
 A search may also query other platforms (see the operator guide's discovery crawler); what they return is added to the catalog and can be in the same page of results.
 
-`Preferences`: `formats`, `maxRating`, `topics`, `onlyTopics`, `blockedTopics`, `blockedTags`, `blockedCreators`, `creatorIds`, `onlyCreators`, `creatorKinds`, `languages`. Topics match by name or by topic id; blacklisting a group hides everyone in it, and whitelisting one (`creatorIds` with `onlyCreators`) keeps exactly its members. Ratings are ordered `all < 10+ < 13+ < 16+ < 18+ < nsfw`; the node never returns more than its own `policy.maxRating`.
+`Preferences`: `formats`, `blockedFormats`, `maxRating`, `topics`, `onlyTopics`, `blockedTopics`, `blockedTags`, `blockedCreators`, `creatorIds`, `onlyCreators`, `creatorKinds`, `preferredPlatforms`, `platformLevel`, `blockedPlatforms`, `disregard`, `languages`. These are exact selections: a format matches its format, a topic its name or topic id, a creator/group its id (a group also matches its members), and a platform the content's source; `platformLevel: "only"` makes `preferredPlatforms` a hard filter, while blocked platforms are always excluded. Only free-text search terms are fuzzy; `#tag`/`topic:` and `@creator` tokens are exact. Topics match by name or by topic id; blacklisting a group hides everyone in it, and whitelisting one (`creatorIds` with `onlyCreators`) keeps exactly its members. Ratings are ordered `all < 10+ < 13+ < 16+ < 18+ < nsfw`; the node never returns more than its own `policy.maxRating`.
 
 ## 6. Admin API
 
@@ -485,6 +485,10 @@ Both node types expose `/v1/admin/*` to the operator, authenticated with `x-admi
 | GET | `/v1/admin/submissions` | → content submissions awaiting review |
 | POST | `/v1/admin/submissions/:id/:action` | `accept`, `reject`, … |
 | GET | `/v1/admin/crawler` | → the crawler state: each adapter, its stats and platform API usage |
+| GET | `/v1/admin/subscriptions` | → the Curator subscriptions queue: ordered creators with per-platform fetch status, budget and run state |
+| POST | `/v1/admin/subscriptions` | `{ ids }` — add creators, expanding any group to its members; starts the bounded job |
+| PUT | `/v1/admin/subscriptions/order` | `{ ids }` — reorder the persisted queue |
+| DELETE | `/v1/admin/subscriptions/:id` | Remove one creator from the queue |
 | POST | `/v1/admin/crawler/run` | Run one crawl round (optionally one adapter) |
 | POST | `/v1/admin/crawler/seeds` | Add seed sites for the web crawler |
 | GET | `/v1/admin/sources` | → every source with its priority, blocked flag and listed/pending counts |
@@ -616,7 +620,7 @@ The client node serves its GUI and a local API on `127.0.0.1:7700`. The API requ
 | POST | `/api/vvsh/object`, PUT `/api/vvsh/object` | Build/store one `.vvsh` object locally |
 | POST | `/api/vvsh/manifest` | Build the signed manifest (the content id) |
 
-An audio-only VVSH configuration is `{ chunkSeconds, previewSplits?, bitrates: [{ id: "audio", label: "Audio", kbps: 128, audioOnly: true }] }`: exactly one audio-only row, with no height/width/fps and a whole-number Opus bitrate from 6 to 510 kbps. Mixing video and audio-only rows is rejected with a clear error before quoting or conversion. The built stream keeps `codec: "vvsh-webm/1"` and sets `codecs: "opus"` and `audioOnly: true`; its binary metadata layout is unchanged (audio-only is derived from the codec list on parse), and the manifest's own mime stays `video/x-vvsh`.
+Any encoding row may carry `audioOnly: true`: `{ id: "audio-128", label: "Audio only (128 kbps)", kbps: 128, audioOnly: true }`, with no height/width/fps and a whole-number Opus bitrate from 6 to 510 kbps. Audio-only rows may be mixed with video rows and with other audio-only rows (ids must be unique); invalid audio rows are rejected before quoting. The built stream keeps `codec: "vvsh-webm/1"`. Binary metadata format version 3 stores the per-row `audioOnly` flag; version 1/2 files still parse, and old v2 single-rendition audio-only files are inferred from their audio-only codec list. For video or mixed streams `meta.codecs` names the video row's codecs (e.g. `vp9,opus`); when every row is audio-only it is `opus` and `meta.audioOnly` is true (it is never true for a mixed stream, and mixed metadata without a video-containing codec list or with inconsistent flags is rejected). The manifest's own mime stays `video/x-vvsh`; players open audio-only rows with an `audio/webm` SourceBuffer and video rows with the video MIME.
 
 ### Profiles, identity, storage worker, thumbnails and streams
 

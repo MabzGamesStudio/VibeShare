@@ -151,6 +151,63 @@ export function registerAdminRoutes(node: AlgorithmNode): void {
       admin(ctx);
       return node.crawler.status();
     });
+    // The Subscriptions queue: creators/groups the operator wants looked up on their
+    // platforms. Add expands groups to their member creators, delete/reorder persist in
+    // the crawler state, and adding starts the bounded job if it is idle.
+    router.get('/v1/admin/subscriptions', (ctx) => {
+      admin(ctx);
+      return node.crawler.subscriptionsStatus();
+    });
+    router.post('/v1/admin/subscriptions', async (ctx) => {
+      admin(ctx);
+      const body = await readJson<{ ids?: unknown }>(ctx.req);
+      if (!Array.isArray(body.ids)) throw badRequest('ids must be a list of creators or groups');
+      const raw = body.ids.slice(0, 500).map((value) => String(value ?? '').trim()).filter(Boolean);
+      if (!raw.length) throw badRequest('ids must list at least one creator or group');
+      const expanded = new Set<string>();
+      const groups: { id: string; members: string[] }[] = [];
+      const skipped: { id: string; reason: string }[] = [];
+      for (const id of raw) {
+        const record = node.registry.creator(id);
+        if (record?.kind === 'group') {
+          const members = record.members ?? [];
+          if (!members.length) {
+            skipped.push({ id, reason: 'group has no members' });
+            continue;
+          }
+          groups.push({ id, members });
+          for (const member of members) expanded.add(member);
+        } else {
+          expanded.add(id);
+        }
+      }
+      const queued = node.crawler.enqueueSubscriptions([...expanded]);
+      node.traces.trace('basic', 'algorithm.admin', 'function:queueSubscriptions', {
+        message: `${queued.added.length} added · ${queued.skipped.length + skipped.length} skipped`,
+        data: { added: queued.added.length, already: queued.alreadyQueued.length, groups: groups.length },
+      });
+      return {
+        ...node.crawler.subscriptionsStatus(),
+        added: queued.added,
+        alreadyQueued: queued.alreadyQueued,
+        skipped: [...skipped, ...queued.skipped],
+        groups,
+      };
+    });
+    router.put('/v1/admin/subscriptions/order', async (ctx) => {
+      admin(ctx);
+      const body = await readJson<{ ids?: unknown }>(ctx.req);
+      if (!Array.isArray(body.ids)) throw badRequest('ids must be a list of queued creators');
+      const ids = body.ids.slice(0, 500).map((value) => String(value ?? '').trim()).filter(Boolean);
+      const order = node.crawler.reorderSubscriptions(ids);
+      return { ...node.crawler.subscriptionsStatus(), order };
+    });
+    router.delete('/v1/admin/subscriptions/:id', (ctx) => {
+      admin(ctx);
+      const removed = node.crawler.removeSubscription(ctx.params.id);
+      return { ...node.crawler.subscriptionsStatus(), removed };
+    });
+
     // Every source, with its priority, whether the crawler may use it and how much it gave.
     router.get('/v1/admin/sources', (ctx) => {
       admin(ctx);

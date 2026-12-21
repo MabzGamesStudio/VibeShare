@@ -42,6 +42,23 @@ describe('VVSH auto quality', () => {
     assert.equal(chooseLowerVvshQuality([], '1080p', bps(100)), null);
   });
 
+  it('never auto-switches between video rows and audio-only rows', () => {
+    const mixed = [
+      { id: '1080p', kbps: 5000 },
+      { id: 'audio-192', kbps: 192, audioOnly: true },
+      { id: '720p', kbps: 2500 },
+      { id: 'audio-64', kbps: 64, audioOnly: true },
+    ];
+    // A slow video stream steps to the lower video row, never to audio.
+    assert.equal(chooseLowerVvshQuality(mixed, '1080p', bps(100)), '720p');
+    // An audio-only row steps only within audio rows.
+    assert.equal(chooseLowerVvshQuality(mixed, 'audio-192', bps(100)), 'audio-64');
+    assert.equal(chooseLowerVvshQuality(mixed, 'audio-64', bps(100)), null);
+    // A playable audio row does not get substituted for a video row, and vice versa.
+    assert.equal(chooseLowerVvshQuality(mixed, '720p', bps(3000)), null);
+    assert.equal(chooseLowerVvshQuality(mixed, 'audio-192', bps(3000)), null);
+  });
+
   it('exposes the safety factor', () => {
     assert.ok(VVSH_QUALITY_SAFETY > 0 && VVSH_QUALITY_SAFETY < 1);
   });

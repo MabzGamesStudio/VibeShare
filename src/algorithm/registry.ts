@@ -5,9 +5,11 @@ import { badRequest } from '../shared/node/http.js';
 import type { ContentItem, ContentMedia, ContentOrigin, CreatorInfo, LookupResult, Preferences, SearchSort, SupportOption, TagNote } from '../shared/protocol.js';
 import type { Discovered } from './crawler/types.js';
 import { baseId, formatSource, isNativeId, parseContentId, parseSource, sourceFromUrl } from '../shared/sources.js';
+import { sourceKeyOf } from './sources.js';
 import { JsonFile } from '../shared/node/store.js';
 import type { TraceStore } from '../shared/node/tracing-node.js';
 import {
+  conflictsWithDisregard,
   CREATOR_KINDS,
   FORMATS,
   normalizeTag,
@@ -18,6 +20,7 @@ import {
   type Format,
   type Rating,
 } from '../shared/taxonomy.js';
+import { creatorMatchesToken, parseSearchQuery, searchWords } from '../shared/searchquery.js';
 import { wilson, quality, seededRandom } from './ranking.js';
 import { formatsCovering } from './support.js';
 import { matchesLanguages } from '../shared/language.js';
@@ -170,15 +173,6 @@ export function identityOf(input: { id?: string; contentId?: string; link?: stri
   const key = parsed?.base ?? contentId ?? link;
   if (!key) throw badRequest('Content needs a content id or a link');
   return { key, contentId, link };
-}
-
-function words(text: string): string[] {
-  return text
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
-    .split(/[^\p{L}\p{N}#@:+-]+/u)
-    .filter(Boolean);
 }
 
 /** Metadata of an algorithm node: whitelist (listed), blacklist (blocked), creators and thumbnails. */
@@ -725,6 +719,11 @@ export class Registry {
     const languageFilter = preferences.languageLevel && preferences.languageLevel !== 'only' ? null : languages;
     // Formats the reader excluded outright (the tri-state list) are never shown.
     const blockedFormats = preferences.blockedFormats?.length ? new Set(formatsCovering(preferences.blockedFormats)) : null;
+    // A platform pick at "only" is a hard filter on the content's source, and blocked
+    // platforms are always excluded. (A platform hint below "only" is ranking, not a filter.)
+    const platformOnly = preferences.platformLevel === 'only' && preferences.preferredPlatforms?.length ? new Set(preferences.preferredPlatforms) : null;
+    const blockedPlatforms = preferences.blockedPlatforms?.length ? new Set(preferences.blockedPlatforms) : null;
+    const disregard = preferences.disregard?.length ? preferences.disregard : null;
     // A blocked group blocks everyone in it, not only the group's own page; a whitelisted
     // creator or group keeps that creator, and every member of that group.
     const blockedMembers = new Set<string>();
@@ -740,6 +739,12 @@ export class Registry {
       if (!ageRatingWithinMaxima(preferences.ageRatingMaxima, [...(entry.topics ?? []), ...(entry.topicIds ?? [])])) return false;
       if (formats && !formats.has(entry.format)) return false;
       if (blockedFormats && blockedFormats.has(entry.format)) return false;
+      if (platformOnly || blockedPlatforms) {
+        const source = sourceKeyOf(entry);
+        if (platformOnly && !platformOnly.has(source)) return false;
+        if (blockedPlatforms?.has(source)) return false;
+      }
+      if (disregard && conflictsWithDisregard(entry, disregard)) return false;
       // Topics match by name or by topic id: a page filter may carry either.
       if (topics && !entry.topics.some((topic) => topics.has(topic)) && !(entry.topicIds ?? []).some((id) => topics.has(id))) return false;
       if (
@@ -765,26 +770,24 @@ export class Registry {
    * near-ties, so the same seed (and the same trace id) answers the same exact results.
    */
   search(entries: Entry[], query: string, sort: SearchSort, seed = ''): { entry: Entry; score: number }[] {
-    const tokens = words(query);
-    const creators = tokens.filter((t) => t.startsWith('@')).map((t) => t.slice(1));
-    const formats = formatsCovering(tokens.filter((t) => t.startsWith('format:')).map((t) => t.slice(7)) as Format[]);
-    const topicFilters = [
-      ...tokens.filter((t) => t.startsWith('#')).map((t) => normalizeTag(t.slice(1))),
-      ...tokens.filter((t) => t.startsWith('topic:')).map((t) => normalizeTag(t.slice(6))),
-    ];
-    const terms = tokens.filter((t) => !/^[#@]|^(format|topic):/.test(t));
+    const parts = parseSearchQuery(query);
+    const creators = parts.creators;
+    const formats = formatsCovering(parts.formats);
+    const topicFilters = parts.topics;
+    const terms = parts.terms;
     const results: { entry: Entry; score: number }[] = [];
     for (const entry of entries) {
       if (formats.length && !formats.includes(entry.format)) continue;
       const topics = entry.topics.map((topic) => normalizeTag(topic));
-      if (topicFilters.length && !topicFilters.every((topic) => topics.includes(topic))) continue;
+      const topicIds = new Set((entry.topicIds ?? []).map((id) => id.toLowerCase()));
+      if (topicFilters.length && !topicFilters.every((topic) => topics.includes(topic) || topicIds.has(topic.toLowerCase()))) continue;
       const creator = this.creator(entry.creatorId);
       const creatorText = `${creator?.name ?? ''} ${entry.creatorId ?? ''}`.toLowerCase();
-      if (creators.length && !creators.every((name) => creatorText.includes(name))) continue;
+      if (creators.length && !creators.every((token) => creatorMatchesToken({ id: creator?.id ?? entry.creatorId, name: creator?.name }, token))) continue;
       let score = creators.length + formats.length + topicFilters.length > 0 ? 1 : 0;
       let matched = 0;
       if (terms.length) {
-        const title = words(entry.title);
+        const title = searchWords(entry.title);
         const description = (entry.description ?? '').toLowerCase();
         for (const term of terms) {
           let termScore = 0;

@@ -66,12 +66,20 @@ creator, a group or a topic with the *+* buttons in *Customize*.
 
 **Explore** searches with filters. The relevance/sort selector and the **Filters**
 button share one row, including on phones. Queries understand `#tag`, `@creator`,
-`format:music` and `topic:science`. Pasting a content id or a link opens it
-directly. Algorithm nodes also look your query up on other platforms, so creators
-and titles from elsewhere show up too. Every feed/search surface starts with a few
-matching VibeShare-published pieces, even ones you have seen before; a page
-filtered to particular formats gets up to three native suggestions per format.
-The client also keeps native results ahead after blending algorithm nodes.
+`format:music` and `topic:science`. The filter settings (show, platform, topic,
+creator/group, format, rating, blocked items) are **exact**: choosing the
+VibeShare-native platform returns only VibeShare-native content, including the
+native suggestions; only the remaining free-text words are fuzzy. `#tag`/`topic:`
+select an exact topic (name or id), `@creator` an exact creator/group id, name or
+whole name word, and `format:` an exact format. Creator and group rows obey the
+creator filters, and topic rows obey the topic filters; a content-only filter
+hides the other row kinds. Pasting a content id or a link opens it directly.
+Algorithm nodes also look the free-text part of your query up on other platforms,
+so creators and titles from elsewhere show up too. Every feed/search surface
+starts with a few matching VibeShare-published pieces, even ones you have seen
+before; a page filtered to particular formats gets up to three native suggestions
+per format. The client also keeps native results ahead after blending algorithm
+nodes.
 
 **Subscriptions** shows native content first and then the newest content of the
 creators you follow, from every algorithm node, with the subscriptions themselves
@@ -100,6 +108,16 @@ controls sit in a panel below it; on desktop they overlay the picture and fade o
 while playing after a pause in activity. Scrolling the page, touching or clicking any
 control, dragging the seek bar, or leaving a menu open keeps the VibeShare controls
 awake.
+
+Videos and native audio can remember where you stopped and resume there the next time
+you open the content. Positions stay on this device, one map per profile, in the
+browser's local storage; nothing about them is sent to nodes or included in a profile
+export. A position within 5 seconds or 1% of the end counts as finished (the saved
+position is dropped), and a position under 5 seconds is not worth resuming. The
+player records the position while it plays and on pause, seek, page hide and leaving
+the player. *Settings → Media controls → Playback positions* turns this on or off
+(on by default) and sets how long positions are kept — 168 hours (one week) by
+default, 1–8760 hours. Turning it off also clears the positions kept for the profile.
 
 Chunked VVSH prefetches ahead in parallel batches (up to 12 chunk walks at once,
 using the Prefetch ahead setting — 60 seconds by default). The window is measured in
@@ -153,11 +171,14 @@ cutout: drag it (or focus it and use the arrow keys) to pan, and use the zoom sl
 aspect ratio, is captured from the video's full-resolution pixels at the chosen time,
 and keeps the same 640px-wide/190KB JPEG thumbnail budget.
 
-In the VVSH **Encodings** section, **Audio only (no video)** stores just one Opus
-audio track and no video track, so the .vvsh plays as audio. Its bitrate is
-configurable (6–510 kbps, 128 kbps by default); video encodings are ignored while
-the toggle is on and are kept for turning it off again. A stream cannot mix video
-and audio-only encodings. Preview images still come from the picked video file.
+In the VVSH **Encodings** section, each row has an **Audio only** toggle and
+**+ Add audio only** adds a new audio-only row. A video row keeps its resolution and
+frame rate; an audio-only row stores just an Opus track at a configurable whole-number
+bitrate (6–510 kbps, 128 kbps by default). Audio-only rows can sit beside video rows
+and beside other audio-only rows in one .vvsh — for example 1080p, 720p and an
+audio-only 128 kbps track — and the player lists each row as an encoding. The page
+starts with a single encoding; picking a video replaces it with one source-shaped row
+until you add more. Preview images still come from the picked video file.
 
 ## Nodes
 
@@ -210,8 +231,8 @@ string.
 
 **Settings** covers pages, content preferences (formats, topics, age rating,
 previews), languages, account mode for new nodes, Tor, encryption, creator profile, cache
-size, IPFS gateway, theme, the share address, debug logs and tracing
-(Settings → Logging), and your identity backup.
+size, IPFS gateway, theme, the share address, saved playback positions, debug logs and
+tracing (Settings → Logging), and your identity backup.
 
 **Profiles** keep several users (or personas) of one client apart — each with its
 own nodes, settings, history and client id — public, locked with a username and
@@ -223,13 +244,19 @@ another device. The export tab lets you pick the profile and which data groups t
 send (all are selected by default; no video/image media or caches are ever part of
 the export), requires the profile's username/password when it has one, and makes you
 acknowledge that the export is plaintext and includes the private key when Identity
-is selected. It then shows the export as a cycling **dynamic QR**; both the sender
-and receiver can set the number of chunks, and the sender can set the QR width and
-height. The import tab scans those frames with the camera (or shows the decoded
-data), collects out-of-order/duplicate frames, and imports the result as a new
-profile; switch to it from the Profiles list. Frame data is plaintext, so show it
-only to the device you are moving the profile to. A protected profile keeps its
-original username/password for the first switch on the new device.
+is selected. It then shows the export as a cycling **dynamic QR**. The QR is split
+into numbered frames and ordered chunks: the sender chooses either a frame count
+(the smallest square resolution that fits is derived) or a single square resolution
+(the frame count is derived), and sets the chunk count. Chunks can be selected or
+deselected so already-read chunks do not repeat; the full-screen QR view exposes
+the same chunk selection, frame number and QR speed. The import tab lets the
+receiver set the expected chunk count, scans with the camera (or shows the decoded
+data), collects out-of-order/duplicate frames, and shows a numbered card per chunk
+(gray = none, yellow = partly read, green = complete) with its percentage. It
+imports as a new profile once every frame is present; switch to it from the
+Profiles list. Frame data is plaintext, so show it only to the device you are
+moving the profile to. A protected profile keeps its original username/password for
+the first switch on the new device.
 
 ## Privacy and safety
 

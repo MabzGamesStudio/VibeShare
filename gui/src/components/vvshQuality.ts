@@ -5,6 +5,8 @@
 export interface VvshQualityOption {
   id: string;
   kbps: number;
+  /** Audio-only row: auto quality only steps among rows of the same kind as the active one. */
+  audioOnly?: boolean;
 }
 
 /** Headroom kept between the measured download rate and the encoding we choose. */
@@ -23,9 +25,12 @@ export function chooseLowerVvshQuality(
   safety = VVSH_QUALITY_SAFETY
 ): string | null {
   if (!(bytesPerSecond > 0) || !Number.isFinite(bytesPerSecond)) return null;
-  const options = bitrates.filter((entry) => Number.isFinite(entry.kbps) && entry.kbps > 0).sort((a, b) => b.kbps - a.kbps);
-  const current = options.find((entry) => entry.id === activeId);
+  const valid = bitrates.filter((entry) => Number.isFinite(entry.kbps) && entry.kbps > 0).sort((a, b) => b.kbps - a.kbps);
+  const current = valid.find((entry) => entry.id === activeId);
   if (!current) return null;
+  // A video row never turns into an audio-only track (or back): switching between those
+  // is an explicit viewer choice. Auto quality only steps within the active row's kind.
+  const options = valid.filter((entry) => (entry.audioOnly === true) === (current.audioOnly === true));
   const rate = Math.max(0.25, Number.isFinite(playbackRate) ? playbackRate : 1);
   const availableKbps = ((bytesPerSecond * 8) / 1000) * Math.max(0.1, Math.min(1, safety));
   // The current encoding is affordable: stay on it. (No upgrades here; auto starts at

@@ -3,7 +3,7 @@
 // Every chunk is converted directly from the source with an explicit time range, so chunk
 // transitions do not depend on realtime playback or stopping/restarting a MediaRecorder.
 import { ALL_FORMATS, BufferSource, BufferTarget, Conversion, Input, Output, WebMOutputFormat } from 'mediabunny';
-import { isAudioOnlyVvsh, validateVvshConfig, vvshPlan, type VvshBuildConfig } from './vvsh-encode.js';
+import { validateVvshConfig, vvshPlan, type VvshBuildConfig } from './vvsh-encode.js';
 
 function mediaNumber(value: number | undefined, fallback: number, name: string, min: number, max: number): number {
   const number = value ?? fallback;
@@ -22,13 +22,15 @@ export async function transcodeVvshChunks(
   onProgress?: (rendition: number, chunk: number, fraction: number) => void
 ): Promise<Record<string, Uint8Array[]>> {
   validateVvshConfig(config);
-  const audioOnly = isAudioOnlyVvsh(config);
   const { chunkCount } = vvshPlan(totalSeconds, config);
   if (!source.length) throw new Error('The uploaded video is empty');
   const output: Record<string, Uint8Array[]> = {};
   // Sequential conversions bound memory use. Each one reads the original source, never a
   // previously encoded quality, and emits only its own exact time interval.
   for (const [renditionIndex, rendition] of config.bitrates.entries()) {
+    // Each row is encoded on its own: video rows keep VP9 + audio, audio-only rows drop
+    // the video track and encode just Opus at the row's bitrate. Both can sit in one file.
+    const audioOnly = rendition.audioOnly === true;
     const height = mediaNumber(rendition.height, 0, 'Rendition height', 0, 4320);
     const width = mediaNumber(rendition.width, 0, 'Rendition width', 0, 7680);
     const fps = mediaNumber(rendition.fps, 30, 'Rendition fps', 1, 240);

@@ -2,7 +2,7 @@ import { ArrowDown, ArrowUp, Copy, Eye, KeyRound, Lock, Pencil, Plus, RotateCcw,
 import { useEffect, useState, type ReactNode } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { PAGE_LAYOUT_LABELS, type AuthMode, type PageConfig, type ProfileSummary, type Settings, type ToastMessage, type TorSettings } from '../../../src/shared/clientapi';
-import { DEFAULT_SHARE_BASE_URL, newPageId, presetPage, shareLink } from '../../../src/shared/clientdefaults';
+import { DEFAULT_SHARE_BASE_URL, newPageId, presetPage, shareLink, VIDEO_POSITION_DEFAULT_LIFETIME_HOURS, VIDEO_POSITION_MAX_LIFETIME_HOURS, VIDEO_POSITION_MIN_LIFETIME_HOURS } from '../../../src/shared/clientdefaults';
 import { LANGUAGES } from '../../../src/shared/language';
 import { AGE_RATING_SYSTEMS, ageRatingSystem } from '../../../src/shared/age-rating';
 import {
@@ -28,6 +28,7 @@ import { useApp } from '../state';
 import { isMobileViewport } from '../mobileViewport';
 import { chooseConsent, choosePlatform, loadConsent, platformChoices } from '../consent';
 import { clearLogs, logLines, setDebugLogs, subscribeLogs } from '../log';
+import { clearWatchPositions } from '../watchPosition';
 import { HistorySection } from './History';
 import { TracingSection } from './Tracing';
 import { AUTH_LABELS } from './Nodes';
@@ -1473,60 +1474,97 @@ export function SettingsPage() {
       )}
 
       {tab === 'media' && (
-        <div className="card form-stack">
-          <h2>Video streams</h2>
-          <p className="small muted">How the player handles .vvsh video streams.</p>
-          <div className="form-grid">
-            <label className="field">
-              Default quality
-              <select value={s.vvshDefaultQuality} onChange={(e) => void updateSettings({ vvshDefaultQuality: e.target.value })}>
-                <option value="auto">Auto (fits your network)</option>
-                <option value="highest">Highest available</option>
-                <option value="lowest">Lowest available</option>
-              </select>
-              <span className="hint">What the player starts on for a .vvsh video.</span>
-            </label>
-            <label className="field">
-              Prefetch ahead (seconds)
-              <input
-                type="number"
-                min={0}
-                max={3600}
-                defaultValue={s.vvshPrefetchSeconds}
-                onBlur={(e) => void updateSettings({ vvshPrefetchSeconds: Number(e.target.value) })}
-              />
-              <span className="hint">
-                While a video plays, its chunks keep downloading this far ahead (a minute by default). 0 fetches only what is playing.
-              </span>
-            </label>
-            <label className="field">
-              Arrow-key skip (seconds)
-              <input
-                type="number"
-                min={1}
-                max={120}
-                defaultValue={s.vvshSkipSeconds}
-                onBlur={(e) => void updateSettings({ vvshSkipSeconds: Number(e.target.value) })}
-              />
-              <span className="hint">How far the left and right arrows jump (10 by default · 1–120).</span>
-            </label>
-            <label className="field">
-              Scrub preview size (pixels)
-              <input
-                type="number"
-                min={80}
-                max={640}
-                step={20}
-                defaultValue={s.vvshScrubWidth}
-                onBlur={(e) => void updateSettings({ vvshScrubWidth: Number(e.target.value) })}
-              />
-              <span className="hint">
-                How wide the floating preview shows while scrubbing (80–640). The images themselves are captured and sized by whoever published
-                the video — that is recorded in the file.
-              </span>
-            </label>
+        <>
+          <div className="card form-stack">
+            <h2>Video streams</h2>
+            <p className="small muted">How the player handles .vvsh video streams.</p>
+            <div className="form-grid">
+              <label className="field">
+                Default quality
+                <select value={s.vvshDefaultQuality} onChange={(e) => void updateSettings({ vvshDefaultQuality: e.target.value })}>
+                  <option value="auto">Auto (fits your network)</option>
+                  <option value="highest">Highest available</option>
+                  <option value="lowest">Lowest available</option>
+                </select>
+                <span className="hint">What the player starts on for a .vvsh video.</span>
+              </label>
+              <label className="field">
+                Prefetch ahead (seconds)
+                <input
+                  type="number"
+                  min={0}
+                  max={3600}
+                  defaultValue={s.vvshPrefetchSeconds}
+                  onBlur={(e) => void updateSettings({ vvshPrefetchSeconds: Number(e.target.value) })}
+                />
+                <span className="hint">
+                  While a video plays, its chunks keep downloading this far ahead (a minute by default). 0 fetches only what is playing.
+                </span>
+              </label>
+              <label className="field">
+                Arrow-key skip (seconds)
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  defaultValue={s.vvshSkipSeconds}
+                  onBlur={(e) => void updateSettings({ vvshSkipSeconds: Number(e.target.value) })}
+                />
+                <span className="hint">How far the left and right arrows jump (10 by default · 1–120).</span>
+              </label>
+              <label className="field">
+                Scrub preview size (pixels)
+                <input
+                  type="number"
+                  min={80}
+                  max={640}
+                  step={20}
+                  defaultValue={s.vvshScrubWidth}
+                  onBlur={(e) => void updateSettings({ vvshScrubWidth: Number(e.target.value) })}
+                />
+                <span className="hint">
+                  How wide the floating preview shows while scrubbing (80–640). The images themselves are captured and sized by whoever published
+                  the video — that is recorded in the file.
+                </span>
+              </label>
+            </div>
           </div>
-        </div>
+          <div className="card form-stack">
+            <h2>Playback positions</h2>
+            <Switch
+              checked={s.saveVideoPositions}
+              onChange={(saveVideoPositions) => {
+                // Turning it off forgets what was already kept for this profile, not just
+                // what would be saved next.
+                void updateSettings({ saveVideoPositions }).then((ok) => {
+                  if (ok && !saveVideoPositions) clearWatchPositions(state.activeProfile);
+                });
+              }}
+              label="Remember where I stopped in a video"
+            />
+            <span className="hint">
+              Saved on this device, for this profile only, so reopening a video continues where you left it. Turning it off clears the
+              positions kept so far.
+            </span>
+            <div className="form-grid">
+              <label className="field">
+                Forget positions after (hours)
+                <input
+                  type="number"
+                  min={VIDEO_POSITION_MIN_LIFETIME_HOURS}
+                  max={VIDEO_POSITION_MAX_LIFETIME_HOURS}
+                  step={1}
+                  defaultValue={s.videoPositionLifetimeHours}
+                  onBlur={(e) => void updateSettings({ videoPositionLifetimeHours: Number(e.target.value) })}
+                />
+                <span className="hint">
+                  Positions older than this are deleted ({VIDEO_POSITION_DEFAULT_LIFETIME_HOURS} hours — one week — by default ·{' '}
+                  {VIDEO_POSITION_MIN_LIFETIME_HOURS}–{VIDEO_POSITION_MAX_LIFETIME_HOURS}).
+                </span>
+              </label>
+            </div>
+          </div>
+        </>
       )}
 
       {tab === 'history' && (

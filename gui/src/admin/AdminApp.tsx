@@ -1865,7 +1865,7 @@ export function AdminApp() {
                   (id === 'peers' && (tab === 'peers' || tab === 'algorithm-peers')) ||
                   (id === 'accounts' && tab === 'moderation') ||
                   (id === 'review' && (tab.startsWith('review') || tab === 'delete-review')) ||
-                  (id === 'catalog' && (tab === 'creators' || tab === 'groups' || tab === 'groups-topics'))
+                  (id === 'catalog' && (tab === 'creators' || tab === 'groups' || tab === 'groups-topics' || tab === 'subscriptions'))
                     ? 'on'
                     : ''
                 }`}
@@ -1937,6 +1937,7 @@ export function AdminApp() {
                   {id === 'catalog' && (
                     <>
                       <button onClick={() => (setTabMenu(null), setTab('catalog'), load())}>Catalog</button>
+                      <button onClick={() => (setTabMenu(null), setTab('subscriptions'), load())}>Subscriptions</button>
                       <button onClick={() => (setTabMenu(null), setTab('creators'), load())}>Creators</button>
                       <button onClick={() => (setTabMenu(null), setTab('groups'), load())}>
                         Groups

@@ -382,6 +382,13 @@ export interface Settings {
   /** How wide the scrubbing preview popup shows, in pixels (the images themselves are
    *  captured and stored by the publisher — their size and quality are in the file). */
   vvshScrubWidth: number;
+  /**
+   * Remember where each video was left (on this device, per profile) and resume from
+   * there when it is opened again. On by default.
+   */
+  saveVideoPositions: boolean;
+  /** Forget saved playback positions older than this many hours (one week by default). */
+  videoPositionLifetimeHours: number;
   /** How history lists read: `pages` (Previous/Next) or `lazy` (more as you scroll). */
   historyMode: 'pages' | 'lazy';
   /** Keep debug logs of what the app asks of the nodes (Settings → Logs). Off by default. */

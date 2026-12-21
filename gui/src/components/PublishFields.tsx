@@ -19,7 +19,7 @@ import { AgeRatingPicker } from './AgeRatingPicker';
 import { useApp } from '../state';
 import { formatBytes, splitList, viewPath } from '../util';
 import { Chips, Switch, toggle } from './ui';
-import { cropPixels, fullFrameCrop, type CropState } from './videoCrop';
+import { THUMBNAIL_ASPECT_RATIO, cropPixels, fullFrameCrop, type CropState } from './videoCrop';
 
 const MAX_THUMB = 190 * 1024;
 
@@ -31,11 +31,21 @@ function canvasToDataUrl(canvas: HTMLCanvasElement): string {
   return canvas.toDataURL('image/jpeg', 0.3);
 }
 
-function drawScaledRegion(source: CanvasImageSource, sx: number, sy: number, width: number, height: number): string {
+function drawScaledRegion(
+  source: CanvasImageSource,
+  sx: number,
+  sy: number,
+  width: number,
+  height: number,
+  targetAspect?: number
+): string {
   const scale = Math.min(1, 640 / width);
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(width * scale));
-  canvas.height = Math.max(1, Math.round(height * scale));
+  canvas.height =
+    targetAspect && targetAspect > 0
+      ? Math.max(1, Math.round(canvas.width / targetAspect))
+      : Math.max(1, Math.round(height * scale));
   canvas.getContext('2d')!.drawImage(source, sx, sy, width, height, 0, 0, canvas.width, canvas.height);
   return canvasToDataUrl(canvas);
 }
@@ -96,27 +106,28 @@ async function captureVideoRegion(
     const region = cropPixels(crop ?? fullFrameCrop(), width, height);
     if (!region) return undefined;
     // Draw the source region itself (not the on-screen preview), so a tighter crop
-    // uses the video's full-resolution pixels up to the 640px thumbnail width.
-    return drawScaledRegion(video, region.x, region.y, region.width, region.height);
+    // uses the video's full-resolution pixels up to the 640px thumbnail width. The
+    // output canvas is kept at the published 16:9 thumbnail aspect.
+    return drawScaledRegion(video, region.x, region.y, region.width, region.height, THUMBNAIL_ASPECT_RATIO);
   } catch {
     return undefined;
   }
 }
 
 /**
- * Seeks a video to a time and captures the displayed frame within the same thumbnail
- * budget as imageThumbnail. Returns undefined instead of throwing so callers can keep
- * the form usable when a browser cannot show or draw that frame.
+ * Seeks a video to a time and captures the default centred 16:9 crop in the same
+ * thumbnail budget as imageThumbnail. Returns undefined instead of throwing so callers
+ * can keep the form usable when a browser cannot show or draw that frame.
  */
 export async function videoFrameThumbnail(video: HTMLVideoElement, seconds: number): Promise<string | undefined> {
   return captureVideoRegion(video, seconds, undefined);
 }
 
 /**
- * The crop-aware capture used by the frame picker: the cutout keeps the full frame's
- * aspect ratio and is drawn from the video's own pixels at the chosen time. The canvas
- * is capped at 640px wide (and never upscaled) and encoded under the same 190KB JPEG
- * budget as imageThumbnail.
+ * The crop-aware capture used by the frame picker: the cutout is always 16:9 and is
+ * drawn from the video's own pixels at the chosen time. The canvas is capped at 640px
+ * wide (and never upscaled), kept at 16:9, and encoded under the same 190KB JPEG budget
+ * as imageThumbnail.
  */
 export async function videoFrameCropThumbnail(
   video: HTMLVideoElement,

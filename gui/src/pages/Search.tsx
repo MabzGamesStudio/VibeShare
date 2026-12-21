@@ -20,6 +20,7 @@ import {
   type Rating,
 } from '../../../src/shared/taxonomy';
 import { api } from '../api';
+import { creatorMatchesToken, parseSearchQuery, topicMatchesToken, type SearchQueryParts } from '../../../src/shared/searchquery';
 import { Fields } from '../components/feed/Fields';
 import { Poster } from '../components/feed/Player';
 import { usePaged, useSentinel } from '../components/feed/usePaged';
@@ -63,6 +64,50 @@ interface SearchSettings {
   /** The trace id: with the same one (and the same parameters) the node repeats the
    *  exact same search (advanced). */
   trace: string;
+}
+
+// Creator account records use some short platform schemes; the source catalog (and the
+// filter picker) uses the canonical keys. Maps the former onto the latter.
+const ACCOUNT_PLATFORM_KEYS: Record<string, string> = {
+  yt: 'youtube',
+  dm: 'dailymotion',
+  ig: 'instagram',
+  ia: 'archive',
+  bsky: 'bluesky',
+  masto: 'mastodon',
+  sc: 'soundcloud',
+};
+const accountPlatformKey = (platform: string): string => ACCOUNT_PLATFORM_KEYS[platform] ?? platform;
+
+/** Whether a creator/group row survives the applicable exact filters and query tokens. */
+function creatorRowMatches(info: CreatorInfo, settings: SearchSettings, parts: SearchQueryParts): boolean {
+  if (settings.creators.length && !settings.creators.includes(info.id)) return false;
+  if (settings.blockedCreators.includes(info.id)) return false;
+  if (parts.creators.length && !parts.creators.every((token) => creatorMatchesToken(info, token))) return false;
+  // These content-only filters cannot be evaluated for a creator/group row: hide the
+  // row while one of them is active so a filtered search cannot smuggle in other kinds.
+  if (settings.formats.length || parts.formats.length || settings.topics.length || parts.topics.length) return false;
+  if (settings.rating || settings.disregard.length) return false;
+  if (settings.platforms.length) {
+    const accounts = info.accounts ?? [];
+    if (!settings.platforms.includes('vibeshare') && !accounts.some((account) => settings.platforms.includes(accountPlatformKey(account.platform)))) return false;
+  }
+  if (settings.blockedPlatforms.length) {
+    if (settings.blockedPlatforms.includes('vibeshare')) return false;
+    if ((info.accounts ?? []).some((account) => settings.blockedPlatforms.includes(accountPlatformKey(account.platform)))) return false;
+  }
+  return true;
+}
+
+/** Whether a topic row survives the applicable exact filters and query tokens. */
+function topicRowMatches(info: TopicInfo, settings: SearchSettings, parts: SearchQueryParts): boolean {
+  if (settings.topics.length && !settings.topics.some((topic) => topicMatchesToken(info, topic))) return false;
+  if (settings.blockedTopics.some((topic) => topicMatchesToken(info, topic))) return false;
+  if (parts.topics.length && !parts.topics.every((topic) => topicMatchesToken(info, topic))) return false;
+  if (settings.formats.length || parts.formats.length || settings.creators.length || parts.creators.length) return false;
+  if (settings.platforms.length || settings.blockedPlatforms.length) return false;
+  if (settings.rating || settings.disregard.length) return false;
+  return true;
 }
 
 const SESSION_KEY = 'vibeshare-search-settings';
@@ -208,6 +253,7 @@ export function SearchPage() {
     }
   }, [settings]);
   const set = (patch: Partial<SearchSettings>) => setSettings((current) => ({ ...current, ...patch }));
+  const queryParts = useMemo(() => parseSearchQuery(query), [query]);
 
   const [showFilters, setShowFilters] = useState(() => !query);
   const [matches, setMatches] = useState<CreatorInfo[]>([]);
@@ -254,16 +300,21 @@ export function SearchPage() {
         live = false;
       };
     }
-    api<{ creators: CreatorInfo[] }>(`/api/creators?q=${encodeURIComponent(query)}`)
+    // The creator/topic APIs return at most 24 fuzzy matches, so their query includes
+    // the applicable exact-token words (without the #/@/topic: prefixes) to put the
+    // wanted row among the candidates. The local exact filter below then decides.
+    const creatorQuery = [...queryParts.terms, ...queryParts.creators].join(' ');
+    const topicQuery = [...queryParts.terms, ...queryParts.topics].join(' ');
+    api<{ creators: CreatorInfo[] }>(`/api/creators?q=${encodeURIComponent(creatorQuery)}`)
       .then((result) => live && setMatches(result.creators))
       .catch(() => live && setMatches([]));
-    api<{ topics: TopicInfo[] }>(`/api/topics?q=${encodeURIComponent(query)}`)
+    api<{ topics: TopicInfo[] }>(`/api/topics?q=${encodeURIComponent(topicQuery)}`)
       .then((result) => live && setTopics(result.topics))
       .catch(() => live && setTopics([]));
     return () => {
       live = false;
     };
-  }, [query, armed]);
+  }, [queryParts, armed]);
 
   // A few creators and groups the filters offer as picks before anything is typed.
   useEffect(() => {
@@ -317,23 +368,28 @@ export function SearchPage() {
     if (settings.show.includes('creators')) {
       for (const info of matches) {
         if (info.kind === 'group') continue;
+        if (!creatorRowMatches(info, settings, queryParts)) continue;
         mixed.push({ type: 'creator', key: `c:${info.id}`, score: matchScore(info.name, query) + 15, info });
       }
     }
     if (settings.show.includes('groups')) {
       for (const info of matches) {
         if (info.kind !== 'group') continue;
+        if (!creatorRowMatches(info, settings, queryParts)) continue;
         mixed.push({ type: 'group', key: `g:${info.id}`, score: matchScore(info.name, query) + 10, info });
       }
     }
     if (settings.show.includes('topics')) {
-      for (const info of topics) mixed.push({ type: 'topic', key: `t:${info.id}`, score: matchScore(info.name, query) + 12, info });
+      for (const info of topics) {
+        if (!topicRowMatches(info, settings, queryParts)) continue;
+        mixed.push({ type: 'topic', key: `t:${info.id}`, score: matchScore(info.name, query) + 12, info });
+      }
     }
     const content = settings.show.includes('content')
       ? paged.items.map((item, index) => ({ type: 'content' as const, key: `x:${item.id}`, score: 250 - index * 2, item }))
       : [];
     return [...mixed, ...content].sort((a, b) => b.score - a.score);
-  }, [matches, topics, paged.items, query, settings.show]);
+  }, [matches, topics, paged.items, query, queryParts, settings]);
 
   // Pages: one screenful of the mixed list at a time — a page holds whatever blend of the
   // kinds matched (nine content results and a creator, five creators and five content…).

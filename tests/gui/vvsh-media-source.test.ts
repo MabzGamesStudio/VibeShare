@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   selectVvshMediaSource,
   vvshMseMime,
+  vvshRenditionCodecs,
   vvshSourceNeedsReopen,
   VVSH_MANAGED_MEDIA_SOURCE_NOTE,
   type VvshMediaSourceConstructor,
@@ -43,6 +44,24 @@ describe('VVSH MediaSource selection', () => {
     assert.equal(vvshMseMime('opus,vorbis'), 'audio/webm; codecs="opus,vorbis"');
     assert.equal(vvshMseMime('opus,vp9'), 'video/webm; codecs="opus,vp9"');
     assert.equal(vvshMseMime('av01.0.04M.08,opus'), 'video/webm; codecs="av01.0.04M.08,opus"');
+  });
+
+  it('picks per-rendition codecs: audio-only rows are Opus only, video rows use the file codecs', () => {
+    assert.equal(vvshRenditionCodecs('vp9,opus', { audioOnly: true }), 'opus');
+    assert.equal(vvshRenditionCodecs('vp9,opus', { audioOnly: false }), 'vp9,opus');
+    assert.equal(vvshRenditionCodecs('vp9,opus', {}), 'vp9,opus');
+    assert.equal(vvshRenditionCodecs('opus', undefined), 'opus');
+    assert.equal(vvshRenditionCodecs(undefined, undefined), undefined);
+    // A mixed file's rows resolve to different SourceBuffer MIME types.
+    assert.equal(vvshMseMime(vvshRenditionCodecs('vp9,opus', { audioOnly: true })), AUDIO_MIME);
+    assert.equal(vvshMseMime(vvshRenditionCodecs('vp9,opus', { audioOnly: false })), MIME);
+    const classic = fakeSource(true);
+    const managed = fakeSource(true);
+    const video = selectVvshMediaSource(true, vvshRenditionCodecs('vp9,opus', { audioOnly: false }), { MediaSource: classic, ManagedMediaSource: managed });
+    const audio = selectVvshMediaSource(true, vvshRenditionCodecs('vp9,opus', { audioOnly: true }), { MediaSource: classic, ManagedMediaSource: managed });
+    assert.equal(video.ok && video.mime, MIME);
+    assert.equal(audio.ok && audio.mime, AUDIO_MIME);
+    assert.deepEqual(classic.calls, [MIME, AUDIO_MIME], 'each row probes with its own MIME');
   });
 
   it('probes classic and managed sources with audio/webm for an audio-only stream', () => {
@@ -225,6 +244,14 @@ describe('VVSH MediaSource selection', () => {
 });
 
 describe('VVSH MediaSource resume', () => {
+  it('reopens when the row changes SourceBuffer MIME (video ↔ audio-only), even with a ready source', () => {
+    assert.equal(vvshSourceNeedsReopen({ initHash: 'a', ready: true, mime: MIME }, 'a', MIME), false);
+    assert.equal(vvshSourceNeedsReopen({ initHash: 'a', ready: true, mime: MIME }, 'a', AUDIO_MIME), true);
+    assert.equal(vvshSourceNeedsReopen({ initHash: 'b', ready: true, mime: MIME }, 'a', MIME), true);
+    // Old callers/tests without a MIME keep the init-hash-only behaviour.
+    assert.equal(vvshSourceNeedsReopen({ initHash: 'a', ready: true, mime: MIME }, 'a'), false);
+  });
+
   it('reopens a source whose open or first chunks never finished', () => {
     assert.equal(vvshSourceNeedsReopen(null, 'init-a'), true);
     assert.equal(vvshSourceNeedsReopen({ initHash: 'init-a', ready: false }, 'init-a'), true);

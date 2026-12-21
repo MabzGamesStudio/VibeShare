@@ -1936,6 +1936,322 @@ function Crawler() {
   );
 }
 
+interface SubscriptionPlatformView {
+  platform: string;
+  label: string;
+  status: 'pending' | 'error' | 'done';
+  lastFetchedAt?: string;
+  readyAt?: string;
+  error?: string;
+}
+
+interface SubscriptionQueueItemView {
+  id: string;
+  name: string;
+  kind: string;
+  group: boolean;
+  blocked: boolean;
+  accounts: { platform: string; handle: string; url?: string }[];
+  platforms: SubscriptionPlatformView[];
+  done: number;
+  total: number;
+  status: 'pending' | 'error' | 'done' | 'no-platforms';
+  working: boolean;
+}
+
+interface SubscriptionsQueueView {
+  items: SubscriptionQueueItemView[];
+  order: string[];
+  running: boolean;
+  working: string[];
+  summary: { checked: number; added: number; pending: number };
+  budgets: {
+    maxCreatorsPerRun: number;
+    maxCallsPerRun: number;
+    maxRunSeconds: number;
+    refreshHours: number;
+    adapters: { id: string; label: string; dailyLimit: number; used: number; crawl: number; search: number; remaining: number; pausedUntil?: string }[];
+  };
+  enabled: boolean;
+}
+
+interface SubscriptionPickCreator {
+  id: string;
+  name: string;
+  kind?: string;
+}
+
+interface SubscriptionPickGroup {
+  id: string;
+  name: string;
+  members?: string[];
+}
+
+/** The Subscriptions queue under Catalog: order, add creators/groups, delete, live fetch status. */
+function SubscriptionsQueue() {
+  const [view, setView] = useState<SubscriptionsQueueView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [toast, show] = useToast();
+  const [query, setQuery] = useState('');
+  const [creators, setCreators] = useState<SubscriptionPickCreator[]>([]);
+  const [groups, setGroups] = useState<SubscriptionPickGroup[]>([]);
+  const [creatorPick, setCreatorPick] = useState('');
+  const [groupPick, setGroupPick] = useState('');
+  const [dragId, setDragId] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setView(await admin<SubscriptionsQueueView>('/v1/admin/subscriptions'));
+      setError(null);
+    } catch (e) {
+      setError(message(e));
+    }
+  }, []);
+
+  // Poll so the queue, per-platform progress and running state update while the job works.
+  useEffect(() => {
+    void refresh();
+    const timer = setInterval(() => void refresh(), 2000);
+    return () => clearInterval(timer);
+  }, [refresh]);
+
+  // Picker lists: creators and groups from the existing admin endpoints.
+  useEffect(() => {
+    let live = true;
+    const timer = setTimeout(async () => {
+      try {
+        const [foundCreators, foundGroups] = await Promise.all([
+          admin<{ creators: SubscriptionPickCreator[] }>(`/v1/admin/creators?limit=100&q=${encodeURIComponent(query)}`),
+          admin<{ groups: SubscriptionPickGroup[] }>(`/v1/admin/groups?q=${encodeURIComponent(query)}`),
+        ]);
+        if (!live) return;
+        setCreators(foundCreators.creators ?? []);
+        setGroups(foundGroups.groups ?? []);
+      } catch (e) {
+        if (live) setError(message(e));
+      }
+    }, 150);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [query]);
+
+  const reorder = async (ids: string[]) => {
+    try {
+      const next = await admin<SubscriptionsQueueView>('/v1/admin/subscriptions/order', { method: 'PUT', body: { ids } });
+      setView(next);
+    } catch (e) {
+      show(message(e));
+    }
+  };
+
+  const move = (index: number, delta: number) => {
+    if (!view) return;
+    const target = index + delta;
+    if (target < 0 || target >= view.items.length) return;
+    const ids = view.items.map((item) => item.id);
+    const [moved] = ids.splice(index, 1);
+    ids.splice(target, 0, moved);
+    void reorder(ids);
+  };
+
+  const dropOn = (targetId: string) => {
+    if (!view || !dragId || dragId === targetId) return;
+    const ids = view.items.map((item) => item.id).filter((id) => id !== dragId);
+    const at = ids.indexOf(targetId);
+    ids.splice(at < 0 ? ids.length : at, 0, dragId);
+    setDragId(null);
+    void reorder(ids);
+  };
+
+  const add = async (ids: string[]) => {
+    if (!ids.length) return;
+    try {
+      const next = await admin<SubscriptionsQueueView & { added: string[]; alreadyQueued: string[]; skipped: { id: string; reason: string }[] }>(
+        '/v1/admin/subscriptions',
+        { body: { ids } }
+      );
+      setView(next);
+      setCreatorPick('');
+      setGroupPick('');
+      const skipped = next.skipped?.length ? `; skipped ${next.skipped.map((entry) => entry.reason).join(', ')}` : '';
+      show(`${next.added.length} queued${next.alreadyQueued.length ? `, ${next.alreadyQueued.length} already queued` : ''}${skipped}`);
+    } catch (e) {
+      show(message(e));
+    }
+  };
+
+  const remove = async (id: string) => {
+    try {
+      const next = await admin<SubscriptionsQueueView>('/v1/admin/subscriptions/' + encodeURIComponent(id), { method: 'DELETE' });
+      setView(next);
+    } catch (e) {
+      show(message(e));
+    }
+  };
+
+  if (!view) return error ? <div className="banner danger">{error}</div> : <Loading />;
+  const budgets = view.budgets;
+  const shownAdapters = budgets.adapters.filter((adapter) => adapter.dailyLimit > 0 || adapter.used > 0);
+
+  return (
+    <div className="form-stack">
+      {error && <div className="banner warn small">{error}</div>}
+      {toast && <div className="banner info small">{toast}</div>}
+      <div className="card form-stack">
+        <div className="row between">
+          <div>
+            <h3>Subscriptions queue</h3>
+            <p className="small muted">
+              Creators waiting for their latest-content lookups. A creator leaves the queue only when every one of its platforms has completed
+              successfully; errors and budget/refresh-window waits stay queued for retry.
+            </p>
+          </div>
+          <span className="small">{view.running ? 'Running' : 'Idle'}</span>
+        </div>
+        <div className="small">
+          Run caps: {budgets.maxCreatorsPerRun} creators · {budgets.maxCallsPerRun} platform calls · {budgets.maxRunSeconds}s · refresh window{' '}
+          {budgets.refreshHours}h · checked {view.summary.checked}, added {view.summary.added} last run
+        </div>
+        {shownAdapters.length > 0 && (
+          <div className="small muted" style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+            {shownAdapters.map((adapter) => (
+              <span key={adapter.id} title={`crawl ${adapter.crawl} · search ${adapter.search}`}>
+                {adapter.label}: {adapter.remaining}/{adapter.dailyLimit} left
+                {adapter.pausedUntil ? ' (paused)' : ''}
+              </span>
+            ))}
+          </div>
+        )}
+        {!view.enabled && <div className="banner warn small">The crawler is turned off, so queued creators stay pending until it is enabled.</div>}
+      </div>
+
+      <div className="card form-stack">
+        <h3>Add creators or groups</h3>
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search creators, ids or groups"
+            style={{ flex: 1, minWidth: 180 }}
+          />
+          <select value={creatorPick} onChange={(e) => setCreatorPick(e.target.value)} style={{ width: 'auto', minWidth: 180 }}>
+            <option value="">Pick a creator…</option>
+            {creators.map((creator) => (
+              <option key={creator.id} value={creator.id}>
+                {creator.name} ({creator.id.slice(0, 28)})
+              </option>
+            ))}
+          </select>
+          <button disabled={!creatorPick} onClick={() => void add([creatorPick])}>
+            Add creator
+          </button>
+          <select value={groupPick} onChange={(e) => setGroupPick(e.target.value)} style={{ width: 'auto', minWidth: 160 }}>
+            <option value="">Pick a group…</option>
+            {groups.map((group) => (
+              <option key={group.id} value={group.id}>
+                {group.name} ({group.members?.length ?? 0})
+              </option>
+            ))}
+          </select>
+          <button disabled={!groupPick} onClick={() => void add([groupPick])}>
+            Add group
+          </button>
+        </div>
+        <p className="small muted">A group expands to its member creators; adding starts the job when it is idle.</p>
+      </div>
+
+      {view.items.length === 0 ? (
+        <div className="card">
+          <p className="small muted">Nothing queued. Add a creator or group above; client subscriptions feed visits also use this queue.</p>
+        </div>
+      ) : (
+        <div className="card" style={{ padding: 0, overflowX: 'auto' }}>
+          <table className="table">
+            <thead>
+              <tr>
+                <th style={{ width: 28 }} />
+                <th style={{ width: 36 }}>#</th>
+                <th>Creator</th>
+                <th>Platforms and fetch status</th>
+                <th style={{ width: 160 }}>Move / remove</th>
+              </tr>
+            </thead>
+            <tbody>
+              {view.items.map((item, index) => (
+                <tr
+                  key={item.id}
+                  draggable
+                  onDragStart={() => setDragId(item.id)}
+                  onDragEnd={() => setDragId(null)}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={() => dropOn(item.id)}
+                  style={{ opacity: dragId === item.id ? 0.5 : 1 }}
+                >
+                  <td className="small muted" title="Drag to reorder" style={{ cursor: 'grab' }}>
+                    ≡
+                  </td>
+                  <td className="small">{index + 1}</td>
+                  <td>
+                    <strong>{item.name}</strong>
+                    <div className="mono tiny">{item.id}</div>
+                    <div className="small muted">
+                      {item.group ? 'group' : item.kind}
+                      {item.blocked ? ' · blocked' : ''}
+                      {item.working ? ' · fetching now' : ''}
+                    </div>
+                    {item.accounts.length > 0 && (
+                      <div className="small muted">
+                        {item.accounts.map((account) => `${account.platform}:${account.handle}`).join(' · ')}
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    {item.platforms.length === 0 ? (
+                      <span className="small muted">No platform lookups — removed on the next run</span>
+                    ) : (
+                      item.platforms.map((platform) => (
+                        <div key={platform.platform} className="small">
+                          <span className="mono tiny">{platform.platform}</span>{' '}
+                          <span
+                            style={{
+                              color: platform.status === 'error' ? 'var(--danger, #c0392b)' : platform.status === 'done' ? 'var(--ok, #2e7d32)' : undefined,
+                            }}
+                          >
+                            {platform.status === 'done' ? 'done' : platform.status === 'error' ? 'error' : 'pending'}
+                          </span>
+                          {platform.status === 'pending' && platform.readyAt ? ` · due ${new Date(platform.readyAt).toLocaleTimeString()}` : ''}
+                          {platform.lastFetchedAt ? ` · last ${new Date(platform.lastFetchedAt).toLocaleString()}` : ''}
+                          {platform.error ? <span className="muted"> · {platform.error}</span> : null}
+                        </div>
+                      ))
+                    )}
+                  </td>
+                  <td>
+                    <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
+                      <button className="small" disabled={index === 0} onClick={() => move(index, -1)} title="Move up">
+                        ↑
+                      </button>
+                      <button className="small" disabled={index === view.items.length - 1} onClick={() => move(index, 1)} title="Move down">
+                        ↓
+                      </button>
+                      <button className="small" onClick={() => void remove(item.id)} title="Remove from queue">
+                        Delete
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AlgorithmTabs({ tab }: { tab: string }) {
   if (tab === 'crawler') return <Crawler />;
   if (tab === 'apis') return <ApiKeys />;
@@ -1951,6 +2267,7 @@ export function AlgorithmTabs({ tab }: { tab: string }) {
   if (tab === 'creators') return <Creators />;
   if (tab === 'groups') return <Groups />;
   if (tab === 'groups-topics') return <Topics />;
+  if (tab === 'subscriptions') return <SubscriptionsQueue />;
   if (tab === 'comments') return <CommentsTab />;
   return null;
 }

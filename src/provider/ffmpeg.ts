@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { log } from '../shared/node/log.js';
 import type { TraceStore } from '../shared/node/tracing-node.js';
-import { isAudioOnlyVvsh, validateVvshConfig, vvshPlan, type VvshBuildConfig } from '../shared/vvsh-encode.js';
+import { validateVvshConfig, vvshPlan, type VvshBuildConfig } from '../shared/vvsh-encode.js';
 import { countClusterFrames, splitWebm } from '../shared/webm.js';
 import {
   currentEncoderConfig,
@@ -295,11 +295,13 @@ async function encodeRenditions(
   chunkCount: number,
   onProgress: ((rendition: number, chunk: number, fraction: number) => void) | undefined,
   traces: TraceStore | undefined,
-  hardware: HardwareSelection | undefined,
-  audioOnly = false
+  hardware: HardwareSelection | undefined
 ): Promise<Record<string, Uint8Array[]>> {
   const output: Record<string, Uint8Array[]> = {};
   for (const [renditionIndex, rendition] of config.bitrates.entries()) {
+    // Each row picks its own encode: a video row (with optional hardware VP9), or an
+    // audio-only row with libopus and no video stream at all. Mixed builds use both.
+    const audioOnly = rendition.audioOnly === true;
     const dir = await mkdtemp(join(tmpdir(), 'vibeshare-ffmpeg-'));
     try {
       const args = renditionArgs(config, rendition, totalSeconds, hardware, join(dir, 'chunk-%06d.webm'), audioOnly);
@@ -393,11 +395,12 @@ export async function transcodeVvshFfmpeg(
 ): Promise<Record<string, Uint8Array[]>> {
   if (!source.length) throw new Error('The uploaded video is empty');
   validateVvshConfig(config);
-  const audioOnly = isAudioOnlyVvsh(config);
+  const hasVideo = config.bitrates.some((rendition) => rendition.audioOnly !== true);
   const probe = await probeEncoder(currentEncoderConfig(), { traces });
-  // Audio-only needs libopus only; the video path still requires libvpx-vp9 + libopus.
-  if (audioOnly ? !probe.audioUsable : !probe.usable) {
-    throw new Error(audioOnly ? 'FFmpeg with libopus is not available' : 'FFmpeg with libvpx-vp9 and libopus is not available');
+  // A stream with any video row needs libvpx-vp9 + libopus; an all-audio stream needs
+  // libopus only (and may run on an FFmpeg build with no VP9 encoder at all).
+  if (hasVideo ? !probe.usable : !probe.audioUsable) {
+    throw new Error(hasVideo ? 'FFmpeg with libvpx-vp9 and libopus is not available' : 'FFmpeg with libopus is not available');
   }
   const { chunkCount } = vvshPlan(totalSeconds, config);
   const executable = probe.executable.path;
@@ -413,10 +416,10 @@ export async function transcodeVvshFfmpeg(
         onProgress(rendition, chunk, fraction);
       }
     : undefined;
-  const hardware = audioOnly ? undefined : hardwareFor(probe);
+  const hardware = hasVideo ? hardwareFor(probe) : undefined;
   if (hardware) {
     try {
-      return await encodeRenditions(executable, source, config, totalSeconds, chunkCount, report, traces, hardware, audioOnly);
+      return await encodeRenditions(executable, source, config, totalSeconds, chunkCount, report, traces, hardware);
     } catch (error) {
       // A hardware encoder can pass its probe and still reject a particular input or
       // fail to cut chunks on keyframes. Never fail the conversion for that: retry the
@@ -429,5 +432,5 @@ export async function transcodeVvshFfmpeg(
       });
     }
   }
-  return encodeRenditions(executable, source, config, totalSeconds, chunkCount, report, traces, undefined, audioOnly);
+  return encodeRenditions(executable, source, config, totalSeconds, chunkCount, report, traces, undefined);
 }

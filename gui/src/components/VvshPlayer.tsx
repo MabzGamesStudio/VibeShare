@@ -6,18 +6,27 @@
 // player while the bytes still arrive chunk by chunk.
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Download, FileDown, Gauge, Layers, Maximize2, Minimize2, Pause, Play, Volume2, VolumeX } from 'lucide-react';
-import { chunkAt, pathToChunk, previewAt, serializeVvshFile, type VvshFile } from '../../../src/shared/vvsh.js';
+import { chunkAt, pathToChunk, previewAt, serializeVvshFile, type VvshFile, type VvshRendition } from '../../../src/shared/vvsh.js';
 import { readClusterTimecode, webmClusters, webmStandaloneInit } from '../../../src/shared/webm';
 import { assembleVvshWebm, decodeVvshChunk, decodeVvshFrames, exportVvshStream, playableVvshWebmChunk } from '../../../src/shared/vvsh-encode.js';
 import { fromBase64url, base64url } from '../../../src/shared/encoding.js';
 import { api, errorMessage, streamUrl } from '../api';
 import { debugLog, setDebugLogs } from '../log';
 import { useApp } from '../state';
-import { selectVvshMediaSource, VVSH_MANAGED_MEDIA_SOURCE_NOTE, vvshSourceNeedsReopen } from './vvshMediaSource';
+import { selectVvshMediaSource, VVSH_MANAGED_MEDIA_SOURCE_NOTE, vvshRenditionCodecs, vvshSourceNeedsReopen } from './vvshMediaSource';
 import { vvshIsIOS, vvshIOSFullscreenAction, vvshMetadataSeek, type VvshIOSFullscreenVideo } from './vvshPlayback';
 import { nativeControlsMayHide } from './nativeVideoPlayback';
 import { createVvshWindowScheduler, type VvshWindowRequest } from './vvshWindow';
 import { chooseLowerVvshQuality } from './vvshQuality';
+import {
+  WATCH_POSITION_MIN_RESUME_SECONDS,
+  WATCH_POSITION_SAVE_INTERVAL_MS,
+  clearWatchPosition,
+  isWatchPositionResumable,
+  readWatchPosition,
+  writeWatchPosition,
+  type WatchPositionSettings,
+} from '../watchPosition';
 
 const VIDEO_EXT = /\.(mp4|m4v|webm|mov|mkv|ogv|avi|wav|mp3|m4a|ogg)$/i;
 const EXT_BY_MIME: Record<string, string> = {
@@ -144,7 +153,7 @@ async function fetchObject(nodeId: string, hash: string): Promise<Uint8Array> {
   return fromBase64url(answer.data);
 }
 
-export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshFile; name: string }) {
+export function VvshPlayer({ nodeId, file, name, contentId }: { nodeId: string; file: VvshFile; name: string; contentId?: string }) {
   const meta = file.meta;
   const { state } = useApp();
   // Chunks keep downloading this far ahead while the video plays (Settings → prefetch).
@@ -152,6 +161,32 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   // Where the player starts: 'auto' fits the network, 'highest'/'lowest' pin it (Settings).
   const defaultQuality = String(state?.settings?.vvshDefaultQuality ?? 'auto');
   const video = useRef<HTMLVideoElement | null>(null);
+  // The saved-position target: content, profile and settings all travel in one ref so the
+  // event handlers below always read the current ones without re-subscribing.
+  const positionRef = useRef<{ contentId: string; profileId: string; settings?: WatchPositionSettings }>({
+    contentId: contentId ?? '',
+    profileId: state?.activeProfile ?? '',
+    settings: state?.settings,
+  });
+  positionRef.current = { contentId: contentId ?? '', profileId: state?.activeProfile ?? '', settings: state?.settings };
+  const lastSavedAtRef = useRef(0);
+  /**
+   * Remember the current spot unless it is before the resume floor. Skipping positions
+   * under the floor is deliberate: while a reopened video is still fetching its target
+   * chunk its currentTime is 0, and saving that would erase the position being resumed.
+   */
+  const savePosition = (force = false) => {
+    const v = video.current;
+    const target = positionRef.current;
+    if (!v || !target.contentId || !target.profileId || !target.settings) return;
+    if (!Number.isFinite(v.currentTime) || v.currentTime < WATCH_POSITION_MIN_RESUME_SECONDS) return;
+    const now = Date.now();
+    if (!force && now - lastSavedAtRef.current < WATCH_POSITION_SAVE_INTERVAL_MS) return;
+    const duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : meta.totalSeconds;
+    if (writeWatchPosition(target.profileId, target.contentId, v.currentTime, duration, target.settings)) {
+      lastSavedAtRef.current = now;
+    }
+  };
 
   // iPhone/iPad Safari shows native video controls; the custom ones move below the picture
   // there, while Macs and other desktops keep the overlay.
@@ -218,11 +253,21 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     if (!v || !alive.current || !playIntent.current || scrubbingRef.current) return;
     void v.play().catch(() => undefined);
   };
-  const sourceChoice = selectVvshMediaSource(segmented, meta.codecs);
-  const mseOk = sourceChoice.ok;
+  // The player starts on the highest video encoding (audio-only rows stay selectable in
+  // the quality menu). Every row picks its own MSE codec list and MIME type: audio-only
+  // rows are `audio/webm; codecs="opus"`, video rows use the file's video codecs. A mixed
+  // file therefore uses different SourceBuffer types per rendition, and a switch may need
+  // a new MediaSource constructor (classic vs managed) as well.
+  const renditionFor = (id: string): VvshRendition => meta.bitrates.find((entry) => entry.id === id) ?? meta.bitrates[0];
+  const videoRenditions = meta.bitrates.filter((entry) => entry.audioOnly !== true);
+  const defaultRendition = videoRenditions[0] ?? meta.bitrates[0];
+  const defaultLowestRendition = videoRenditions.length ? videoRenditions[videoRenditions.length - 1] : meta.bitrates[meta.bitrates.length - 1];
+  const renditionCodecs = (entry: VvshRendition) => vvshRenditionCodecs(meta.codecs, entry);
+  const choiceFor = (entry: VvshRendition) => selectVvshMediaSource(segmented, renditionCodecs(entry));
+  const sourceChoice = choiceFor(defaultRendition);
+  const mseOk = meta.bitrates.some((entry) => choiceFor(entry).ok);
   const mseMime = sourceChoice.mime;
-  // ManagedMediaSource (only after classic MediaSource could not play this stream) drives
-  // buffering with startstreaming/endstreaming, and must never auto-download every chunk.
+  // ManagedMediaSource on the default video row; each source carries its own managed flag.
   const mmsOnly = sourceChoice.ok && sourceChoice.kind === 'managed';
   const mmsStreaming = useRef(false);
   // Each attempt to open a MediaSource gets a number so a slow, failed open can tell
@@ -234,6 +279,12 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     source: MediaSource;
     buffer: SourceBuffer | null;
     initHash: string;
+    /** The SourceBuffer MIME this source was opened for (video/webm or audio/webm). */
+    mime: string;
+    /** This source uses ManagedMediaSource (not classic MediaSource). */
+    managed: boolean;
+    /** This source plays an audio-only row. */
+    audioOnly: boolean;
     requested: Set<number>;
     appended: Set<number>;
     /** Downloaded chunks waiting for their turn in timeline order (parallel prefetch). */
@@ -282,9 +333,9 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       // The queue head stays in place, so these bytes are not lost. Neither kind of MSE
       // turns a rejected append into a download of every chunk: the error says what
       // happened and a seek (or startstreaming on a managed source) retries the append.
-      debugLog('error', `${mmsOnly ? 'ManagedMediaSource' : 'MediaSource'} append rejected — ${errorMessage(error)}`);
+      debugLog('error', `${st.managed ? 'ManagedMediaSource' : 'MediaSource'} append rejected — ${errorMessage(error)}`);
       setError(
-        `A video chunk could not be buffered (${errorMessage(error)}). The video was not downloaded automatically; seek to try again.`
+        `A ${st.audioOnly ? 'audio' : 'video'} chunk could not be buffered (${errorMessage(error)}). The video was not downloaded automatically; seek to try again.`
       );
       return;
     }
@@ -416,14 +467,14 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     if (!live()) return;
     // A managed source tells us when it wants data (startstreaming) and when it has
     // enough (endstreaming); fetching during the quiet stretch would defeat that.
-    if (mmsOnly && (!st.ready || !mmsStreaming.current)) return;
+    if (st.managed && (!st.ready || !mmsStreaming.current)) return;
     // 60 s ahead at 1× is 60 s of media, but at 2× the viewer consumes it in 30 s. Scale
     // the window by playbackRate so the buffer covers the same wall-clock time.
     const playbackRate = Math.max(0.25, Number(video.current?.playbackRate) || 1);
     const ahead = Math.max(meta.chunkSeconds, prefetchSeconds * playbackRate);
     let loggedRange = '';
     while (live()) {
-      if (mmsOnly && !mmsStreaming.current) return;
+      if (st.managed && !mmsStreaming.current) return;
       const v = video.current;
       const playhead = v && Number.isFinite(v.currentTime) ? v.currentTime : at;
       const from = chunkAt(meta, playhead);
@@ -468,6 +519,8 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         const totalBytes = qualitySamples.current.reduce((total, sample) => total + sample.bytes, 0);
         const totalMs = qualitySamples.current.reduce((total, sample) => total + sample.ms, 0);
         const bytesPerSecond = totalMs > 0 ? totalBytes / (totalMs / 1000) : 0;
+        // Auto quality only steps among rows of the active row's kind (chooseLowerVvshQuality
+        // keeps video rows and audio-only rows separate), so it never turns a video into audio.
         const lower = chooseLowerVvshQuality(meta.bitrates, active.current, bytesPerSecond, playbackRate);
         const switchQuality = switchToRef.current;
         if (lower && switchQuality) {
@@ -504,16 +557,22 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
 
   /** Opens a MediaSource for one encoding and plays from a moment of the video at once. */
   const mseOpen = async (id: string, at: number) => {
-    if (!sourceChoice.ok) {
-      setError('This browser cannot play this stream in chunks.');
+    const rendition = renditionFor(id);
+    const choice = choiceFor(rendition);
+    if (!choice.ok) {
+      setError(`This browser cannot play this encoding in chunks: ${choice.reason}`);
       return;
     }
-    const rendition = meta.bitrates.find((entry) => entry.id === id) ?? meta.bitrates[0];
-    const source = new sourceChoice.ctor() as MediaSource;
+    const managedMode = choice.kind === 'managed';
+    const mime = choice.mime;
+    const source = new choice.ctor() as MediaSource;
     const st = {
       source,
       buffer: null as SourceBuffer | null,
       initHash: rendition.initHash ?? '',
+      mime,
+      managed: managedMode,
+      audioOnly: rendition.audioOnly === true,
       requested: new Set<number>(),
       appended: new Set<number>(),
       fetched: new Map<number, { bytes: Uint8Array; note: string }>(),
@@ -544,7 +603,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     // The events must be in place before the source is given to the element, or the
     // first startstreaming could be missed. On a managed source there is no fallback
     // to the assembled file: leave the browser without chunks and it must report why.
-    const managed = mmsOnly ? (source as unknown as ManagedMediaSourceLike) : null;
+    const managed = managedMode ? (source as unknown as ManagedMediaSourceLike) : null;
     if (managed) {
       managed.addEventListener('startstreaming', () => {
         if (mse.current !== st || !alive.current) return;
@@ -592,10 +651,10 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     // Attaching the buffer is still part of opening the source; if even that fails the
     // caller tears the source down and a later attempt can open a fresh one.
     source.duration = meta.totalSeconds;
-    st.buffer = source.addSourceBuffer(mseMime);
+    st.buffer = source.addSourceBuffer(mime);
     st.buffer.onerror = () => {
       if (mse.current !== st) return;
-      setError('The browser rejected a video chunk while buffering it');
+      setError(`The browser rejected a ${st.audioOnly ? 'audio' : 'video'} chunk while buffering it`);
     };
     // From here on the source is open: a failure fetching or appending the first chunks
     // is recoverable (a seek retries it), so keep mse.current instead of tearing the
@@ -625,17 +684,18 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       debugLog('error', `MediaSource: ${errorMessage(error)}`);
       setError(
         `The video chunks could not play: ${errorMessage(error)}.` +
-          (mmsOnly ? ` ${VVSH_MANAGED_MEDIA_SOURCE_NOTE}. The video was not downloaded automatically; seek to try again.` : ' Seek to try again.')
+          (managedMode ? ` ${VVSH_MANAGED_MEDIA_SOURCE_NOTE}. The video was not downloaded automatically; seek to try again.` : ' Seek to try again.')
       );
     }
   };
   // 'auto' (the default) keeps the best encoding the measured download speed can carry.
+  // Start on the highest video row when there is one; audio-only rows are chosen explicitly.
   const [rendition, setRendition] = useState<string>(() => {
-    if (defaultQuality === 'highest') return meta.bitrates[0].id;
-    if (defaultQuality === 'lowest') return meta.bitrates[meta.bitrates.length - 1].id;
+    if (defaultQuality === 'highest') return defaultRendition.id;
+    if (defaultQuality === 'lowest') return defaultLowestRendition.id;
     return 'auto';
   });
-  const active = useRef(rendition === 'auto' ? meta.bitrates[0].id : rendition);
+  const active = useRef(rendition === 'auto' ? defaultRendition.id : rendition);
   const autoRef = useRef(rendition === 'auto');
 
   const [seconds, setSeconds] = useState(0);
@@ -671,7 +731,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     if (!alive.current || native.current || fallback.current) return;
     const st = mse.current;
     if (!st) return;
-    if (mmsOnly) mmsStreaming.current = true;
+    if (st.managed) mmsStreaming.current = true;
     msePump();
     if (!st.ready) return;
     const at = video.current?.currentTime ?? seconds;
@@ -727,6 +787,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       );
     }
     return () => {
+      savePosition(true);
       alive.current = false;
       playIntent.current = false;
       pendingSeek.current = null;
@@ -934,7 +995,15 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         return;
       }
       if (mseOk) {
-        // Segments from the new encoding simply carry on at the playhead.
+        // Each row has its own codec list/MIME; refuse a row this browser cannot play
+        // instead of opening a SourceBuffer that will reject every chunk.
+        const choice = choiceFor(renditionFor(id));
+        if (!choice.ok) {
+          setError(`This browser cannot play this encoding: ${choice.reason}`);
+          return;
+        }
+        // Segments from the new encoding simply carry on at the playhead; playFrom opens
+        // the right SourceBuffer (reopening when init or MIME changes) for this row.
         active.current = id;
         if (!autoRef.current) setRendition(id);
         await playFrom(at);
@@ -973,14 +1042,27 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         }
         return;
       }
+      // The row being played decides the MSE codec list and MIME. For a mixed file the
+      // default video row may be playable while an audio-only row needs a different
+      // SourceBuffer type (or even a different constructor); that is resolved per row.
+      const want = renditionFor(active.current);
+      const wantChoice = choiceFor(want);
       debugLog(
         'seek',
         `seek to ${at.toFixed(1)}s → chunk ${chunkAt(meta, at)}` +
-          (mseOk
+          (wantChoice.ok
             ? ` · sparse: this chunk plus the ${prefetchSeconds}s window ahead`
-            : ` · ${meta.codec} cannot play in chunks on this browser — it will not be downloaded whole`)
+            : ` · ${meta.codec} cannot play this encoding in chunks on this browser — it will not be downloaded whole`)
       );
       if (mseOk) {
+        if (!wantChoice.ok) {
+          pendingSeek.current = null;
+          debugLog('play', `no chunk path for ${want.id}: ${wantChoice.reason}`);
+          setError(
+            `This browser cannot play this encoding in chunks: ${wantChoice.reason}. ${VVSH_MANAGED_MEDIA_SOURCE_NOTE}. It was not downloaded automatically; pick another encoding or re-publish/re-convert it.`
+          );
+          return;
+        }
         // Sparse playback: the chunk that moment needs goes first, and only the window
         // ahead follows — nothing between the old position and the new one is fetched.
         setError(null);
@@ -990,7 +1072,6 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         const seek = ++seekEpoch.current;
         const still = () => alive.current && seekEpoch.current === seek;
         windowScheduler.current?.invalidate();
-        const want = meta.bitrates.find((entry) => entry.id === active.current) ?? meta.bitrates[0];
         const st = mse.current;
         const playNow = () => {
           const v = video.current;
@@ -1004,7 +1085,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         // already passed, so resuming it would wait for a window it can never request.
         // Reopen instead; the old source's listeners and loops ignore it once mse.current
         // points at the new source.
-        if (vvshSourceNeedsReopen(st, want.initHash ?? '')) {
+        if (vvshSourceNeedsReopen(st, want.initHash ?? '', wantChoice.mime)) {
           const attempt = ++openAttempt.current;
           try {
             await mseOpen(active.current, at);
@@ -1020,8 +1101,8 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
             mse.current = null;
             mmsStreaming.current = false;
             setError(
-              `The video chunks could not play: ${errorMessage(error)}.` +
-                (mmsOnly
+              `The chunks could not play: ${errorMessage(error)}.` +
+                (wantChoice.kind === 'managed'
                   ? ` ${VVSH_MANAGED_MEDIA_SOURCE_NOTE}. The video was not downloaded automatically; seek to try again.`
                   : ' Seek to try again.')
             );
@@ -1042,7 +1123,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
           // and leaving the new playhead waiting. A stale old waiter drops its append.
           await mseWant(chunkAt(meta, at), active.current, still, true);
           if (!still() || mse.current !== st) return;
-          if (mmsOnly) {
+          if (st.managed) {
             // An explicit seek is fresh demand: after endstreaming, fetch the target and
             // the window ahead without waiting for a startstreaming/waiting event. A later
             // endstreaming still turns this off, and mseWindow rechecks the flag per chunk.
@@ -1060,8 +1141,8 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
           // already buffered) so seeking again resumes instead of opening a new one.
           debugLog('error', `MediaSource: ${errorMessage(error)}`);
           setError(
-            `The video chunks could not be fetched or resumed: ${errorMessage(error)}.` +
-              (mmsOnly ? ' The video was not downloaded automatically; seek to try again.' : ' Seek to try again.')
+            `The chunks could not be fetched or resumed: ${errorMessage(error)}.` +
+              (st.managed ? ' The video was not downloaded automatically; seek to try again.' : ' Seek to try again.')
           );
           return;
         }
@@ -1071,12 +1152,13 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       // Streamed chunks only: if neither range streaming nor media segments can serve
       // this stream on this browser, say so — it is never downloaded whole instead.
       pendingSeek.current = null;
-      debugLog('play', `no chunk path: ${sourceChoice.reason}`);
+      const noChoice = choiceFor(renditionFor(active.current));
+      debugLog('play', `no chunk path: ${noChoice.reason}`);
       setError(
-        `This browser cannot play this stream in chunks: ${sourceChoice.reason}. ${VVSH_MANAGED_MEDIA_SOURCE_NOTE}. It was not downloaded automatically; re-publish or re-convert the video to make it streamable.`
+        `This browser cannot play this stream in chunks: ${noChoice.reason}. ${VVSH_MANAGED_MEDIA_SOURCE_NOTE}. It was not downloaded automatically; re-publish or re-convert the video to make it streamable.`
       );
     },
-    [meta, mseOk, mmsOnly, prefetchSeconds, sourceChoice.reason]
+    [meta, mseOk, prefetchSeconds]
   );
 
   /**
@@ -1089,7 +1171,8 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     if (fallback.current || !alive.current) return;
     // Defence in depth: a managed source must never turn into an all-chunks download,
     // and neither kind of MSE does so after a rejected append (the chunk is retried).
-    if (mmsOnly || mse.current?.appendFailed) {
+    const activeSource = mse.current;
+    if (activeSource?.managed || activeSource?.appendFailed || (!activeSource && mmsOnly)) {
       debugLog('fallback', `refusing assembled file (${cause}): chunk streaming owns this stream`);
       setError(
         `The video could not continue from the chunks (${cause}). The video was not downloaded automatically; seek to try again.`
@@ -1117,7 +1200,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
               durationSeconds: meta.totalSeconds,
             })
           : exportVvshStream(pieces);
-      const url = URL.createObjectURL(new Blob([Uint8Array.from(whole)], { type: meta.codec === 'vvsh-webm/1' ? (meta.audioOnly ? 'audio/webm' : 'video/webm') : (meta.sourceMime ?? 'video/mp4') }));
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(whole)], { type: meta.codec === 'vvsh-webm/1' ? (chosen.audioOnly ? 'audio/webm' : 'video/webm') : (meta.sourceMime ?? 'video/mp4') }));
       // Position the assembled file at the moment that was reached once its metadata is
       // known; whether it plays is still the viewer's intent (a pause clears that).
       pendingSeek.current = at;
@@ -1128,9 +1211,24 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   };
 
   useEffect(() => {
-    // Once, on open: whatever stream this is, it opens on its own streaming path. It is
-    // not an explicit seek, so it leaves no pending position for a late metadata event.
-    void playFrom(0, true);
+    // Once, on open: resume the remembered position for this content/profile when it is
+    // still resumable against this stream's real length. A nonzero start is handled as a
+    // normal pending seek for the range-stream path and as a target for MSE.
+    const target = positionRef.current;
+    let resume = 0;
+    if (target.contentId && target.profileId && target.settings) {
+      const saved = readWatchPosition(target.profileId, target.contentId, target.settings);
+      if (saved && isWatchPositionResumable(saved.position, meta.totalSeconds)) resume = saved.position;
+    }
+    void playFrom(resume, resume === 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep the position when the page is hidden (mobile browsers may skip unmount cleanup).
+  useEffect(() => {
+    const onPageHide = () => savePosition(true);
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1141,8 +1239,9 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     if (value === 'auto') {
       autoRef.current = true;
       setRendition('auto');
-      // 'auto' takes the best encoding the stream carries; streamed chunks switch freely.
-      const pick = meta.bitrates[0].id;
+      // 'auto' returns to the best video encoding the stream carries; audio-only rows are
+      // selected explicitly, never switched to by Auto.
+      const pick = defaultRendition.id;
       if (pick !== active.current) void switchTo(pick, at);
       return;
     }
@@ -1258,10 +1357,13 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       const whole = file.meta.codec === 'vvsh-webm/1'
         ? assembleVvshWebm(await fetchObject(nodeId, chosenRendition.initHash ?? ''), pieces, { chunkSeconds: meta.chunkSeconds })
         : exportVvshStream(pieces);
-      const url = URL.createObjectURL(new Blob([Uint8Array.from(whole)], { type: meta.sourceMime ?? 'video/mp4' }));
+      // Segmented output is WebM (audio/webm for an audio-only row); frames-mode keeps
+      // the original source mime. The extension follows the row actually downloaded.
+      const outputMime = meta.codec === 'vvsh-webm/1' ? (chosenRendition.audioOnly ? 'audio/webm' : 'video/webm') : (meta.sourceMime ?? 'video/mp4');
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(whole)], { type: outputMime }));
       const link = document.createElement('a');
       link.href = url;
-      link.download = downloadName(name, meta.sourceMime);
+      link.download = downloadName(name, outputMime);
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 30_000);
     } catch (e) {
@@ -1361,7 +1463,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
             const st = mse.current;
             if (!st || fallback.current) return;
             window.clearTimeout(stallTimer.current);
-            if (mmsOnly) {
+            if (st.managed) {
               // A managed source fetches only while it is "streaming": waiting means it
               // wants more of the window now. Treat that as demand and try again — the
               // queue head may be a chunk whose append was rejected earlier. It must
@@ -1421,6 +1523,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
             playIntent.current = false;
             pendingSeek.current = null;
             scrubResume.current = false;
+            savePosition(true);
             debugLog('play', 'pause — playback intent cleared; late metadata or stream events cannot restart playback');
           }}
           onError={() => {
@@ -1456,19 +1559,24 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
             // again until the viewer presses play; a native play button still sets intent.
             playIntent.current = false;
             setPlaying(false);
+            const target = positionRef.current;
+            if (target.contentId && target.profileId) clearWatchPosition(target.profileId, target.contentId);
+            lastSavedAtRef.current = Date.now();
           }}
+          onSeeked={() => savePosition(true)}
           onTimeUpdate={(e) => {
             const v = e.currentTarget;
             window.clearTimeout(stallTimer.current);
             // The thumb follows the video only while the user is not holding it.
             if (!scrubbingRef.current) setSeconds(v.currentTime);
+            savePosition();
             if (native.current) return; // the browser's readahead handles what comes next
             if (mseOk) {
               // Segmented: keep only the window around what is playing filled — the
               // chunks that hold it plus a configurable distance ahead, nothing else.
               // A managed source has said endstreaming: do not fetch until it asks again.
-              if (!mmsOnly || mmsStreaming.current) {
-                const st = mse.current;
+              const st = mse.current;
+              if (!st?.managed || mmsStreaming.current) {
                 void mseWindow(v.currentTime, active.current).catch((error) => mseWindowFailed(error, st));
               }
             }

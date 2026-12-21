@@ -196,30 +196,39 @@ export interface VvshBuildConfig {
 /** Opus audio bitrate bounds for an audio-only encoding, and the default. */
 export const AUDIO_ONLY = { minKbps: 6, maxKbps: 510, defaultKbps: 128 } as const;
 
-/** Whether this configuration asks for an audio-only stream (one row, flagged audioOnly). */
-export function isAudioOnlyVvsh(config: VvshBuildConfig): boolean {
+/** Whether the configuration contains at least one audio-only rendition. */
+export function hasAudioOnlyVvsh(config: VvshBuildConfig): boolean {
   return config.bitrates.some((rendition) => rendition.audioOnly === true);
 }
 
 /**
- * Returns an operator-readable problem with an audio-only configuration, or undefined.
- * Video configurations are unchanged by this check. An audio-only stream has exactly one
- * row, flagged `audioOnly`, with no video shape/frame rate; it cannot be mixed with video
- * rows, and its Opus bitrate must be a whole number in the supported range.
+ * Whether the whole stream is audio-only. Video plus audio-only rows is a mixed stream
+ * (video-capable encoders, with each audio row encoded as Opus and no video track).
+ */
+export function isAudioOnlyVvsh(config: VvshBuildConfig): boolean {
+  return config.bitrates.length > 0 && config.bitrates.every((rendition) => rendition.audioOnly === true);
+}
+
+/**
+ * Returns an operator-readable problem with the audio-only rows of a configuration, or
+ * undefined. Audio-only rows may sit alongside video rows and beside other audio-only
+ * rows (with unique ids); each has no video shape/frame rate and a whole-number Opus
+ * bitrate in the supported range. Video rows are unchanged by this check.
  */
 export function vvshConfigProblem(config: VvshBuildConfig): string | undefined {
   const audioRows = config.bitrates.filter((rendition) => rendition.audioOnly === true);
   if (!audioRows.length) return undefined;
-  if (audioRows.length !== config.bitrates.length) {
-    return 'A .vvsh stream cannot mix video encodings with an audio-only encoding. Choose either Audio only or video encodings — not both.';
-  }
-  if (config.bitrates.length !== 1) return 'An audio-only .vvsh stream holds exactly one audio encoding.';
-  const row = audioRows[0];
-  if (row.height !== undefined || row.width !== undefined || row.fps !== undefined) {
-    return 'An audio-only encoding cannot have a resolution or frame rate.';
-  }
-  if (!Number.isInteger(row.kbps) || row.kbps < AUDIO_ONLY.minKbps || row.kbps > AUDIO_ONLY.maxKbps) {
-    return `The audio bitrate must be a whole number between ${AUDIO_ONLY.minKbps} and ${AUDIO_ONLY.maxKbps} kbps (got ${row.kbps}).`;
+  const counts = new Map<string, number>();
+  for (const row of config.bitrates) counts.set(row.id, (counts.get(row.id) ?? 0) + 1);
+  for (const row of audioRows) {
+    if (!row.id) return 'Audio-only encodings need a non-empty id.';
+    if (row.height !== undefined || row.width !== undefined || row.fps !== undefined) {
+      return 'An audio-only encoding cannot have a resolution or frame rate.';
+    }
+    if (!Number.isInteger(row.kbps) || row.kbps < AUDIO_ONLY.minKbps || row.kbps > AUDIO_ONLY.maxKbps) {
+      return `The audio bitrate must be a whole number between ${AUDIO_ONLY.minKbps} and ${AUDIO_ONLY.maxKbps} kbps (got ${row.kbps}).`;
+    }
+    if ((counts.get(row.id) ?? 0) > 1) return `Audio-only encodings need unique ids (${row.id} is used more than once).`;
   }
   return undefined;
 }
@@ -332,8 +341,9 @@ export async function buildVvsh(
   const { config } = options;
   validateVvshConfig(config);
   const audioOnly = isAudioOnlyVvsh(config);
-  if (audioOnly && !options.webm) {
-    throw new Error('An audio-only .vvsh stream needs segmented WebM input from an encoder; the built-in frame encoder has no audio track.');
+  const hasAudio = hasAudioOnlyVvsh(config);
+  if (hasAudio && !options.webm) {
+    throw new Error('Audio-only encodings need segmented WebM input from an encoder; the built-in frame encoder has no audio track.');
   }
   const { chunkCount, previewCount } = vvshPlan(options.totalSeconds, config);
   const gop = Math.max(1, Math.floor(config.gop ?? 8));
@@ -352,6 +362,7 @@ export async function buildVvsh(
     string,
     { init: Uint8Array; initHash: VvshHash; chunks: { data: Uint8Array; frames: VvshFrameStats }[]; totals: VvshFrameStats }
   >();
+  let streamCodecs = '';
   if (options.webm) {
     for (const rendition of config.bitrates) {
       const files = options.webm[rendition.id];
@@ -413,14 +424,24 @@ export async function buildVvsh(
       });
       segments.set(rendition.id, { init, initHash, chunks, totals });
     }
-    // The metadata's audio-only claim must match the actual tracks in the encoded
-    // segments: neither a video encoding silently holding audio-only WebM nor an
-    // audio-only encoding holding a video track is accepted.
-    const firstInit = segments.values().next().value?.init;
-    const streamCodecs = firstInit ? webmCodecString(firstInit) : '';
-    const streamIsAudioOnly = vvshCodecsAreAudioOnly(streamCodecs);
-    if (audioOnly && !streamIsAudioOnly) throw new Error('An audio-only .vvsh encoding produced WebM segments with a video track; the source encoder did not drop its video.');
-    if (!audioOnly && streamIsAudioOnly) throw new Error('A video .vvsh encoding produced audio-only WebM segments; use an audio-only configuration or a video encoder.');
+    // Each row's flag must match the actual tracks in its encoded segments: neither a
+    // video row silently holding audio-only WebM nor an audio-only row holding a video
+    // track is accepted. The global codec list comes from a video row when there is one;
+    // all-audio streams name their Opus codec.
+    for (const rendition of config.bitrates) {
+      const segment = segments.get(rendition.id);
+      const codecs = segment ? webmCodecString(segment.init) : '';
+      const segmentAudioOnly = vvshCodecsAreAudioOnly(codecs);
+      if (rendition.audioOnly === true && !segmentAudioOnly) {
+        throw new Error(`Audio-only encoding ${rendition.label || rendition.id} produced WebM segments with a video track; the source encoder did not drop its video.`);
+      }
+      if (rendition.audioOnly !== true && segmentAudioOnly) {
+        throw new Error(`Video encoding ${rendition.label || rendition.id} produced audio-only WebM segments; use an audio-only row or a video encoder.`);
+      }
+    }
+    const firstVideo = config.bitrates.find((rendition) => rendition.audioOnly !== true);
+    const codecSource = segments.get((firstVideo ?? config.bitrates[0]).id);
+    streamCodecs = codecSource ? webmCodecString(codecSource.init) : '';
   }
   for (let index = 0; index < chunkCount; index++) {
     const start = Math.floor((index * source.length) / chunkCount);
@@ -495,8 +516,9 @@ export async function buildVvsh(
   const meta: VvshMeta = {
     v: 1,
     codec: options.webm ? 'vvsh-webm/1' : 'vvsh-frames/1',
-    ...(options.webm ? { codecs: webmCodecString([...segments.values()][0].init) } : {}),
-    // An audio-only stream is a WebM audio file: its own mime, no video track.
+    ...(options.webm ? { codecs: streamCodecs } : {}),
+    // A stream whose every row is audio-only is a WebM audio file; mixed streams keep the
+    // video mime and each audio row's own init carries its audio-only tracks.
     sourceMime: audioOnly ? 'audio/webm' : options.streams ? (options.sourceMime ?? 'video/webm') : options.sourceMime,
     chunkSeconds: config.chunkSeconds,
     chunkCount,
@@ -517,11 +539,16 @@ export async function buildVvsh(
       }),
     ...(audioOnly ? { audioOnly: true } : {}),
     frames: options.webm
-      ? {
-          // Segments hold the encoder's own keyframes and delta frames.
-          gop: Math.max(1, Math.round(((segments.values().next().value?.totals.i ?? 1) + (segments.values().next().value?.totals.p ?? 0)) / Math.max(1, segments.values().next().value?.totals.i ?? 1))),
-          pattern: 'IP',
-        }
+      ? (() => {
+          // Segments hold the encoder's own keyframes and delta frames. For a mixed
+          // stream report the frame layout of a video row, not of an audio row.
+          const firstVideo = config.bitrates.find((rendition) => rendition.audioOnly !== true);
+          const frameSource = (firstVideo ? segments.get(firstVideo.id) : segments.values().next().value)?.totals;
+          return {
+            gop: Math.max(1, Math.round(((frameSource?.i ?? 1) + (frameSource?.p ?? 0)) / Math.max(1, frameSource?.i ?? 1))),
+            pattern: 'IP',
+          };
+        })()
       : { gop, pattern: framePattern(gop).join('') },
     avgChunkBytes:
       chunkCount * config.bitrates.length > 0

@@ -29,8 +29,8 @@ export interface VvshRendition {
   /** Frames per second of this encoding, when it was encoded to one. */
   fps?: number;
   /**
-   * This row is the audio track of an audio-only stream (no video at all). Only one such
-   * row may exist, with no height/width/fps, and it cannot be mixed with video rows.
+   * This rendition is an audio-only Opus track (no video). It has no height/width/fps;
+   * audio-only rows may sit alongside video rows (or alongside other audio-only rows).
    */
   audioOnly?: boolean;
   /** Total bytes this encoding takes across every chunk. */
@@ -75,9 +75,10 @@ export interface VvshMeta {
   /** The bitrate encodings every chunk carries (the last layers of the tree). */
   bitrates: VvshRendition[];
   /**
-   * The stream holds only audio (Opus), no video track. Set when an audio-only encoding
-   * was built; the packed form implies it from an audio-only `codecs` list, so older
-   * readers still see a regular `vvsh-webm/1` file and the current parser restores the flag.
+   * True only when every rendition is audio-only (the stream holds no video track at all).
+   * Mixed streams leave it false/unset; players and tools must use each rendition's own
+   * `audioOnly` flag. The packed form (version 3+) stores the per-row flags; version 2
+   * audio-only files are still derived from their audio-only `codecs` list.
    */
   audioOnly?: boolean;
   /** How the I/P/B frames are arranged inside each chunk. */
@@ -445,7 +446,9 @@ const FILE_MAGIC = Uint8Array.from([0x56, 0x56, 0x53, 0x48]); // "VVSH"
 export function serializeVvshFile(file: VvshFile): Uint8Array {
   const pack = new Pack();
   pack.raw(FILE_MAGIC);
-  pack.u8(2);
+  // Version 3 adds a per-rendition audioOnly flag. Versions 1/2 had no per-row flags:
+  // old audio-only files are recognized by their audio-only codec list on parse.
+  pack.u8(3);
   pack.str(file.meta.codec);
   pack.str(file.meta.sourceMime ?? '');
   pack.u32(Math.round(file.meta.chunkSeconds * 1000));
@@ -455,8 +458,6 @@ export function serializeVvshFile(file: VvshFile): Uint8Array {
   pack.str(file.meta.frames.pattern);
   pack.varint(file.meta.avgChunkBytes ?? 0);
   if (file.meta.codec === 'vvsh-webm/1') pack.str(file.meta.codecs ?? '');
-  // Audio-only is implied by `codecs` and re-derived by the parser, so the binary layout
-  // stays readable by clients that predate audio-only streams (the field is not stored).
   pack.varint(file.meta.bitrates.length);
   for (const rendition of file.meta.bitrates) {
     pack.str(rendition.id);
@@ -473,6 +474,7 @@ export function serializeVvshFile(file: VvshFile): Uint8Array {
         pack.varint(rendition.initBytes ?? 0);
       }
     }
+    pack.u8(rendition.audioOnly ? 1 : 0);
   }
   if (file.meta.previews) {
     // Tag 2 adds the capture size and JPEG quality the publisher chose; tag 1 is the
@@ -507,24 +509,67 @@ export function vvshCodecsAreAudioOnly(codecs: string | undefined | null): boole
 }
 
 /**
- * Validates and normalizes audio-only metadata read from a file or a JSON translation.
- * The packed form does not store the flag (the layout is unchanged for old readers): an
- * audio-only stream is exactly a WebM stream whose codecs name no video codec. Explicit
- * flags are accepted too, but must agree with the codecs and with every row.
+ * Validates and normalizes audio-only metadata read from a packed file (version 3 carries
+ * per-row flags; versions 1/2 only ever had single-rendition audio-only files, recognized
+ * from their audio-only codec list) or from the JSON translation. Mixed streams keep every
+ * row's flag; `meta.audioOnly` becomes true only when every row is audio-only.
  */
-function applyAudioOnlyMetadata(meta: VvshMeta, bitrates: VvshRendition[], segmented: boolean): void {
-  const declared = meta.audioOnly === true || bitrates.some((rendition) => rendition.audioOnly === true);
-  const inferred = segmented && vvshCodecsAreAudioOnly(meta.codecs);
-  if (!declared && !inferred) return;
-  if (!segmented || !inferred) throw new Error('an audio-only stream needs an audio-only WebM codec list');
-  if (bitrates.length !== 1) throw new Error('an audio-only stream holds exactly one audio encoding');
+function normalizeAudioOnlyMetadata(
+  meta: VvshMeta,
+  bitrates: VvshRendition[],
+  options: { segmented: boolean; packedVersion?: number }
+): void {
+  const { segmented, packedVersion } = options;
+  const legacyPacked = packedVersion !== undefined && packedVersion < 3;
+  const anyFlag = bitrates.some((rendition) => rendition.audioOnly === true);
+  const allFlag = bitrates.length > 0 && bitrates.every((rendition) => rendition.audioOnly === true);
+  const globalAudio = segmented && vvshCodecsAreAudioOnly(meta.codecs);
+  let allAudio = false;
+
+  if (legacyPacked) {
+    // Version 1/2 never stored per-row flags. Old audio-only files were exactly one row
+    // whose WebM codec list had no video codec; everything else was a video stream.
+    if (anyFlag) throw new Error('an old vvsh file cannot carry per-row audio-only flags');
+    if (globalAudio) {
+      if (bitrates.length !== 1) throw new Error('a version 2 audio-only stream holds exactly one audio encoding');
+      allAudio = true;
+    }
+  } else if (anyFlag) {
+    allAudio = allFlag;
+  } else if (meta.audioOnly === true || globalAudio) {
+    // A JSON translation from the old audio-only format (or an older audio-only metadata
+    // object) has no row flags: it is normalized to one audio-only row as before.
+    if (bitrates.length !== 1) throw new Error('an audio-only stream holds exactly one audio encoding');
+    allAudio = true;
+  } else {
+    return; // a normal video stream
+  }
+
+  if (allAudio) {
+    if (!segmented || !globalAudio) throw new Error('an audio-only stream needs an audio-only WebM codec list');
+    for (const rendition of bitrates) {
+      if (rendition.height !== undefined || rendition.width !== undefined || rendition.fps !== undefined) {
+        throw new Error('an audio-only encoding cannot have a resolution or frame rate');
+      }
+      rendition.audioOnly = true;
+    }
+    meta.audioOnly = true;
+    return;
+  }
+
+  // Mixed stream: audio-only rows sit alongside video rows. The global codec list must
+  // name the video codecs (a video row needs them) and the flag must not claim that the
+  // whole stream is audio-only.
+  if (meta.audioOnly === true) throw new Error('meta.audioOnly is true but not every rendition is audio-only');
   for (const rendition of bitrates) {
-    if (rendition.height !== undefined || rendition.width !== undefined || rendition.fps !== undefined) {
+    if (rendition.audioOnly === true && (rendition.height !== undefined || rendition.width !== undefined || rendition.fps !== undefined)) {
       throw new Error('an audio-only encoding cannot have a resolution or frame rate');
     }
-    rendition.audioOnly = true;
   }
-  meta.audioOnly = true;
+  if (legacyPacked) return; // old video streams need no extra checks
+  if (!segmented || !meta.codecs || vvshCodecsAreAudioOnly(meta.codecs)) {
+    throw new Error('a mixed stream needs a video-containing WebM codec list');
+  }
 }
 
 /**
@@ -539,7 +584,7 @@ export function parseVvshFile(input: Uint8Array | string): VvshFile {
       const unpack = new Unpack(bytes);
       unpack.raw(4);
       const version = unpack.u8();
-      if (version !== 1 && version !== 2) throw new Error('Unsupported vvsh file version');
+      if (version !== 1 && version !== 2 && version !== 3) throw new Error('Unsupported vvsh file version');
       const codec = unpack.str();
       const sourceMime = unpack.str();
       const chunkSeconds = unpack.u32() / 1000;
@@ -569,12 +614,14 @@ export function parseVvshFile(input: Uint8Array | string): VvshFile {
             initBytes = unpack.varint();
           }
         }
+        const audioOnly = version >= 3 ? unpack.u8() === 1 : false;
         bitrates.push({
           id,
           label,
           kbps,
           ...(height ? { height } : {}),
           ...(fps ? { fps } : {}),
+          ...(audioOnly ? { audioOnly: true } : {}),
           ...(bytes ? { bytes } : {}),
           ...(decodedBytes ? { decodedBytes } : {}),
           ...(initHash ? { initHash, initBytes } : {}),
@@ -610,7 +657,7 @@ export function parseVvshFile(input: Uint8Array | string): VvshFile {
         ...(avgChunkBytes ? { avgChunkBytes } : {}),
         previews,
       };
-      applyAudioOnlyMetadata(meta, bitrates, segmented);
+      normalizeAudioOnlyMetadata(meta, bitrates, { segmented, packedVersion: version });
       file = { meta, root };
     } catch (error) {
       throw new Error(`Invalid vvsh file: ${(error as Error).message}`);
@@ -630,7 +677,7 @@ export function parseVvshFile(input: Uint8Array | string): VvshFile {
     if (!Array.isArray(meta.bitrates) || !meta.bitrates.length) throw new Error('Invalid vvsh file: no bitrate encodings');
     if (typeof value.root !== 'string' || !value.root) throw new Error('Invalid vvsh file: no root');
     try {
-      applyAudioOnlyMetadata(meta, meta.bitrates, meta.codec === 'vvsh-webm/1');
+      normalizeAudioOnlyMetadata(meta, meta.bitrates, { segmented: meta.codec === 'vvsh-webm/1' });
     } catch (error) {
       throw new Error(`Invalid vvsh file: ${(error as Error).message}`);
     }

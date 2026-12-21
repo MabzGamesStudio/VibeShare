@@ -1,6 +1,8 @@
 // VVSH encoding configuration and persistence helpers. Local FFmpeg runs in the client
 // daemon; this module is the warned MediaRecorder fallback for browser-only publishing.
-import { transcodeSegmentsMediaRecorder } from './recorder';
+import { transcodeSegmentsMediaRecorder } from './recorder.js';
+import { DEFAULT_ROWS, audioEncodeRow, defaultKbps, estimateBytes, rowId, type EncodeRow } from './vvshConfig.js';
+export { DEFAULT_ROWS, audioEncodeRow, defaultKbps, estimateBytes, rowId, type EncodeRow } from './vvshConfig.js';
 
 export const RESOLUTIONS = [360, 480, 720, 1080, 1440, 2160, 4320];
 export const WIDTHS = [426, 640, 854, 1280, 1920, 2560, 3840, 7680];
@@ -26,27 +28,6 @@ export const WIDTH_TO_HEIGHT: Record<number, number> = {
   3840: 2160,
   7680: 4320,
 };
-
-export interface EncodeRow {
-  id: string;
-  height: number;
-  /** Target width; 0 while the field is empty (the form warns that it must be filled). */
-  width: number;
-  fps: number;
-  kbps: number;
-  /** How a width×height of another shape than the video treats it. */
-  fit: 'crop' | 'squish';
-  /** Audio only: no video track; `kbps` is the Opus audio bitrate. */
-  audioOnly?: boolean;
-  customFps?: boolean;
-  customHeight?: boolean;
-  customWidth?: boolean;
-}
-
-/** The synthetic row an audio-only stream encodes: one Opus track, no video. */
-export function audioEncodeRow(kbps: number): EncodeRow {
-  return { id: 'audio', height: 0, width: 0, fit: 'crop', fps: 30, kbps, audioOnly: true };
-}
 
 /** What a fixed width×height does to a video of another shape. */
 export interface FitReport {
@@ -106,20 +87,6 @@ export function fitReport(
   const change = fit === 'crop' ? report.cropPct : report.squishPct;
   if (change > 20) report.ratioWarning = targetRatio > sourceRatio ? 'wide' : 'tall';
   return report;
-}
-
-export function rowId(height: number, fps: number): string {
-  return `${height}p${fps}`;
-}
-
-export function defaultKbps(height: number, fps: number): number {
-  const atThirty: Record<number, number> = { 360: 800, 480: 1200, 720: 2500, 1080: 5000, 1440: 12_000, 2160: 20_000, 4320: 45_000 };
-  return Math.round((atThirty[height] ?? Math.round(height * 8)) * (fps / 30));
-}
-
-export function estimateBytes(row: EncodeRow, seconds: number, audioKbps = 128): number {
-  // An audio-only row's kbps already is the audio bitrate (there is no video bitrate).
-  return Math.round((((row.audioOnly ? 0 : row.kbps) + (row.audioOnly ? row.kbps : audioKbps)) * 1000 * Math.max(0, seconds)) / 8);
 }
 
 export function packSegments(chunks: Uint8Array[]): Uint8Array {

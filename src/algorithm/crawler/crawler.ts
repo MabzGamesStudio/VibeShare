@@ -239,6 +239,21 @@ interface CrawlerState {
   creatorPending: string[];
   /** The subscriptions job's queue: creators still to look up (its persisted progress). */
   subscriptionsQueue: string[];
+  /**
+   * Per-creator, per-platform completion for the current queue pass. A creator stays
+   * queued until every platform query has `done` here (or leaves for lack of any
+   * platform). Errors and budget/TTL skips leave no `done`, so they keep it queued.
+   */
+  subscriptionsProgress: Record<string, Record<string, SubscriptionPlatformProgress>>;
+}
+
+/** One platform lookup's outcome in the current subscriptions queue pass. */
+interface SubscriptionPlatformProgress {
+  status: 'done' | 'error';
+  /** When the attempt finished. */
+  at: number;
+  /** Why the lookup failed (only for `error`). */
+  error?: string;
 }
 
 /** Hands discovered content to the registry; returns how many entries were new. */
@@ -274,6 +289,10 @@ export class Crawler {
   private jobSummary: CreatorRefreshSummary = { checked: 0, added: 0, pending: 0 };
   private jobTick: NodeJS.Timeout | null = null;
   private jobCancelled = false;
+  /** Creators in the current batch (shown as working; removed from the queue only when complete). */
+  private jobActive = new Set<string>();
+  /** Queue entries deleted while their lookup is in flight: do not put them back. */
+  private subscriptionsCancelled = new Set<string>();
 
   constructor(
     private readonly config: () => CrawlerConfig,
@@ -309,6 +328,7 @@ export class Crawler {
         creatorChecks: {},
         creatorPending: [],
         subscriptionsQueue: [],
+        subscriptionsProgress: {},
       }),
       5000
     );
@@ -316,6 +336,7 @@ export class Crawler {
     this.store.data.creatorChecks ??= {};
     this.store.data.creatorPending ??= [];
     this.store.data.subscriptionsQueue ??= [];
+    this.store.data.subscriptionsProgress ??= {};
     this.seen = new Set(this.store.data.seen);
   }
 
@@ -838,27 +859,22 @@ export class Crawler {
    * could not finish come first in the next one. One run at a time: concurrent
    * requests merge into the queue the running job is working through.
    */
+  /**
+   * The bounded background subscriptions job: when a client loads its subscriptions
+   * tab (or the operator adds creators), everyone in the queue is worked through a few
+   * creators per tick, within the run's budgets while the page answers with whatever
+   * has landed. The queue order persists, so a huge subscription list continues across
+   * requests/restarts. A creator is removed only after every platform query for it has
+   * completed successfully in this queue pass; errors, budget/TTL waits and partial
+   * platforms keep it in place for the next run. One run at a time: concurrent requests
+   * merge into the queue the running job is working through.
+   */
   requestSubscriptionsJob(ids: string[]): { wait: (ms: number) => Promise<CreatorRefreshSummary> } {
-    const queue = this.state.subscriptionsQueue;
-    // Unfinished creators come first, new ones behind whatever is already queued (the
-    // persisted progress continues where the last run stopped). Creators with no look
-    // due (the refresh throttle) or no platform to ask never enter the queue.
-    const fresh = [...new Set(ids.map(String).filter(Boolean))].filter((id) => !queue.includes(id) && this.creatorDue(id));
-    fresh.sort((a, b) => Number(this.state.creatorPending.includes(b)) - Number(this.state.creatorPending.includes(a)));
-    queue.push(...fresh);
-    this.store.changed();
-    this.jobCancelled = false;
-    if (!this.jobRun) {
-      this.jobSummary = { checked: 0, added: 0, pending: 0 };
-      this.jobRun = this.runSubscriptions(this.jobSummary)
-        .catch((error) => {
-          // Best-effort all the way: an unexpected failure is traced and swallowed.
-          this.traces?.trace('error', 'algorithm.crawler', 'function:runSubscriptions', { error: (error as Error).message });
-        })
-        .finally(() => {
-          this.jobRun = null;
-        });
-    }
+    // Unfinished creators from a search refresh come first, then new ones in input order.
+    const unique = [...new Set(ids.map(String).filter(Boolean))];
+    unique.sort((a, b) => Number(this.state.creatorPending.includes(b)) - Number(this.state.creatorPending.includes(a)));
+    this.queueSubscriptions(unique, true);
+    this.startSubscriptionsJob();
     return {
       wait: async (ms) => {
         await Promise.race([
@@ -873,23 +889,31 @@ export class Crawler {
     };
   }
 
+  /** The platform lookups for one creator under the current registry and adapter config. */
+  private subscriptionQueries(id: string): CreatorQuery[] {
+    return creatorQueries(id, this.resolveCreator?.(id), this.enabledAdapters(), (adapter) => this.adapterConfig(adapter.id));
+  }
+
   /** The subscriptions job's own refresh window, independent of the general creator refresh. */
-  private subscriptionsRefreshTtl(): number {
+  private subscriptionsRefreshHours(): number {
     const configured = (this.config().subscriptionsJob as { refreshHours?: unknown } | undefined)?.refreshHours;
     const hours = configured === undefined ? DEFAULT_SUBSCRIPTIONS_REFRESH_HOURS : Number(configured);
-    return Math.max(0, Number.isFinite(hours) ? hours : DEFAULT_SUBSCRIPTIONS_REFRESH_HOURS) * 3_600_000;
+    return Math.max(0, Number.isFinite(hours) ? hours : DEFAULT_SUBSCRIPTIONS_REFRESH_HOURS);
+  }
+
+  private subscriptionsRefreshTtl(): number {
+    return this.subscriptionsRefreshHours() * 3_600_000;
   }
 
   /** Whether any platform look is due for this creator (the subscriptions refresh window). */
   private creatorDue(id: string): boolean {
     const now = Date.now();
     const ttl = this.subscriptionsRefreshTtl();
-    return creatorQueries(id, this.resolveCreator?.(id), this.enabledAdapters(), (adapter) => this.adapterConfig(adapter.id)).some(
-      (query) => (this.state.creatorChecks[`${id}|${query.adapter.id}`] ?? 0) + ttl <= now
-    );
+    return this.subscriptionQueries(id).some((query) => (this.state.creatorChecks[`${id}|${query.adapter.id}`] ?? 0) + ttl <= now);
   }
 
-  /** The subscriptions job's per-run budgets (0 turns the job off for that part). */  private subscriptionJobLimits(): { maxCreatorsPerRun: number; maxCallsPerRun: number; maxRunSeconds: number } {
+  /** The subscriptions job's per-run budgets (0 turns the job off for that part). */
+  private subscriptionJobLimits(): { maxCreatorsPerRun: number; maxCallsPerRun: number; maxRunSeconds: number } {
     const job = (this.config().subscriptionsJob ?? {}) as Record<string, unknown>;
     const num = (value: unknown, fallback: number) => (Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) : fallback);
     return {
@@ -900,11 +924,234 @@ export class Crawler {
   }
 
   /**
+   * Adds ids to the queue (no duplicates, existing order kept). `dueOnly` is the client
+   * subscription behaviour (skip recently-checked creators); the admin queue adds
+   * explicitly requested creators and lets the refresh window hold them pending.
+   */
+  private queueSubscriptions(
+    ids: string[],
+    dueOnly: boolean
+  ): { added: string[]; alreadyQueued: string[]; skipped: { id: string; reason: string }[] } {
+    const queue = this.state.subscriptionsQueue;
+    const added: string[] = [];
+    const alreadyQueued: string[] = [];
+    const skipped: { id: string; reason: string }[] = [];
+    const seen = new Set<string>();
+    for (const raw of ids) {
+      const id = String(raw ?? '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      if (queue.includes(id)) {
+        alreadyQueued.push(id);
+        continue;
+      }
+      if (!this.subscriptionQueries(id).length) {
+        skipped.push({ id, reason: 'no platform to look up' });
+        continue;
+      }
+      if (dueOnly && !this.creatorDue(id)) {
+        skipped.push({ id, reason: 'recently checked' });
+        continue;
+      }
+      queue.push(id);
+      // A new queue pass starts with no platform completed yet.
+      delete this.state.subscriptionsProgress[id];
+      this.subscriptionsCancelled.delete(id);
+      added.push(id);
+    }
+    this.store.changed();
+    return { added, alreadyQueued, skipped };
+  }
+
+  private startSubscriptionsJob(): void {
+    this.jobCancelled = false;
+    if (!this.jobRun) {
+      this.jobSummary = { checked: 0, added: 0, pending: 0 };
+      this.jobRun = this.runSubscriptions(this.jobSummary)
+        .catch((error) => {
+          // Best-effort all the way: an unexpected failure is traced and swallowed.
+          this.traces?.trace('error', 'algorithm.crawler', 'function:runSubscriptions', { error: (error as Error).message });
+        })
+        .finally(() => {
+          this.jobRun = null;
+          this.jobActive.clear();
+        });
+    }
+  }
+
+  /**
+   * Admin enqueue: adds explicit creators regardless of the refresh window (the window
+   * still holds them pending until due) and starts the job if it is idle.
+   */
+  enqueueSubscriptions(ids: string[]): { added: string[]; alreadyQueued: string[]; skipped: { id: string; reason: string }[] } {
+    const result = this.queueSubscriptions(ids, false);
+    this.startSubscriptionsJob();
+    return result;
+  }
+
+  /** Removes one creator from the queue (and cancels retention if its lookup is in flight). */
+  removeSubscription(id: string): boolean {
+    const queue = this.state.subscriptionsQueue;
+    const at = queue.indexOf(String(id));
+    if (at >= 0) queue.splice(at, 1);
+    delete this.state.subscriptionsProgress[id];
+    if (this.jobRun) this.subscriptionsCancelled.add(String(id));
+    this.store.changed();
+    return at >= 0;
+  }
+
+  /**
+   * Reorders the queue. The given ids go first in that order; queued ids not mentioned
+   * keep their relative order after them, and unknown/already-removed ids are ignored.
+   * This keeps an in-progress delete from being undone by a stale reorder request.
+   */
+  reorderSubscriptions(ids: string[]): string[] {
+    const current = this.state.subscriptionsQueue;
+    const seen = new Set<string>();
+    const order: string[] = [];
+    for (const raw of ids) {
+      const id = String(raw ?? '').trim();
+      if (!id || seen.has(id) || !current.includes(id)) continue;
+      seen.add(id);
+      order.push(id);
+    }
+    for (const id of current) if (!seen.has(id)) order.push(id);
+    this.state.subscriptionsQueue = order;
+    this.store.changed();
+    return order;
+  }
+
+  private subscriptionItem(id: string): {
+    id: string;
+    name: string;
+    kind: string;
+    group: boolean;
+    blocked: boolean;
+    accounts: { platform: string; handle: string; url?: string }[];
+    platforms: {
+      platform: string;
+      label: string;
+      status: 'pending' | 'error' | 'done';
+      lastFetchedAt?: string;
+      readyAt?: string;
+      error?: string;
+    }[];
+    done: number;
+    total: number;
+    status: 'pending' | 'error' | 'done' | 'no-platforms';
+    working: boolean;
+  } {
+    const now = Date.now();
+    const ttl = this.subscriptionsRefreshTtl();
+    const record = this.resolveCreator?.(id) as (CreatorLookup & { kind?: string; status?: 'listed' | 'blocked' }) | undefined;
+    const queries = this.subscriptionQueries(id);
+    const progress = this.state.subscriptionsProgress[id] ?? {};
+    const platforms = queries.map((query) => {
+      const pair = `${id}|${query.adapter.id}`;
+      const result = progress[query.adapter.id];
+      const checked = this.state.creatorChecks[pair];
+      const last = result?.status === 'done' ? result.at : checked;
+      const readyAt = checked && checked + ttl > now ? new Date(checked + ttl).toISOString() : undefined;
+      return {
+        platform: query.adapter.id,
+        label: query.adapter.label,
+        status: (result?.status === 'done' ? 'done' : result?.status === 'error' ? 'error' : 'pending') as 'pending' | 'error' | 'done',
+        ...(last ? { lastFetchedAt: new Date(last).toISOString() } : {}),
+        ...(result?.status !== 'done' && readyAt ? { readyAt } : {}),
+        ...(result?.error ? { error: result.error } : {}),
+      };
+    });
+    const done = platforms.filter((platform) => platform.status === 'done').length;
+    const status = !platforms.length
+      ? 'no-platforms'
+      : done === platforms.length
+        ? 'done'
+        : platforms.some((platform) => platform.status === 'error')
+          ? 'error'
+          : 'pending';
+    return {
+      id,
+      name: record?.name ?? id,
+      kind: record?.kind ?? 'unknown',
+      group: record?.kind === 'group',
+      blocked: record?.status === 'blocked',
+      accounts: record?.accounts ?? [],
+      platforms,
+      done,
+      total: platforms.length,
+      status,
+      working: this.jobActive.has(id),
+    };
+  }
+
+  /** Search budgets per usable adapter, for the admin queue header. */
+  private subscriptionsBudgetView(): {
+    maxCreatorsPerRun: number;
+    maxCallsPerRun: number;
+    maxRunSeconds: number;
+    refreshHours: number;
+    adapters: {
+      id: string;
+      label: string;
+      dailyLimit: number;
+      used: number;
+      crawl: number;
+      search: number;
+      remaining: number;
+      pausedUntil?: string;
+    }[];
+  } {
+    const limits = this.subscriptionJobLimits();
+    const adapters = this.enabledAdapters()
+      .filter((adapter) => adapter.search || adapter.creatorTarget || adapter.api)
+      .map((adapter) => {
+        const config = this.adapterConfig(adapter.id);
+        const dailyLimit = Math.max(0, Number(config.dailyLimit ?? adapter.api?.defaultDailyLimit ?? 0));
+        const usage = this.usage(adapter.id);
+        const used = usage.crawl + usage.search;
+        const pausedUntil = usage.pausedUntil && usage.pausedUntil > Date.now() ? new Date(usage.pausedUntil).toISOString() : undefined;
+        return {
+          id: adapter.id,
+          label: adapter.label,
+          dailyLimit,
+          used,
+          crawl: usage.crawl,
+          search: usage.search,
+          remaining: Math.max(0, dailyLimit - used),
+          ...(pausedUntil ? { pausedUntil } : {}),
+        };
+      });
+    return { ...limits, refreshHours: this.subscriptionsRefreshHours(), adapters };
+  }
+
+  /** The admin queue view: ordered items with per-platform progress, plus job state/budgets. */
+  subscriptionsStatus(): {
+    items: ReturnType<Crawler['subscriptionItem']>[];
+    order: string[];
+    running: boolean;
+    working: string[];
+    summary: CreatorRefreshSummary;
+    budgets: ReturnType<Crawler['subscriptionsBudgetView']>;
+    enabled: boolean;
+  } {
+    const items = this.state.subscriptionsQueue.map((id) => this.subscriptionItem(id));
+    return {
+      items,
+      order: items.map((item) => item.id),
+      running: Boolean(this.jobRun),
+      working: [...this.jobActive],
+      summary: { ...this.jobSummary },
+      budgets: this.subscriptionsBudgetView(),
+      enabled: this.config().enabled,
+    };
+  }
+
+  /**
    * One bounded run of the subscriptions job: batches of a few creators at a time
-   * within the run's budgets, until the queue empties or a budget runs out. Creators
-   * that failed go back to the front of the queue for the next run; creators whose
-   * adapters have no budget left today are skipped quietly (the per-adapter daily
-   * limits are the outer bound), and one failing creator never stops the batch.
+   * within the run's budgets, until the queue empties or a budget runs out. Every
+   * platform query for a creator must complete successfully for that creator to leave
+   * the queue. Errors, TTL/budget skips and partial platforms keep it in place for the
+   * next run; only a creator with no platform at all is dropped explicitly.
    */
   private async runSubscriptions(summary: CreatorRefreshSummary): Promise<void> {
     const limits = this.subscriptionJobLimits();
@@ -912,53 +1159,58 @@ export class Crawler {
     await this.loadModules();
     const startedAt = Date.now();
     const ttl = this.subscriptionsRefreshTtl();
-    const failed = new Set<string>();
+    // Creators already attempted in this run: incomplete ones stay queued but are not
+    // retried in a tight loop; the next run/request picks them up again.
+    const attempted = new Set<string>();
     let creators = 0;
     let calls = 0;
-    while (this.state.subscriptionsQueue.length && !this.jobCancelled) {
+    while (!this.jobCancelled) {
       if (creators >= limits.maxCreatorsPerRun || calls >= limits.maxCallsPerRun || Date.now() - startedAt >= limits.maxRunSeconds * 1000) break;
-      // A few creators per tick: one batch is planned within what is left of the run's
-      // budgets, and what does not fit stays queued for the next run.
-      const batch = this.state.subscriptionsQueue.splice(0, SUBSCRIPTIONS_BATCH);
+      const batch = this.state.subscriptionsQueue.filter((id) => !attempted.has(id)).slice(0, SUBSCRIPTIONS_BATCH);
+      if (!batch.length) break;
+      for (const id of batch) attempted.add(id);
+      this.jobActive = new Set(batch);
+
       const work: { creatorId: string; pair: string; query: CreatorQuery }[] = [];
-      const rest: string[] = [];
       for (const creatorId of batch) {
+        if (this.subscriptionsCancelled.has(creatorId)) continue;
+        const queries = this.subscriptionQueries(creatorId);
+        if (!queries.length) continue; // no platform: removed when the batch settles
+        const progress = (this.state.subscriptionsProgress[creatorId] ??= {});
+        const stillNeeded = queries.filter((query) => progress[query.adapter.id]?.status !== 'done');
+        if (!stillNeeded.length) continue;
         const now = Date.now();
-        const queries = creatorQueries(creatorId, this.resolveCreator?.(creatorId), this.enabledAdapters(), (adapter) => this.adapterConfig(adapter.id)).filter(
-          (query) => {
-            // Recently checked creators and spent adapters are skipped quietly.
-            const pair = `${creatorId}|${query.adapter.id}`;
-            return (this.state.creatorChecks[pair] ?? 0) + ttl <= now && this.budgetLeft(query.adapter.id, 'search');
-          }
+        // Recently checked (TTL) and budget-spent platforms are skipped but NOT complete:
+        // the creator stays queued so the skipped platform is fetched when it can be.
+        const eligible = stillNeeded.filter(
+          (query) =>
+            (this.state.creatorChecks[`${creatorId}|${query.adapter.id}`] ?? 0) + ttl <= now && this.budgetLeft(query.adapter.id, 'search')
         );
-        if (!queries.length) continue; // checked recently, no platform to ask, or no budget left
-        if (creators >= limits.maxCreatorsPerRun) {
-          rest.push(creatorId);
-          continue;
-        }
+        if (!eligible.length) continue;
+        if (creators >= limits.maxCreatorsPerRun) continue;
         creators++;
-        let planned = 0;
-        for (const query of queries) {
+        for (const query of eligible) {
           if (calls >= limits.maxCallsPerRun) break;
           calls++;
-          planned++;
           work.push({ creatorId, pair: `${creatorId}|${query.adapter.id}`, query });
         }
-        // Its remaining platform lookups wait for the next run (they stay unchecked).
-        if (planned < queries.length) rest.push(creatorId);
       }
+
       await runPool(work, SUBSCRIPTIONS_BATCH, async (job) => {
-        if (this.jobCancelled) return;
+        if (this.jobCancelled || this.subscriptionsCancelled.has(job.creatorId)) return;
+        const progress = (this.state.subscriptionsProgress[job.creatorId] ??= {});
         try {
           const result = await this.runCreatorLookup(job.query);
           summary.checked++;
           summary.added += result.added;
           // Only a lookup that completed counts as checked: a failed one is retried.
           this.state.creatorChecks[job.pair] = Date.now();
+          progress[job.query.adapter.id] = { status: 'done', at: Date.now() };
           this.store.changed();
         } catch (error) {
-          // One failing creator never stops the batch (a spent budget is not a failure).
-          failed.add(job.creatorId);
+          progress[job.query.adapter.id] = { status: 'error', at: Date.now(), error: this.explain(error) };
+          this.store.changed();
+          // One failing creator never stops the batch.
           if (!(error instanceof BudgetUsed)) {
             this.traces?.trace('error', 'algorithm.crawler', 'subscriptions job', {
               message: `${job.query.adapter.id} · ${job.creatorId.slice(0, 32)}`,
@@ -968,7 +1220,24 @@ export class Crawler {
           }
         }
       });
-      if (rest.length) this.state.subscriptionsQueue.unshift(...rest.filter((id) => !this.state.subscriptionsQueue.includes(id)));
+      this.jobActive = new Set();
+
+      // Settle the batch: remove creators whose every current platform is done (or that
+      // have no platform at all); leave all others exactly where they are in the queue.
+      for (const creatorId of batch) {
+        if (this.subscriptionsCancelled.has(creatorId)) {
+          delete this.state.subscriptionsProgress[creatorId];
+          this.subscriptionsCancelled.delete(creatorId);
+          continue;
+        }
+        const queries = this.subscriptionQueries(creatorId);
+        const progress = this.state.subscriptionsProgress[creatorId] ?? {};
+        const complete = queries.length > 0 && queries.every((query) => progress[query.adapter.id]?.status === 'done');
+        if (!complete && queries.length) continue;
+        delete this.state.subscriptionsProgress[creatorId];
+        const at = this.state.subscriptionsQueue.indexOf(creatorId);
+        if (at >= 0) this.state.subscriptionsQueue.splice(at, 1);
+      }
       this.store.changed();
       // Yield to the event loop between ticks; the timer is unref'd and cleared on stop.
       await new Promise<void>((resolve) => {
@@ -977,11 +1246,7 @@ export class Crawler {
       });
       this.jobTick = null;
     }
-    // Unfinished creators come first in the next run.
-    const queue = this.state.subscriptionsQueue;
-    const front = [...failed].filter((id) => !queue.includes(id));
-    if (front.length) queue.unshift(...front);
-    summary.pending = queue.length;
+    summary.pending = this.state.subscriptionsQueue.length;
     this.store.changed();
     this.traces?.trace('basic', 'algorithm.crawler', 'function:runSubscriptions', {
       message: `${summary.checked} checked · ${summary.added} added · ${summary.pending} still queued`,

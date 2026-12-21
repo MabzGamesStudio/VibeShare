@@ -1,14 +1,16 @@
 // A modal for choosing a VVSH publish thumbnail from the video itself: scrub/step to
-// a frame, zoom and drag a frame-aspect crop box, then capture that cutout from the
-// video's full-resolution frame.
+// a frame, zoom and drag a 16:9 crop box, then capture that cutout from the video's
+// full-resolution frame. All published thumbnails use the same 16:9 proportion.
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { Modal } from './ui';
 import { videoFrameCropThumbnail } from './PublishFields';
 import { clampFrameTime, clipSeconds, frameStepSeconds, midpointSeconds, stepFrame, thumbnailFps } from './videoFrames';
 import {
+  canPanCrop,
   clampCropState,
   cropPixels,
   fullFrameCrop,
+  isDefaultCrop,
   maxCropZoom,
   moveCropState,
   normalizedCropRect,
@@ -58,9 +60,18 @@ export function VideoFramePicker({
   // The state is normally already clamped; clamping here also keeps the overlay valid
   // if the frame dimensions change underneath it.
   const selectedCrop = frameReady ? clampCropState(crop, frameWidth, frameHeight) : fullFrameCrop();
-  const cropBox = normalizedCropRect(selectedCrop);
+  const cropBox = (frameReady && normalizedCropRect(selectedCrop, frameWidth, frameHeight)) || {
+    x: 0,
+    y: 0,
+    width: 1,
+    height: 1,
+  };
   const cropRect = frameReady ? cropPixels(selectedCrop, frameWidth, frameHeight) : undefined;
   const controlsDisabled = status !== 'ready' || capturing || !frameReady;
+  // A base crop may already be smaller than the frame (portrait gets a band, ultrawide
+  // a narrower rectangle), so panning is available whenever some slack remains.
+  const canPan = frameReady && canPanCrop(selectedCrop, frameWidth, frameHeight);
+  const atDefaultCrop = isDefaultCrop(selectedCrop);
 
   useEffect(() => {
     alive.current = true;
@@ -157,7 +168,7 @@ export function VideoFramePicker({
   };
 
   const onCropPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (controlsDisabled || event.button !== 0 || selectedCrop.zoom <= 1) return;
+    if (controlsDisabled || event.button !== 0 || !canPan) return;
     if (!stageRef.current) return;
     event.preventDefault();
     // Keep keyboard movement available after grabbing the box without scrolling the
@@ -200,7 +211,7 @@ export function VideoFramePicker({
   };
 
   const onCropKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (controlsDisabled || selectedCrop.zoom <= 1) return;
+    if (controlsDisabled || !canPan) return;
     const step = event.shiftKey ? 0.05 : 0.01;
     let dx = 0;
     let dy = 0;
@@ -267,7 +278,7 @@ export function VideoFramePicker({
   const cropRight = (cropBox.x + cropBox.width) * 100;
   const cropBottom = (cropBox.y + cropBox.height) * 100;
   const darken = 'rgba(0, 0, 0, 0.58)';
-  const cropCursor = selectedCrop.zoom > 1 ? (dragging ? 'grabbing' : 'grab') : 'default';
+  const cropCursor = canPan ? (dragging ? 'grabbing' : 'grab') : 'default';
 
   return (
     <Modal
@@ -358,9 +369,9 @@ export function VideoFramePicker({
                   </div>
                   <div
                     role="group"
-                    tabIndex={controlsDisabled || selectedCrop.zoom <= 1 ? -1 : 0}
-                    aria-label="Thumbnail crop area. Drag it or use the arrow keys to move the crop."
-                    title="Drag to move the thumbnail crop (arrow keys also move it)"
+                    tabIndex={controlsDisabled || !canPan ? -1 : 0}
+                    aria-label="Thumbnail 16:9 crop area. Drag it or use the arrow keys to move the crop."
+                    title="Drag to move the 16:9 thumbnail crop (arrow keys also move it)"
                     onPointerDown={onCropPointerDown}
                     onPointerMove={onCropPointerMove}
                     onPointerUp={finishDrag}
@@ -409,8 +420,8 @@ export function VideoFramePicker({
             onChange={(event) => goTo(Number(event.target.value))}
           />
           <span className="hint">
-            The bright box is the thumbnail cutout and the darkened area is left out. Zoom in, then drag the box (or use the arrow keys while
-            it is focused) to move it. The arrow buttons step one frame at a time.
+            The bright 16:9 box is the thumbnail cutout and the darkened area is left out. Drag it (or use the arrow keys while it is focused) to
+            move it; zoom in to make it smaller. The arrow buttons step one frame at a time.
           </span>
         </label>
         <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -452,7 +463,7 @@ export function VideoFramePicker({
           <span className="small mono" style={{ minWidth: 38, textAlign: 'right' }}>
             {selectedCrop.zoom.toFixed(1)}×
           </span>
-          <button type="button" className="small" disabled={controlsDisabled || selectedCrop.zoom <= 1} onClick={resetCrop}>
+          <button type="button" className="small" disabled={controlsDisabled || atDefaultCrop} onClick={resetCrop}>
             Reset crop
           </button>
         </div>
@@ -462,7 +473,7 @@ export function VideoFramePicker({
           </span>
           <span className="hint">
             {measuredFps ? `${rate} fps` : '30 fps (default)'}
-            {cropRect ? ` · crop ${Math.round(cropRect.width)} × ${Math.round(cropRect.height)} px` : ''}
+            {cropRect ? ` · 16:9 crop ${Math.round(cropRect.width)} × ${Math.round(cropRect.height)} px` : ''}
           </span>
         </div>
         {status === 'loading' && <span className="hint">Reading the video…</span>}

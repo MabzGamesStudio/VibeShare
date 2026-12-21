@@ -13,6 +13,14 @@ import {
   nativeVideoDownloadName,
 } from './nativeVideoPlayback';
 import { vvshIOSFullscreenAction, vvshIsIOS, type VvshIOSFullscreenVideo } from './vvshPlayback';
+import {
+  WATCH_POSITION_SAVE_INTERVAL_MS,
+  clearWatchPosition,
+  isWatchPositionResumable,
+  readWatchPosition,
+  writeWatchPosition,
+  type WatchPositionSettings,
+} from '../watchPosition';
 
 type IosVideoElement = HTMLVideoElement & VvshIOSFullscreenVideo;
 
@@ -28,6 +36,12 @@ export interface NativeVideoPlayerProps {
   onMeasured?: (width: number, height: number) => void;
   /** The page's media ref (used by the seek/report UI outside the player). */
   mediaRef?: { current: HTMLMediaElement | null };
+  /** The content whose playback position is remembered; needs profileId and positionSettings too. */
+  contentId?: string;
+  /** The active profile: saved positions are kept per profile. */
+  profileId?: string;
+  /** The user's saved-position settings; omitted means positions stay off. */
+  positionSettings?: WatchPositionSettings;
 }
 
 const iconButton: CSSProperties = {
@@ -42,7 +56,19 @@ const iconButton: CSSProperties = {
   cursor: 'pointer',
 };
 
-export function NativeVideoPlayer({ src, download, name, mime, autoplay = false, ratio, onMeasured, mediaRef }: NativeVideoPlayerProps) {
+export function NativeVideoPlayer({
+  src,
+  download,
+  name,
+  mime,
+  autoplay = false,
+  ratio,
+  onMeasured,
+  mediaRef,
+  contentId,
+  profileId,
+  positionSettings,
+}: NativeVideoPlayerProps) {
   // iPhone/iPad Safari shows native video controls; the VibeShare ones move below the
   // picture there, while desktops keep the overlay. Same decision as VvshPlayer.
   const ios = vvshIsIOS(typeof navigator === 'undefined' ? undefined : navigator);
@@ -75,6 +101,17 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
   scrubbingRef.current = scrubbing;
   panelRef.current = panel;
   secondsRef.current = seconds;
+  // Saved playback positions: the content/profile/settings this player currently
+  // belongs to, and the state a resume seek needs. Read through refs by the callbacks
+  // and listeners below so changing settings never needs a re-subscription.
+  const positionTargetRef = useRef({ contentId, profileId, positionSettings });
+  positionTargetRef.current = { contentId, profileId, positionSettings };
+  const metaReadyRef = useRef(false);
+  const endedRef = useRef(false);
+  const resumeAppliedRef = useRef(false);
+  const resumePendingRef = useRef<number | null>(null);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSaveAtRef = useRef(0);
   const audible = !muted && volume > 0;
   // The same square, viewport-relative buttons/icons as the VVSH player on every format.
   // The icon is sized in em against the button's font size so it shrinks with the button.
@@ -93,6 +130,56 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
     },
     [mediaRef]
   );
+
+  const clearPendingResume = useCallback(() => {
+    resumePendingRef.current = null;
+    if (resumeTimerRef.current) {
+      clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+  }, []);
+
+  /** Store the position shown by the video right now, when there is anything to store. */
+  const rememberPosition = useCallback(() => {
+    const v = videoRef.current;
+    const target = positionTargetRef.current;
+    if (!v || !metaReadyRef.current || endedRef.current || v.ended || resumePendingRef.current !== null) return;
+    if (!target.contentId || !target.profileId || !target.positionSettings) return;
+    const duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+    if (duration <= 0) return;
+    writeWatchPosition(target.profileId, target.contentId, v.currentTime, duration, target.positionSettings);
+    lastSaveAtRef.current = Date.now();
+  }, []);
+
+  /** Forget this content's position, e.g. once it has played to the end. */
+  const forgetPosition = useCallback(() => {
+    const target = positionTargetRef.current;
+    if (target.contentId && target.profileId) clearWatchPosition(target.profileId, target.contentId);
+  }, []);
+
+  // A different content starts with a fresh resume state even if the caller did not key
+  // the player by content id (Watch does).
+  useEffect(() => {
+    metaReadyRef.current = false;
+    endedRef.current = false;
+    resumeAppliedRef.current = false;
+    clearPendingResume();
+    lastSaveAtRef.current = 0;
+  }, [contentId, clearPendingResume]);
+
+  // Keep the saved position when the page is hidden (mobile browsers do not always run
+  // unmount cleanup) and when the player is unmounted for good.
+  useEffect(() => {
+    const onPageHide = () => rememberPosition();
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      // Save first: while a resume seek is still pending rememberPosition deliberately
+      // skips, so the position about to be resumed is not overwritten with 0.
+      rememberPosition();
+      clearPendingResume();
+    };
+  }, [clearPendingResume, rememberPosition]);
 
   const clearHideTimer = useCallback(() => {
     if (hideTimer.current) {
@@ -593,40 +680,93 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
           <video
             ref={setVideo}
             src={src}
-            autoPlay={autoplay}
             playsInline
             controls={ios}
             onClick={ios ? undefined : togglePlayback}
             onPlay={() => {
               setError(null);
               setPlaying(true);
+              if (endedRef.current) {
+                endedRef.current = false;
+                lastSaveAtRef.current = Date.now();
+              }
             }}
             onPlaying={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onEnded={() => {
+            onPause={(e) => {
               setPlaying(false);
-              const v = videoRef.current;
-              if (v) {
-                secondsRef.current = v.currentTime;
-                setSeconds(v.currentTime);
-              }
+              if (!e.currentTarget.ended) rememberPosition();
+            }}
+            onEnded={(e) => {
+              setPlaying(false);
+              endedRef.current = true;
+              clearPendingResume();
+              const v = e.currentTarget;
+              secondsRef.current = v.currentTime;
+              setSeconds(v.currentTime);
+              forgetPosition();
+              lastSaveAtRef.current = Date.now();
+            }}
+            onSeeked={(e) => {
+              const v = e.currentTarget;
+              endedRef.current = v.ended;
+              clearPendingResume();
+              lastSaveAtRef.current = Date.now();
+              if (!v.ended) rememberPosition();
             }}
             onTimeUpdate={(e) => {
               if (scrubbingRef.current) return;
-              const next = e.currentTarget.currentTime;
+              const v = e.currentTarget;
+              const next = v.currentTime;
               secondsRef.current = next;
               setSeconds(next);
+              const pending = resumePendingRef.current;
+              if (pending !== null && Math.abs(next - pending) <= 0.75) clearPendingResume();
+              if (!v.paused && !v.ended && Date.now() - lastSaveAtRef.current >= WATCH_POSITION_SAVE_INTERVAL_MS) rememberPosition();
             }}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
+              metaReadyRef.current = true;
+              endedRef.current = false;
+              clearPendingResume();
               syncDuration(v);
-              secondsRef.current = v.currentTime;
-              setSeconds(v.currentTime);
               v.playbackRate = rate;
               v.volume = volume;
               v.muted = muted;
               onMeasured?.(v.videoWidth, v.videoHeight);
               setError(null);
+              // Resume after the metadata gives us the duration, then start playback here:
+              // the browser's own autoplay could race the seek and begin at the start.
+              let at = v.currentTime;
+              if (!resumeAppliedRef.current) {
+                resumeAppliedRef.current = true;
+                const target = positionTargetRef.current;
+                if (target.contentId && target.profileId && target.positionSettings) {
+                  const saved = readWatchPosition(target.profileId, target.contentId, target.positionSettings);
+                  const duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+                  if (saved && isWatchPositionResumable(saved.position, duration)) {
+                    at = Math.min(saved.position, Math.max(0, duration - 0.05));
+                    // Hold off recording until the seek lands: a timeupdate at 0 must not
+                    // erase the position playback is about to resume from. The timer is a
+                    // fallback for a browser that does not fire seeked on a no-op seek.
+                    resumePendingRef.current = at;
+                    resumeTimerRef.current = setTimeout(() => {
+                      resumeTimerRef.current = null;
+                      resumePendingRef.current = null;
+                      lastSaveAtRef.current = Date.now();
+                    }, 2000);
+                    try {
+                      v.currentTime = at;
+                    } catch {
+                      clearPendingResume();
+                      at = v.currentTime;
+                    }
+                  }
+                }
+              }
+              secondsRef.current = at;
+              setSeconds(at);
+              lastSaveAtRef.current = Date.now();
+              if (autoplay) void v.play().catch(() => undefined);
             }}
             onDurationChange={(e) => syncDuration(e.currentTarget)}
             onVolumeChange={(e) => syncVolume(e.currentTarget)}

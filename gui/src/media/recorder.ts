@@ -1,6 +1,6 @@
 // Explicit no-FFmpeg browser fallback. MediaRecorder runs in realtime; each chunk uses a
 // fresh element/recorder so stopping one recording cannot corrupt the next chunk.
-import type { EncodeRow } from './transcode';
+import type { EncodeRow } from './transcode.js';
 
 function event(target: EventTarget, name: string): Promise<void> {
   return new Promise((resolve) => target.addEventListener(name, () => resolve(), { once: true }));

@@ -287,6 +287,8 @@ describe('encoder probing and selection', () => {
     assert.deepEqual(noVp9.codecs, { vp9: false, opus: true });
     assert.match(noVp9.error ?? '', /libvpx-vp9/);
     assert.equal(noVp9.effective.backend, 'mediabunny');
+    assert.equal(noVp9.audioUsable, true, 'the same FFmpeg can still encode audio-only rows');
+    assert.deepEqual(noVp9.audioEffective, { backend: 'ffmpeg', codec: 'libopus', gpu: false });
   });
 });
 
@@ -409,6 +411,49 @@ describe('FFmpeg progress', () => {
       assert.equal(encode[encode.indexOf('-c:a') + 1], 'libopus');
       assert.equal(encode[encode.indexOf('-b:a') + 1], '96k', 'the configured Opus bitrate is used');
       assert.ok(!encode.includes('-c:v') && !encode.includes('-vf') && !encode.includes('libvpx-vp9'), 'no video codec/filter is passed');
+    } finally {
+      setEncoderSettingsSource(undefined);
+      clearEncoderProbeCache();
+      cleanup();
+    }
+  });
+
+  it('encodes mixed video and audio-only rows in one FFmpeg run, each with its own arguments', { skip: process.platform === 'win32' }, async () => {
+    const { dir, cleanup } = tempDir();
+    try {
+      const log = join(dir, 'ffmpeg-args.log');
+      const script = fakeFfmpeg(dir, { logArgs: log });
+      setEncoderSettingsSource(() => ({ ffmpegPath: script, mode: 'cpu' }));
+      clearEncoderProbeCache();
+      const config: VvshBuildConfig = {
+        chunkSeconds: 3,
+        previewSplits: 0,
+        bitrates: [
+          { id: '180p12', label: '180p12', height: 180, fps: 12, kbps: 400 },
+          { id: 'audio-128', label: 'Audio only (128 kbps)', kbps: 128, audioOnly: true },
+        ],
+      };
+      const calls: [number, number, number][] = [];
+      const output = await transcodeVvshFfmpeg(new Uint8Array([1, 2, 3, 4]), config, 6, (rendition, chunk, fraction) => calls.push([rendition, chunk, fraction]));
+      assert.equal(output['180p12']?.length, 2, 'the video row produced its chunks');
+      assert.equal(output['audio-128']?.length, 2, 'the audio-only row produced its chunks');
+      assert.ok(calls.some(([rendition]) => rendition === 0) && calls.some(([rendition]) => rendition === 1), 'both rows report progress');
+      assert.deepEqual(calls.at(-1), [1, 1, 1]);
+
+      const invocations = readFileSync(log, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as string[]);
+      const encodes = invocations.filter((args) => args.includes('segment'));
+      assert.equal(encodes.length, 2, 'one encode per row');
+      const video = encodes.find((args) => args.includes('libvpx-vp9'));
+      const audio = encodes.find((args) => args.includes('-vn'));
+      assert.ok(video, 'the video row uses libvpx-vp9');
+      assert.ok(video.includes('-vf') && video.includes('-c:v'), 'the video row keeps its filters and video codec');
+      assert.ok(audio, 'the audio row disables video');
+      assert.equal(audio[audio.indexOf('-map') + 1], '0:a:0');
+      assert.equal(audio[audio.indexOf('-c:a') + 1], 'libopus');
+      assert.ok(!audio.includes('-c:v') && !audio.includes('-vf'), 'the audio row has no video codec/filters');
     } finally {
       setEncoderSettingsSource(undefined);
       clearEncoderProbeCache();

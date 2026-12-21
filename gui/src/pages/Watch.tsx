@@ -56,6 +56,14 @@ import { StorageTierCard } from '../components/StorageTier';
 import { Avatar, CopyButton, Loading, Modal, Spinner, WatchedBadge } from '../components/ui';
 import { SupportCreatorModal } from '../components/SupportCreator';
 import { useApp } from '../state';
+import {
+  WATCH_POSITION_SAVE_INTERVAL_MS,
+  clearWatchPosition,
+  isWatchPositionResumable,
+  readWatchPosition,
+  writeWatchPosition,
+  type WatchPositionSettings,
+} from '../watchPosition';
 import { creatorPath, formatBytes, formatDuration, groupPath, profilePath, searchPath, timeAgo, topicPath, viewPath } from '../util';
 
 // The corrections the dropdown offers. `tag` and `topic` have no editor of their own:
@@ -151,10 +159,14 @@ function NativePlayer({
   view,
   autoplay,
   mediaRef,
+  profileId,
+  positionSettings,
 }: {
   view: ContentView;
   autoplay: boolean;
   mediaRef: React.RefObject<HTMLMediaElement | null>;
+  profileId: string;
+  positionSettings: WatchPositionSettings;
 }) {
   const mime = view.manifest!.mime;
   // A VVSH stream fetches chunks itself; resolving its whole-file /stream URL here (in
@@ -175,11 +187,12 @@ function NativePlayer({
     // skeleton swapped for the (unwrapped, auto-height) VVSH player caused a page-wide
     // repaint/layout jump that read as a background flash when the stream loaded.
     if (verified === null) return <div className="player" aria-busy="true" />;
-    return <VvshPlayer nodeId={view.provider?.id ?? ''} file={view.manifest.vvsh} name={view.manifest.name} />;
+    return <VvshPlayer key={view.id} nodeId={view.provider?.id ?? ''} file={view.manifest.vvsh} name={view.manifest.name} contentId={view.id} />;
   }
   if (mime.startsWith('video/')) {
     return (
       <NativeVideoPlayer
+        key={view.id}
         src={src}
         download={download}
         name={view.manifest!.name}
@@ -188,6 +201,9 @@ function NativePlayer({
         ratio={ratio}
         onMeasured={measured}
         mediaRef={mediaRef}
+        contentId={view.id}
+        profileId={profileId}
+        positionSettings={positionSettings}
       />
     );
   }
@@ -197,7 +213,15 @@ function NativePlayer({
         <div style={{ width: '100%', textAlign: 'center', color: 'white' }}>
           <FormatIcon format="music" size={54} />
           <div style={{ margin: '14px 0 20px', fontWeight: 600 }}>{view.item?.title ?? view.manifest!.name}</div>
-          <audio ref={mediaRef as React.RefObject<HTMLAudioElement>} src={src} controls autoPlay={autoplay} />
+          <NativeAudioPlayer
+            key={view.id}
+            src={src}
+            autoplay={autoplay}
+            mediaRef={mediaRef}
+            contentId={view.id}
+            profileId={profileId}
+            positionSettings={positionSettings}
+          />
         </div>
       </div>
     );
@@ -240,6 +264,156 @@ function NativePlayer({
         </a>
       </div>
     </div>
+  );
+}
+
+/**
+ * Ordinary audio files in the Watch page: the browser's own controls, plus the same
+ * remember/resume rules as the native video player (all shared through watchPosition).
+ */
+function NativeAudioPlayer({
+  src,
+  autoplay,
+  mediaRef,
+  contentId,
+  profileId,
+  positionSettings,
+}: {
+  src?: string;
+  autoplay: boolean;
+  mediaRef: React.RefObject<HTMLMediaElement | null>;
+  contentId: string;
+  profileId: string;
+  positionSettings: WatchPositionSettings;
+}) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const targetRef = useRef({ contentId, profileId, positionSettings });
+  targetRef.current = { contentId, profileId, positionSettings };
+  const metaReadyRef = useRef(false);
+  const endedRef = useRef(false);
+  const resumeAppliedRef = useRef(false);
+  const resumePendingRef = useRef<number | null>(null);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSaveAtRef = useRef(0);
+
+  const setAudio = useCallback(
+    (node: HTMLAudioElement | null) => {
+      audioRef.current = node;
+      if (mediaRef) mediaRef.current = node;
+    },
+    [mediaRef]
+  );
+
+  const clearPendingResume = useCallback(() => {
+    resumePendingRef.current = null;
+    if (resumeTimerRef.current) {
+      clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+  }, []);
+
+  const rememberPosition = useCallback(() => {
+    const a = audioRef.current;
+    const target = targetRef.current;
+    if (!a || !metaReadyRef.current || endedRef.current || a.ended || resumePendingRef.current !== null) return;
+    if (!target.contentId || !target.profileId || !target.positionSettings) return;
+    const duration = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
+    if (duration <= 0) return;
+    writeWatchPosition(target.profileId, target.contentId, a.currentTime, duration, target.positionSettings);
+    lastSaveAtRef.current = Date.now();
+  }, []);
+
+  const forgetPosition = useCallback(() => {
+    const target = targetRef.current;
+    if (target.contentId && target.profileId) clearWatchPosition(target.profileId, target.contentId);
+  }, []);
+
+  useEffect(() => {
+    metaReadyRef.current = false;
+    endedRef.current = false;
+    resumeAppliedRef.current = false;
+    clearPendingResume();
+    lastSaveAtRef.current = 0;
+  }, [contentId, clearPendingResume]);
+
+  useEffect(() => {
+    const onPageHide = () => rememberPosition();
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      // Save first: while a resume seek is still pending rememberPosition deliberately
+      // skips, so the position about to be resumed is not overwritten with 0.
+      rememberPosition();
+      clearPendingResume();
+    };
+  }, [clearPendingResume, rememberPosition]);
+
+  return (
+    <audio
+      ref={setAudio}
+      src={src}
+      controls
+      onPlay={() => {
+        if (endedRef.current) {
+          endedRef.current = false;
+          lastSaveAtRef.current = Date.now();
+        }
+      }}
+      onPause={(e) => {
+        if (!e.currentTarget.ended) rememberPosition();
+      }}
+      onEnded={() => {
+        endedRef.current = true;
+        clearPendingResume();
+        forgetPosition();
+        lastSaveAtRef.current = Date.now();
+      }}
+      onSeeked={(e) => {
+        const a = e.currentTarget;
+        endedRef.current = a.ended;
+        clearPendingResume();
+        lastSaveAtRef.current = Date.now();
+        if (!a.ended) rememberPosition();
+      }}
+      onTimeUpdate={(e) => {
+        const a = e.currentTarget;
+        const pending = resumePendingRef.current;
+        if (pending !== null && Math.abs(a.currentTime - pending) <= 0.75) clearPendingResume();
+        if (!a.paused && !a.ended && Date.now() - lastSaveAtRef.current >= WATCH_POSITION_SAVE_INTERVAL_MS) rememberPosition();
+      }}
+      onLoadedMetadata={(e) => {
+        const a = e.currentTarget;
+        metaReadyRef.current = true;
+        endedRef.current = false;
+        clearPendingResume();
+        // Resume once the duration is known, then start playback ourselves so autoplay
+        // cannot race the seek; the timer releases saves if no seek event arrives.
+        if (!resumeAppliedRef.current) {
+          resumeAppliedRef.current = true;
+          const target = targetRef.current;
+          if (target.contentId && target.profileId && target.positionSettings) {
+            const saved = readWatchPosition(target.profileId, target.contentId, target.positionSettings);
+            const duration = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
+            if (saved && isWatchPositionResumable(saved.position, duration)) {
+              const at = Math.min(saved.position, Math.max(0, duration - 0.05));
+              resumePendingRef.current = at;
+              resumeTimerRef.current = setTimeout(() => {
+                resumeTimerRef.current = null;
+                resumePendingRef.current = null;
+                lastSaveAtRef.current = Date.now();
+              }, 2000);
+              try {
+                a.currentTime = at;
+              } catch {
+                clearPendingResume();
+              }
+            }
+          }
+        }
+        lastSaveAtRef.current = Date.now();
+        if (autoplay) void a.play().catch(() => undefined);
+      }}
+    />
   );
 }
 
@@ -1274,7 +1448,13 @@ export function WatchPage({ id = '' }: { id?: string }) {
               </div>
             </div>
           ) : playable ? (
-            <NativePlayer view={view} autoplay={state.settings.autoplay && view.status === 'listed'} mediaRef={mediaRef} />
+            <NativePlayer
+              view={view}
+              autoplay={state.settings.autoplay && view.status === 'listed'}
+              mediaRef={mediaRef}
+              profileId={state.activeProfile}
+              positionSettings={state.settings}
+            />
           ) : view.embeds.length ? (
             <ExternalPlayer view={view} index={embedIndex} setIndex={setEmbedIndex} />
           ) : view.embedsDisabled && !view.native ? (

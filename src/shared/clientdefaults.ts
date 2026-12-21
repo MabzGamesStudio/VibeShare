@@ -10,6 +10,11 @@ import { defaultEncryptionConfig, normalizeEncryptionConfig, validateEncryptionC
 
 /** Where shared links point unless the user (or the web build) configures another hosted client. */
 export const DEFAULT_SHARE_BASE_URL = 'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare';
+/** How long remembered playback positions are kept unless the user changes it: one week. */
+export const VIDEO_POSITION_DEFAULT_LIFETIME_HOURS = 168;
+/** The range the playback-position lifetime control accepts: one hour to one year. */
+export const VIDEO_POSITION_MIN_LIFETIME_HOURS = 1;
+export const VIDEO_POSITION_MAX_LIFETIME_HOURS = 8760;
 /** Earlier defaults, moved to the current one when settings are loaded. */
 const OLD_SHARE_BASE_URLS = [
   'https://mabzgamesstudio.github.io/webpages/vibeshare',
@@ -172,6 +177,8 @@ export function defaultSettings(): Settings {
     vvshSkipSeconds: 10,
     vvshDefaultQuality: 'auto',
     vvshScrubWidth: 220,
+    saveVideoPositions: true,
+    videoPositionLifetimeHours: VIDEO_POSITION_DEFAULT_LIFETIME_HOURS,
     historyMode: 'pages',
     debugLogs: false,
     tracing: defaultTraceSettings(),
@@ -321,6 +328,13 @@ export function normalizeSettings(saved: Partial<Settings> | undefined, base: Se
   // lives in the file now); the width they held carries over as the scrub display size.
   const old = merged as unknown as Record<string, unknown>;
   merged.vvshScrubWidth = Math.min(640, Math.max(80, Number(merged.vvshScrubWidth) || Number(old.vvshPreviewWidth) || 220));
+  // Saved playback positions: on unless explicitly turned off; the lifetime snaps back
+  // into its range (one hour to one year) with one week as the default.
+  merged.saveVideoPositions = merged.saveVideoPositions !== false;
+  const positionLifetime = Number(merged.videoPositionLifetimeHours);
+  merged.videoPositionLifetimeHours = Number.isFinite(positionLifetime)
+    ? Math.min(VIDEO_POSITION_MAX_LIFETIME_HOURS, Math.max(VIDEO_POSITION_MIN_LIFETIME_HOURS, Math.round(positionLifetime)))
+    : VIDEO_POSITION_DEFAULT_LIFETIME_HOURS;
   merged.historyMode = merged.historyMode === 'lazy' ? 'lazy' : 'pages';
   merged.watchHistory = merged.watchHistory === true;
   merged.logContributions = merged.logContributions === true;

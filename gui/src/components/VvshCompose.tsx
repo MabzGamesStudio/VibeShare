@@ -16,7 +16,7 @@ import { ContentDataFields, emptyMeta, MetaFields, mergeTopics, NodePicker, desc
 import { useApp } from '../state';
 import { splitList } from '../util';
 import {
-  audioEncodeRow,
+  DEFAULT_ROWS,
   defaultKbps,
   estimateBytes,
   fitReport,
@@ -32,7 +32,7 @@ import {
   WIDTH_TO_HEIGHT,
   type EncodeRow,
 } from '../media/transcode';
-import { clearJob, getBlob, getStoredFile, loadJob, newJobId, putBlob, saveJob, type VvshJob } from '../media/vvshjobs';
+import { clearJob, getBlob, getStoredFile, loadJob, newJobId, putBlob, restoreJobRows, saveJob, type VvshJob } from '../media/vvshjobs';
 import { vvshProgressView } from './vvshProgress';
 import { Switch } from './ui';
 import { VideoFramePicker } from './VideoFramePicker';
@@ -126,11 +126,6 @@ async function probeVideo(
   }
 }
 
-const DEFAULT_ROWS: EncodeRow[] = [
-  { id: rowId(1080, 30), height: 1080, width: 1920, fit: 'crop', fps: 30, kbps: defaultKbps(1080, 30) },
-  { id: rowId(480, 30), height: 480, width: 854, fit: 'crop', fps: 30, kbps: defaultKbps(480, 30) },
-];
-
 export function VvshCompose() {
   const { providers, algorithms, toast } = useApp();
   const enabledProviders = providers.filter((n) => n.enabled && (n.info as ProviderInfo | undefined)?.pricing.upload.mode !== 'closed');
@@ -157,9 +152,6 @@ export function VvshCompose() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [providers.length, algorithms.length]);
   const [rows, setRows] = useState<EncodeRow[]>(DEFAULT_ROWS);
-  /** Audio only: one Opus track in the .vvsh, no video track. Video rows stay for toggling back. */
-  const [audioOnly, setAudioOnly] = useState(false);
-  const [audioKbps, setAudioKbps] = useState(String(AUDIO_ONLY.defaultKbps));
   const [chunkSeconds, setChunkSeconds] = useState('5');
   const [previews, setPreviews] = useState('100');
   const [job, setJob] = useState<VvshJob | null>(null);
@@ -211,20 +203,8 @@ export function VvshCompose() {
         if (!active || !saved || saved.status === 'done') return;
         jobRef.current = saved;
         setJob(saved);
-        if (saved.rows?.length) {
-          setRows(
-            saved.rows.map((row) => ({
-              ...row,
-              width: row.width ?? 0,
-              fit: row.fit ?? 'crop',
-              customFps: false,
-              customHeight: false,
-              customWidth: false,
-            }))
-          );
-        }
-        if (saved.audioOnly) setAudioOnly(true);
-        if (saved.audioKbps) setAudioKbps(String(saved.audioKbps));
+        const restoredRows = restoreJobRows(saved);
+        if (restoredRows) setRows(restoredRows);
         if (saved.chunkSeconds > 0) setChunkSeconds(String(saved.chunkSeconds));
         if (saved.previewSplits > 0) setPreviews(String(saved.previewSplits));
         if (saved.totalSeconds > 0) setSeconds(saved.totalSeconds);
@@ -276,23 +256,25 @@ export function VvshCompose() {
         (row.height > source.height || (row.width ?? 0) > source.width || (source.fps > 0 && row.fps > source.fps))
     );
   const seenConfigs = new Map<string, number>();
-  for (const row of rows) seenConfigs.set(rowId(row.height, row.fps), (seenConfigs.get(rowId(row.height, row.fps)) ?? 0) + 1);
+  for (const row of rows) if (!row.audioOnly) seenConfigs.set(rowId(row.height, row.fps), (seenConfigs.get(rowId(row.height, row.fps)) ?? 0) + 1);
   const duplicates = [...seenConfigs.entries()].filter(([, count]) => count > 1).map(([id]) => id);
-  const audioKbpsValue = Number(audioKbps);
-  const audioRendition: VvshRendition = { id: 'audio', label: 'Audio', kbps: audioKbpsValue, audioOnly: true };
-  const bitrates: VvshRendition[] = audioOnly
-    ? [audioRendition]
-    : rows.map((row) => ({
-        id: row.id,
-        label: `${row.height}p${row.fps}`,
-        height: row.height,
-        width: row.width > 0 ? row.width : undefined,
-        fit: row.fit,
-        kbps: row.kbps,
-        fps: row.fps,
-      }));
+  /** Every row becomes one rendition; audio-only rows carry just their Opus bitrate. */
+  const bitrates: VvshRendition[] = rows.map((row) =>
+    row.audioOnly
+      ? { id: row.id, label: `Audio only (${row.kbps} kbps)`, kbps: row.kbps, audioOnly: true }
+      : {
+          id: row.id,
+          label: `${row.height}p${row.fps}`,
+          height: row.height,
+          width: row.width > 0 ? row.width : undefined,
+          fit: row.fit,
+          kbps: row.kbps,
+          fps: row.fps,
+        }
+  );
+  const allAudioOnly = rows.length > 0 && rows.every((row) => row.audioOnly === true);
   const config = { bitrates, chunkSeconds: chunkSecondsValue, previewSplits };
-  /** Clear problem with an audio-only configuration (e.g. bitrate out of range). Video keeps its own row checks. */
+  /** Clear problem with the audio-only rows (e.g. bitrate out of range or an id clash). Video keeps its own row checks. */
   const configProblem = vvshConfigProblem(config);
   const plan = useMemo(
     () =>
@@ -300,7 +282,7 @@ export function VvshCompose() {
         ? vvshPlan(seconds, { bitrates, chunkSeconds: chunkSecondsValue, previewSplits })
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rows, audioOnly, audioKbps, chunkSecondsValue, previewSplits, seconds]
+    [rows, chunkSecondsValue, previewSplits, seconds]
   );
 
   const updateRow = (index: number, patch: Partial<EncodeRow>) => {
@@ -313,6 +295,55 @@ export function VvshCompose() {
         return merged;
       })
     );
+  };
+
+  /** A unique id for an audio-only row (its bitrate plus a suffix when that is taken). */
+  const audioRowId = (kbps: number, current: EncodeRow[], ignoreIndex = -1): string => {
+    const base = `audio-${Number.isFinite(kbps) ? kbps : 0}`;
+    const taken = new Set(current.filter((_, i) => i !== ignoreIndex).map((row) => row.id));
+    if (!taken.has(base)) return base;
+    let suffix = 2;
+    while (taken.has(`${base}-${suffix}`)) suffix++;
+    return `${base}-${suffix}`;
+  };
+
+  /** Toggle one row between a video encoding and an audio-only track. */
+  const setRowAudioOnly = (index: number, on: boolean) => {
+    setRows((current) =>
+      current.map((row, i) => {
+        if (i !== index) return row;
+        if (on) {
+          const kbps = row.audioOnly ? row.kbps : AUDIO_ONLY.defaultKbps;
+          return { ...row, audioOnly: true, kbps, id: audioRowId(kbps, current, i) };
+        }
+        // The row's shape is kept while it is audio-only, so turning the toggle off
+        // restores a usable video row (added audio rows start at 720p/30).
+        const height = row.height > 0 ? row.height : 720;
+        const width = row.width > 0 ? row.width : (HEIGHT_TO_WIDTH[height] ?? 1280);
+        const fps = row.fps > 0 ? row.fps : 30;
+        return { ...row, audioOnly: false, height, width, fps, kbps: defaultKbps(height, fps), id: rowId(height, fps) };
+      })
+    );
+  };
+
+  const updateAudioRow = (index: number, value: string) => {
+    setRows((current) =>
+      current.map((row, i) => {
+        if (i !== index) return row;
+        const kbps = Number(value);
+        return { ...row, kbps, id: audioRowId(kbps, current, i) };
+      })
+    );
+  };
+
+  const addAudioRow = () => {
+    setRows((current) => {
+      const kbps = AUDIO_ONLY.defaultKbps;
+      return [
+        ...current,
+        { id: audioRowId(kbps, current), height: 720, width: 1280, fit: 'crop', fps: 30, kbps, audioOnly: true },
+      ];
+    });
   };
 
   const choose = async (picked: File) => {
@@ -367,7 +398,7 @@ export function VvshCompose() {
   const buildMeta = (totalSeconds: number, name: string): ManifestMeta => ({
     title: meta.title.trim() || name.replace(/\.vvsh$/i, '') || 'video',
     description: meta.description.trim() || undefined,
-    format: audioOnly ? 'audio' : 'video',
+    format: allAudioOnly ? 'audio' : 'video',
     rating: meta.rating,
     topics: mergeTopics(meta),
     language: meta.language.trim() || undefined,
@@ -399,7 +430,7 @@ export function VvshCompose() {
         name,
         totalSeconds,
         config,
-        sourceMime: audioOnly ? 'audio/webm' : source.type || 'video/mp4',
+        sourceMime: allAudioOnly ? 'audio/webm' : source.type || 'video/mp4',
         previews: previewImages,
         encoder: mode === 'publish' ? 'ffmpeg' : undefined,
         meta: buildMeta(totalSeconds, name),
@@ -478,7 +509,7 @@ export function VvshCompose() {
       const totalSeconds = probed.seconds || seconds;
       if (!(totalSeconds > 0)) throw new Error('Could not read a length from this video');
       if (!(chunkSecondsValue > 0)) throw new Error('Time per chunk must be 1 or more');
-      if (!audioOnly && rows.some((row) => !(row.width > 0) || !(row.height > 0))) throw new Error('Every encoding needs a width and a height');
+      if (rows.some((row) => !row.audioOnly && (!(row.width > 0) || !(row.height > 0)))) throw new Error('Every video encoding needs a width and a height');
       if (probed.seconds) setSeconds(Math.round(probed.seconds));
       // A resumed job may not have measured the source yet; this also gives the frame
       // picker the measured frame rate (it defaults to 30 fps until this is known).
@@ -495,9 +526,7 @@ export function VvshCompose() {
         rows,
         chunkSeconds: chunkSecondsValue,
         previewSplits,
-        audioOnly,
-        audioKbps: audioOnly ? audioKbpsValue : undefined,
-        sourceMime: audioOnly ? 'audio/webm' : 'video/webm',
+        sourceMime: allAudioOnly ? 'audio/webm' : 'video/webm',
         status: 'working',
         stage: 'Encoding',
         pct: 0,
@@ -531,9 +560,8 @@ export function VvshCompose() {
       // 1) Each quality is encoded once and kept — a resumed job does not redo them.
       // One WebM recording per chunk, so every chunk plays on its own (sparse playback).
       const webm: Record<string, Uint8Array[]> = {};
-      // Audio only encodes one synthetic Opus row; the video rows stay untouched for
-      // when the toggle is turned off again. They are never mixed in one .vvsh.
-      const encodingRows = audioOnly ? [audioEncodeRow(audioKbpsValue)] : rows;
+      // Every row (video and/or audio-only) is encoded once and kept in the same .vvsh.
+      const encodingRows = rows;
       for (const row of encodingRows) {
         // The cache key carries the whole encode configuration: chunks recorded for a
         // different chunk length or size are never spliced into this timeline (that is
@@ -548,7 +576,7 @@ export function VvshCompose() {
           webm[row.id] = unpackSegments(done);
           continue;
         }
-        await persist({ stage: row.audioOnly ? `Encoding audio (${row.kbps} kbps)` : `Encoding ${row.height}p ${row.fps}fps`, pct: 0 });
+        await persist({ stage: row.audioOnly ? `Encoding audio only (${row.kbps} kbps)` : `Encoding ${row.height}p ${row.fps}fps`, pct: 0 });
         const chunks = await transcodeSegments(source, row, config.chunkSeconds, (fraction) => void persist({ pct: Math.round(fraction * 99) }), totalSeconds);
         await putBlob(key, packSegments(chunks));
         webm[row.id] = chunks;
@@ -565,7 +593,7 @@ export function VvshCompose() {
           previews: probed.previews,
           previewWidth: previewWidthValue,
           previewQuality: previewQualityValue,
-          sourceMime: audioOnly ? 'audio/webm' : 'video/webm',
+          sourceMime: allAudioOnly ? 'audio/webm' : 'video/webm',
           webm,
         },
         async (hash, data) => {
@@ -622,8 +650,8 @@ export function VvshCompose() {
       toast(configProblem, 'error');
       return;
     }
-    if (!audioOnly && rows.some((row) => !(row.width > 0) || !(row.height > 0))) {
-      toast('Every encoding needs a width and a height', 'error');
+    if (rows.some((row) => !row.audioOnly && (!(row.width > 0) || !(row.height > 0)))) {
+      toast('Every video encoding needs a width and a height', 'error');
       return;
     }
     try {
@@ -693,7 +721,7 @@ export function VvshCompose() {
     processPct,
     passPct,
     job,
-    rows: bitrates.length,
+    rows: rows.length,
   });
 
   return (
@@ -856,60 +884,64 @@ export function VvshCompose() {
         </div>
       </details>
       <div className="field">
-        <span style={{ display: 'block', marginBottom: 10 }}>Encodings — audio only, or one row per video quality</span>
-        <div className="card form-stack" style={{ padding: 12, marginBottom: 10 }}>
-          <Switch checked={audioOnly} onChange={setAudioOnly} label="Audio only (no video)" />
-          <span className="hint">
-            Stores a single Opus audio track and no video track. Video encodings below are ignored while this is on (kept for when you turn it off);
-            preview images are still taken from the picked file.
-          </span>
-          {audioOnly && (
-            <label className="field" style={{ maxWidth: 280 }}>
-              Audio bitrate (kbps)
-              <input
-                type="number"
-                min={AUDIO_ONLY.minKbps}
-                max={AUDIO_ONLY.maxKbps}
-                step={1}
-                value={audioKbps}
-                placeholder={String(AUDIO_ONLY.defaultKbps)}
-                onChange={(e) => setAudioKbps(e.target.value)}
-              />
-              <span className="hint">
-                {AUDIO_ONLY.minKbps}–{AUDIO_ONLY.maxKbps} kbps, whole number · Opus · {AUDIO_ONLY.defaultKbps} by default
-                {seconds > 0 && Number.isFinite(audioKbpsValue) && audioKbpsValue > 0
-                  ? ` · ≈ ${(estimateBytes(audioEncodeRow(audioKbpsValue), seconds) / (1024 * 1024)).toFixed(2)} MB for ${seconds.toFixed(0)}s`
-                  : ''}
-              </span>
-            </label>
-          )}
-          <span className="banner danger small" style={{ minHeight: 38, visibility: configProblem ? 'visible' : 'hidden' }}>
-            {configProblem ?? '\u00a0'}
-          </span>
-        </div>
-        {audioOnly ? null : (
-        <>
+        <span style={{ display: 'block', marginBottom: 10 }}>Encodings — video qualities and audio-only tracks</span>
+        <span className="hint" style={{ display: 'block', marginBottom: 10 }}>
+          Every row is stored in each chunk. A video row has a resolution and frame rate; an audio-only row stores just an Opus track.
+          Mix them freely — for example 1080p, 720p and an audio-only 128 kbps track — and the player lists each row as an encoding.
+        </span>
         {rows.map((row, index) => {
-          const report = fitReport(source, row.width, row.height, row.fit);
-          const change = row.fit === 'crop' ? report.cropPct : report.squishPct;
+          const report = row.audioOnly ? null : fitReport(source, row.width, row.height, row.fit);
+          const change = report ? (row.fit === 'crop' ? report.cropPct : report.squishPct) : 0;
           const messages: string[] = [];
-          if (!row.height || !row.width) messages.push('Width and height must not be empty.');
-          if (overSource(row)) messages.push('This encoding is above what the video itself carries — the extra bytes add no detail.');
-          if (report.tooSmall) {
-            messages.push(`The content is too small (${source?.width}×${source?.height}) — it is scaled up, which adds no detail.`);
+          if (row.audioOnly) {
+            if (!Number.isInteger(row.kbps) || row.kbps < AUDIO_ONLY.minKbps || row.kbps > AUDIO_ONLY.maxKbps) {
+              messages.push(`Audio bitrate must be a whole number between ${AUDIO_ONLY.minKbps} and ${AUDIO_ONLY.maxKbps} kbps.`);
+            }
+          } else {
+            if (!row.height || !row.width) messages.push('Width and height must not be empty.');
+            if (overSource(row)) messages.push('This encoding is above what the video itself carries — the extra bytes add no detail.');
+            if (report!.tooSmall) {
+              messages.push(`The content is too small (${source?.width}×${source?.height}) — it is scaled up, which adds no detail.`);
+            }
+            if (report!.ratioWarning === 'wide') {
+              messages.push(`The ratio is too wide for this video — ${change.toFixed(0)}% will be ${row.fit === 'crop' ? 'cropped from the top and bottom' : 'squished out of shape'}.`);
+            }
+            if (report!.ratioWarning === 'tall') {
+              messages.push(`The ratio is too tall for this video — ${change.toFixed(0)}% will be ${row.fit === 'crop' ? 'cropped from the sides' : 'squished out of shape'}.`);
+            }
+            if (report!.note) messages.push(report!.note);
           }
-          if (report.ratioWarning === 'wide') {
-            messages.push(`The ratio is too wide for this video — ${change.toFixed(0)}% will be ${row.fit === 'crop' ? 'cropped from the top and bottom' : 'squished out of shape'}.`);
-          }
-          if (report.ratioWarning === 'tall') {
-            messages.push(`The ratio is too tall for this video — ${change.toFixed(0)}% will be ${row.fit === 'crop' ? 'cropped from the sides' : 'squished out of shape'}.`);
-          }
-          if (report.note) messages.push(report.note);
           return (
           // Keyed by position only: editing a row re-derives its id (480p30 → 720p30),
           // and a changing key would remount the row — that is what stole the focus from
           // the field being typed and jolted the form.
           <div key={index} className="card form-stack">
+            <div className="row between" style={{ alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+              <strong className="small">
+                {row.audioOnly ? `Audio only (${row.kbps || '—'} kbps)` : `Video ${row.height || '—'}p ${row.fps || '—'} fps`}
+              </strong>
+              <Switch checked={row.audioOnly === true} onChange={(on) => setRowAudioOnly(index, on)} label="Audio only" />
+            </div>
+            {row.audioOnly ? (
+              <div className="encode-grid">
+                <label className="field" style={{ maxWidth: 280 }}>
+                  Audio bitrate (kbps)
+                  <input
+                    type="number"
+                    min={AUDIO_ONLY.minKbps}
+                    max={AUDIO_ONLY.maxKbps}
+                    step={1}
+                    value={row.kbps || ''}
+                    placeholder={String(AUDIO_ONLY.defaultKbps)}
+                    onChange={(e) => updateAudioRow(index, e.target.value)}
+                  />
+                  <span className="hint">
+                    {AUDIO_ONLY.minKbps}–{AUDIO_ONLY.maxKbps} kbps, whole number · Opus · {AUDIO_ONLY.defaultKbps} by default
+                  </span>
+                </label>
+              </div>
+            ) : (
+              <>
             <div className="encode-grid">
               <label className="field">
                 Height
@@ -1032,23 +1064,43 @@ export function VvshCompose() {
                 ×
               </button>
             </div>
+              </>
+            )}
+            {row.audioOnly && (
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <span className="hint" style={{ whiteSpace: 'nowrap' }}>
+                  ≈ {(estimateBytes(row, seconds) / (1024 * 1024)).toFixed(2)} MB
+                </span>
+                <button className="small" style={{ marginLeft: 'auto' }} onClick={() => setRows((current) => current.filter((_, i) => i !== index))} disabled={rows.length <= 1}>
+                  ×
+                </button>
+              </div>
+            )}
           <div className="tiny" style={{ minHeight: 16, color: 'var(--warning, #b8860b)' }}>{messages.join(' ')}</div>
           </div>
           );
         })}
-        <button
-          className="small"
-          style={{ marginTop: 10 }}
-          onClick={() => setRows((current) => [...current, { id: rowId(720, 30), height: 720, width: 1280, fit: 'crop', fps: 30, kbps: defaultKbps(720, 30) }])}
-        >
-          + Add encoding
-        </button>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+          <button
+            className="small"
+            onClick={() => setRows((current) => [...current, { id: rowId(720, 30), height: 720, width: 1280, fit: 'crop', fps: 30, kbps: defaultKbps(720, 30) }])}
+          >
+            + Add video encoding
+          </button>
+          <button className="small" onClick={addAudioRow}>
+            + Add audio only
+          </button>
+        </div>
+
+        <span className="banner danger small" style={{ minHeight: 38, visibility: configProblem ? 'visible' : 'hidden' }}>
+          {configProblem ?? '\u00a0'}
+        </span>
 
         {/* Both banners sit in slots that are always the same height, so a warning coming
             or going never shifts the form or steals the focus from the field being typed. */}
         <span
           className="banner warning small"
-          style={{ minHeight: 38, visibility: source && (source.height > 0 || source.fps > 0) && rows.some(overSource) ? 'visible' : 'hidden' }}
+          style={{ minHeight: 38, visibility: source && (source.height > 0 || source.fps > 0) && rows.some((row) => !row.audioOnly && overSource(row)) ? 'visible' : 'hidden' }}
         >
           This video is {source?.height ?? ''}p{source?.fps ? ` at ${source.fps} fps` : ''} — encoding it higher than that adds bytes without adding
           detail. The marked rows are above the source.
@@ -1056,13 +1108,10 @@ export function VvshCompose() {
         <span className="banner warning small" style={{ minHeight: 38, visibility: duplicates.length > 0 ? 'visible' : 'hidden' }}>
           Two encodings are configured the same ({duplicates.join(', ')}) — one of them is redundant and only adds bytes.
         </span>
-        </>
-        )}
       </div>
       {plan && (
         <span className="hint">
-          {audioOnly ? 'Audio only · Opus · ' : ''}
-          {plan.chunkCount} chunk{plan.chunkCount === 1 ? '' : 's'} × {bitrates.length} {audioOnly ? 'audio ' : ''}encoding{bitrates.length === 1 ? '' : 's'} · {plan.previewCount} preview
+          {plan.chunkCount} chunk{plan.chunkCount === 1 ? '' : 's'} × {bitrates.length} encoding{bitrates.length === 1 ? '' : 's'} · {plan.previewCount} preview
           {plan.previewCount === 1 ? '' : 's'}
         </span>
       )}
