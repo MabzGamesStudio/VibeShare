@@ -94,6 +94,31 @@ describe('the background subscriptions job', () => {
     }
   });
 
+  it('keeps already queued creators and appends new subscribers without duplicates', async () => {
+    const fw = await startFakeWeb();
+    const { dir, cleanup } = tempDir();
+    const node = await nodeWith({ adapters: yt(`${fw.url}/yt`), subscriptionsJob: { maxCreatorsPerRun: 2, maxCallsPerRun: 100, maxRunSeconds: 60 } }, dir);
+    try {
+      await latest(node, ['yt:UC1', 'yt:UC2', 'yt:UC3', 'yt:UC4']);
+      assert.equal(fw.hits.get('/yt/feeds/videos.xml'), 2, 'one run checks its two-creator budget');
+      assert.equal(node.crawler.status().subscriptionsJob.queued, 2, 'UC3 and UC4 stay queued');
+
+      // UC3/UC4 are already queued, UC1 was checked inside the hour, UC5 is new.
+      await latest(node, ['yt:UC3', 'yt:UC4', 'yt:UC5', 'yt:UC1']);
+      assert.equal(node.crawler.status().subscriptionsJob.queued, 1, 'only the newcomer is left queued');
+      assert.equal(fw.hits.get('/yt/feeds/videos.xml'), 4, 'queued creators were not duplicated or re-fetched');
+
+      await latest(node, ['yt:UC5']);
+      assert.equal(fw.hits.get('/yt/feeds/videos.xml'), 5, 'all five unique subscribers were fetched once');
+      assert.equal(node.crawler.status().subscriptionsJob.queued, 0);
+      assert.equal(node.config.crawler.subscriptionsJob.refreshHours, 1, 'the job defaults to the hourly window');
+    } finally {
+      await node.stop();
+      cleanup();
+      fw.close();
+    }
+  });
+
   it('caps each run at maxCallsPerRun', async () => {
     const fw = await startFakeWeb();
     const { dir, cleanup } = tempDir();

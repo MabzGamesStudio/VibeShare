@@ -392,7 +392,7 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
     }
     if (!(Number(crawler.creatorRefreshHours) >= 0)) throw badRequest('crawler.creatorRefreshHours is a number of hours (0 or more)');
     const subscriptionsJob = (crawler.subscriptionsJob ?? {}) as Record<string, unknown>;
-    for (const key of ['maxCreatorsPerRun', 'maxCallsPerRun', 'maxRunSeconds']) {
+    for (const key of ['maxCreatorsPerRun', 'maxCallsPerRun', 'maxRunSeconds', 'refreshHours']) {
       if (subscriptionsJob[key] !== undefined && !(Number(subscriptionsJob[key]) >= 0)) {
         throw badRequest(`crawler.subscriptionsJob.${key} is a number (0 or more)`);
       }

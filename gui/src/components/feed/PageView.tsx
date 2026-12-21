@@ -1,5 +1,5 @@
-import { AlertTriangle, Compass, RefreshCw, Settings2, Sparkles, Users } from 'lucide-react';
-import { useLayoutEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { AlertTriangle, Compass, Maximize2, Minimize2, RefreshCw, Settings2, Sparkles, Users } from 'lucide-react';
+import { useEffect, useLayoutEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import type { FeedResponse, PageConfig } from '../../../../src/shared/clientapi';
 import { stickyHeaderEnabled } from '../../../../src/shared/clientdefaults';
@@ -50,6 +50,9 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
   // a kept list (a refresh is never answered from memory).
   const [refresh, setRefresh] = useState(0);
   const [editing, setEditing] = useState(false);
+  // On a phone the shorts page can take over the whole screen (no top bar, page header or
+  // outer scroll); body.shorts-fullscreen carries the styling and is always cleaned up.
+  const [shortsFull, setShortsFull] = useState(false);
   const newMix = () => {
     setSeed(Math.random().toString(36).slice(2));
     setRefresh((count) => count + 1);
@@ -110,7 +113,64 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
     measure();
     window.addEventListener('resize', measure);
     return () => window.removeEventListener('resize', measure);
-  }, []);
+    // Fullscreen hides the site bar, so measure again when it is entered or left (a
+    // phone-to-desktop resize during fullscreen must not keep a stale 0px offset).
+  }, [shortsFull]);
+
+  // The page must be a shorts page on a phone to go fullscreen. Entering adds a body
+  // class that hides the site bar, sidebar and page header and fixes the page over the
+  // viewport; every way out (button, Escape, resizing to desktop, leaving the page or
+  // changing its layout) removes it again.
+  const isShorts = page.layout === 'shorts';
+  const exitShortsFullscreen = () => {
+    document.body.classList.remove('shorts-fullscreen');
+    setShortsFull(false);
+  };
+  const enterShortsFullscreen = () => {
+    if (!isShorts || !window.matchMedia('(max-width: 820px)').matches) return;
+    document.body.classList.add('shorts-fullscreen');
+    setShortsFull(true);
+  };
+  const toggleShortsFullscreen = () => {
+    if (shortsFull) exitShortsFullscreen();
+    else enterShortsFullscreen();
+  };
+  useEffect(() => {
+    // A new page (or leaving this one) starts outside fullscreen.
+    document.body.classList.remove('shorts-fullscreen');
+    setShortsFull(false);
+    return () => document.body.classList.remove('shorts-fullscreen');
+  }, [page.id]);
+  useEffect(() => {
+    if (isShorts) return;
+    exitShortsFullscreen();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isShorts]);
+  useEffect(() => {
+    // Nothing can render the shorts page any more (no algorithms, no settings): leaving
+    // fullscreen on would strand the reader with no content and no way out.
+    if (!shortsFull) return;
+    if (!isShorts || !algorithms.length || !state || !settings) exitShortsFullscreen();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shortsFull, isShorts, algorithms.length, state, settings]);
+  useEffect(() => {
+    if (!shortsFull) return;
+    const onResize = () => {
+      if (!window.matchMedia('(max-width: 820px)').matches) exitShortsFullscreen();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      exitShortsFullscreen();
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKey);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shortsFull]);
 
   if (!state || !settings) return null;
   if (!algorithms.length) return <Welcome />;
@@ -145,6 +205,18 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
       <button onClick={openEditor}>
         <Settings2 size={16} /> Customize
       </button>
+      {page.layout === 'shorts' && (
+        <button
+          type="button"
+          className="ghost icon shorts-fullscreen-toggle"
+          title={shortsFull ? 'Exit fullscreen' : 'Fullscreen'}
+          aria-label={shortsFull ? 'Exit fullscreen' : 'Fullscreen'}
+          aria-pressed={shortsFull}
+          onClick={toggleShortsFullscreen}
+        >
+          {shortsFull ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+        </button>
+      )}
     </div>
   );
 
@@ -189,7 +261,13 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
           page={page}
           ipfsGateway={ipfsGateway}
           empty={paged.failure ? <div className="banner danger">{paged.failure}</div> : showEmpty ? empty : null}
+          fullscreen={shortsFull}
         />
+        {shortsFull && (
+          <button type="button" className="shorts-fullscreen-exit" onClick={exitShortsFullscreen} title="Exit fullscreen" aria-label="Exit fullscreen">
+            <Minimize2 size={16} /> Exit fullscreen
+          </button>
+        )}
         {editor}
       </div>
     );

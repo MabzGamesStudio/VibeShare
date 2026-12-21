@@ -33,6 +33,11 @@ import { creatorQueries, runPool, type CreatorLookup, type CreatorQuery, type Cr
 import { BudgetUsed, type Adapter, type CrawlContext, type Discovered } from './types.js';
 import { sourceKeyOf, sourceOfHost } from '../sources.js';
 
+/** The general creator refresh throttle (search-triggered lookups of subscribed creators). */
+const DEFAULT_CREATOR_REFRESH_HOURS = 6;
+/** The subscriptions job's own throttle: visiting Subscriptions may look up a creator hourly. */
+const DEFAULT_SUBSCRIPTIONS_REFRESH_HOURS = 1;
+
 export interface CrawlerConfig {
   /** Discover content continuously in the background. */
   enabled: boolean;
@@ -74,6 +79,12 @@ export interface CrawlerConfig {
     maxCallsPerRun: number;
     /** How many seconds one run may work before it stops and queues the rest. */
     maxRunSeconds: number;
+    /**
+     * Hours before the subscriptions job may look up the same creator/platform again
+     * (default 1: at most once per hour). Separate from the general creator refresh so a
+     * saved `creatorRefreshHours` value cannot slow the Subscriptions tab down.
+     */
+    refreshHours: number;
   };
   /** Crawl private network addresses (only for tests and intranets). */
   allowPrivateAddresses: boolean;
@@ -156,8 +167,8 @@ export function crawlerDefaults(): CrawlerConfig {
     searchPlatforms: true,
     searchTimeoutMs: 3000,
     searchCacheMinutes: 30,
-    creatorRefreshHours: 6,
-    subscriptionsJob: { maxCreatorsPerRun: 24, maxCallsPerRun: 48, maxRunSeconds: 20 },
+    creatorRefreshHours: DEFAULT_CREATOR_REFRESH_HOURS,
+    subscriptionsJob: { maxCreatorsPerRun: 24, maxCallsPerRun: 48, maxRunSeconds: 20, refreshHours: DEFAULT_SUBSCRIPTIONS_REFRESH_HOURS },
     allowPrivateAddresses: false,
     apiDelayMs: 250,
     blockedSources: [],
@@ -737,7 +748,7 @@ export class Crawler {
   private async runCreatorRefresh(ids: string[], summary: CreatorRefreshSummary): Promise<CreatorRefreshSummary> {
     if (!this.config().enabled || !ids.length) return summary;
     await this.loadModules();
-    const ttl = Math.max(0, Number(this.config().creatorRefreshHours ?? 6)) * 3_600_000;
+    const ttl = Math.max(0, Number(this.config().creatorRefreshHours ?? DEFAULT_CREATOR_REFRESH_HOURS)) * 3_600_000;
     const now = Date.now();
     // Creators whose last refresh did not finish come first, so the whole subscriber
     // list gets covered across requests.
@@ -823,7 +834,7 @@ export class Crawler {
    * within one run's budgets (creators looked up, platform calls, wall clock) — while
    * the page answers with whatever has landed within `wait()`. The queue persists, so
    * a huge subscription list continues across requests instead of restarting; the
-   * creatorRefreshHours throttle skips recently checked creators, and the ones a run
+   * subscriptionsJob.refreshHours throttle skips recently checked creators, and the ones a run
    * could not finish come first in the next one. One run at a time: concurrent
    * requests merge into the queue the running job is working through.
    */
@@ -862,10 +873,17 @@ export class Crawler {
     };
   }
 
-  /** Whether any platform look is due for this creator (the creatorRefreshHours throttle). */
+  /** The subscriptions job's own refresh window, independent of the general creator refresh. */
+  private subscriptionsRefreshTtl(): number {
+    const configured = (this.config().subscriptionsJob as { refreshHours?: unknown } | undefined)?.refreshHours;
+    const hours = configured === undefined ? DEFAULT_SUBSCRIPTIONS_REFRESH_HOURS : Number(configured);
+    return Math.max(0, Number.isFinite(hours) ? hours : DEFAULT_SUBSCRIPTIONS_REFRESH_HOURS) * 3_600_000;
+  }
+
+  /** Whether any platform look is due for this creator (the subscriptions refresh window). */
   private creatorDue(id: string): boolean {
     const now = Date.now();
-    const ttl = Math.max(0, Number(this.config().creatorRefreshHours ?? 6)) * 3_600_000;
+    const ttl = this.subscriptionsRefreshTtl();
     return creatorQueries(id, this.resolveCreator?.(id), this.enabledAdapters(), (adapter) => this.adapterConfig(adapter.id)).some(
       (query) => (this.state.creatorChecks[`${id}|${query.adapter.id}`] ?? 0) + ttl <= now
     );
@@ -893,7 +911,7 @@ export class Crawler {
     if (!this.config().enabled || !limits.maxCreatorsPerRun || !limits.maxCallsPerRun || !limits.maxRunSeconds) return;
     await this.loadModules();
     const startedAt = Date.now();
-    const ttl = Math.max(0, Number(this.config().creatorRefreshHours ?? 6)) * 3_600_000;
+    const ttl = this.subscriptionsRefreshTtl();
     const failed = new Set<string>();
     let creators = 0;
     let calls = 0;

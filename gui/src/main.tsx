@@ -5,6 +5,7 @@ import { App } from './App';
 import { AppProvider } from './state';
 import { APP_BASE_PATH, canonicalAppFolder, legacyRoute } from './util';
 import './styles.css';
+import './mobileInputs.css';
 
 const root = createRoot(document.getElementById('root')!);
 

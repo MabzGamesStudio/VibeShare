@@ -1,0 +1,26 @@
+/* Phone-width text-entry controls must render at 16px or more. iOS Safari zooms the
+   page when a focused field's text is smaller than 16px; the base form styling
+   inherits the 15px body size (and .mono/.tiny textareas are smaller still), so every
+   text-like control is pinned here. The same 820px breakpoint is mirrored in
+   gui/src/mobileViewport.ts for the autofocus guard. */
+@media (max-width: 820px) {
+  input:not([type]),
+  input[type=''],
+  input[type='text'],
+  input[type='search'],
+  input[type='tel'],
+  input[type='url'],
+  input[type='email'],
+  input[type='password'],
+  input[type='number'],
+  input[type='date'],
+  input[type='month'],
+  input[type='week'],
+  input[type='time'],
+  input[type='datetime-local'],
+  select,
+  textarea,
+  [contenteditable]:not([contenteditable='false']) {
+    font-size: 16px !important;
+  }
+}

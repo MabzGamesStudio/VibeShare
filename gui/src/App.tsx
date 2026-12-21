@@ -64,7 +64,9 @@ function TopSearch() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    if (mobileOpen) inputRef.current?.focus();
+    // Opening the phone search is an explicit choice to type, but focusing its field
+    // must not scroll the page (or pull the top bar off-screen) while the keyboard opens.
+    if (mobileOpen) inputRef.current?.focus({ preventScroll: true });
   }, [mobileOpen]);
   // On a phone the search closes again when a tap lands outside it: the search goes
   // back to the icon button and the provider and algorithm credits reappear.

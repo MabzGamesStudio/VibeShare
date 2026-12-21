@@ -12,6 +12,7 @@ import { CARD_PAGE } from '../components/Feed';
 import { Avatar, CopyButton, Empty, Loading, Modal, Switch } from '../components/ui';
 import { SupportCreatorModal } from '../components/SupportCreator';
 import { useApp } from '../state';
+import { isMobileViewport } from '../mobileViewport';
 import { creatorPath, groupPath } from '../util';
 
 /** Only VibeShare key ids (vk1…) can receive credits; platform ids cannot. */
@@ -426,7 +427,7 @@ function SuggestContent({ creator, nodeId }: { creator: CreatorInfo; nodeId: str
         <div className="form-stack">
           <label className="field">
             Link (content id or URL)
-            <input type="text" value={id} onChange={(e) => setId(e.target.value)} placeholder="vs1… or yt:…" autoFocus />
+            <input type="text" value={id} onChange={(e) => setId(e.target.value)} placeholder="vs1… or yt:…" autoFocus={!isMobileViewport()} />
           </label>
           <div className="form-grid">
             <label className="field">

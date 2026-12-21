@@ -22,6 +22,14 @@ export function reusableSnapshot(saved: PagedSnapshot | undefined): PagedSnapsho
 }
 
 /**
+ * The snapshot a visit should restore. A fresh visit never reuses one, so the page asks
+ * the nodes again (the Subscriptions tab uses this to trigger/collect the refresh job).
+ */
+export function snapshotForVisit(saved: PagedSnapshot | undefined, fresh: boolean): PagedSnapshot | undefined {
+  return fresh ? undefined : reusableSnapshot(saved);
+}
+
+/**
  * Whether "Nothing here yet" describes a finished request rather than a load still under
  * way: before the first response (or after a refresh), the reader must not be told the
  * page is empty.

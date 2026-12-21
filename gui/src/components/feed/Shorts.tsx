@@ -167,7 +167,7 @@ function Short({
  * One short at a time, filling the screen. Swipe (or scroll, or use the arrow keys) up
  * and down; the short in view plays, the others stop. More load as you go.
  */
-export function ShortsLayout({ paged, page, ipfsGateway, empty }: { paged: Paged; page: PageConfig; ipfsGateway: string; empty: ReactNode }) {
+export function ShortsLayout({ paged, page, ipfsGateway, empty, fullscreen = false }: { paged: Paged; page: PageConfig; ipfsGateway: string; empty: ReactNode; fullscreen?: boolean }) {
   const { items, loading, done, loadMore } = paged;
   const container = useRef<HTMLDivElement | null>(null);
   const [height, setHeight] = useState<number | undefined>();
@@ -180,21 +180,26 @@ export function ShortsLayout({ paged, page, ipfsGateway, empty }: { paged: Paged
   activeRef.current = active;
 
   // Fill the window below the top bar — and stop at the page wrapper's bottom padding,
-  // so the cover plus that padding end exactly at the window bottom (the shorts page
-  // wears the same page padding as every other page, with no sliver left to scroll).
+  // so the cover plus that padding end exactly at the window bottom. On a phone the
+  // outer page is not allowed to scroll at all; only the inner .shorts list swipes.
+  // `fullscreen` matters because the page header and top bar are hidden then: the same
+  // fit, run again after entering or leaving, measures the new space exactly.
   useLayoutEffect(() => {
     const fit = () => {
       const element = container.current;
       if (!element) return;
       const top = element.getBoundingClientRect().top + window.scrollY;
       const bottom = Number.parseFloat(getComputedStyle(element.parentElement ?? element).paddingBottom) || 0;
-      setHeight(Math.max(360, window.innerHeight - top - bottom));
+      // A smaller floor on phones keeps even landscape windows from spilling a scrollbar;
+      // on a desktop window the old 360px floor is unchanged.
+      const floor = window.matchMedia('(max-width: 820px)').matches ? 160 : 360;
+      setHeight(Math.max(floor, Math.floor(window.innerHeight - top - bottom)));
     };
     window.scrollTo(0, 0);
     fit();
     window.addEventListener('resize', fit);
     return () => window.removeEventListener('resize', fit);
-  }, []);
+  }, [fullscreen]);
 
   // Back to the top when the list starts over (another page, other filters).
   useEffect(() => {
@@ -250,7 +255,7 @@ export function ShortsLayout({ paged, page, ipfsGateway, empty }: { paged: Paged
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-      if (target?.closest('input, textarea, select, [contenteditable="true"], .modal-backdrop')) return;
+      if (target?.closest('input, textarea, select, [contenteditable="true"], .modal-backdrop, .safe-view-overlay')) return;
       if (['ArrowDown', 'PageDown', 'j'].includes(event.key)) go(1);
       else if (['ArrowUp', 'PageUp', 'k'].includes(event.key)) go(-1);
       else if (event.key === 'm') setMuted((value) => !value);

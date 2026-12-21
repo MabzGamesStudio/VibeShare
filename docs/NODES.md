@@ -161,12 +161,20 @@ never set are reported as *unknown*.
   subscriptions feed also starts a bounded **subscriptions job** in the
   background: it works through the subscription list a few creators per tick,
   asking each creator's own platform for what is new (at most once per creator
-  every `crawler.creatorRefreshHours` — 6 by default), without blocking the
-  page. One run stays within `crawler.subscriptionsJob` — `maxCreatorsPerRun`
-  (24), `maxCallsPerRun` (48) and `maxRunSeconds` (20) by default; 0 turns the
-  job off — and respects each API's daily budget. The queue of creators still
-  to look at is persisted, so a huge subscription list continues where the last
-  run stopped (creators that failed come first) instead of restarting.
+  per platform every `crawler.subscriptionsJob.refreshHours` — 1 by default),
+  without blocking the page. This window is separate from the general
+  `crawler.creatorRefreshHours` (6 by default, used by search-triggered refreshes
+  of subscribed creators), so a saved config that still has the old 6 there does
+  not slow Subscriptions down; existing saved `subscriptionsJob` objects receive
+  the new 1-hour field from the defaults. Every visit to the Subscriptions tab
+  asks the feed afresh and queues all current subscriptions: entries already
+  queued are kept, new subscribers are appended once, and the page shows whatever
+  has arrived so far while the rest keeps running. One run stays within
+  `crawler.subscriptionsJob` — `maxCreatorsPerRun` (24), `maxCallsPerRun` (48)
+  and `maxRunSeconds` (20) by default; 0 turns the job off — and respects each
+  API's daily search budget. The queue of creators still to look at is persisted,
+  so a huge subscription list continues where the last run stopped (creators
+  that failed come first) instead of restarting.
 - **Platform APIs** — the *API keys* tab holds credentials from the operator's
   own developer accounts (Vimeo, Twitch, YouTube, Flickr, Unsplash, Pexels,
   GIPHY, Tenor, Imgur, DeviantArt, Europeana, Reddit, Tumblr, X, Instagram,

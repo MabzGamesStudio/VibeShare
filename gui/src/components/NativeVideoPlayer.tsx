@@ -76,6 +76,16 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
   panelRef.current = panel;
   secondsRef.current = seconds;
   const audible = !muted && volume > 0;
+  // iPhone/iPad: one row, every button square and scaling down with the viewport. The
+  // icon is sized in em against the button's font size so it shrinks with the button.
+  const ctl = 'min(36px, 7vw)';
+  const ctlBtn: CSSProperties = ios
+    ? { ...iconButton, width: ctl, height: ctl, minWidth: 0, padding: 0, gap: 0, justifyContent: 'center', flex: '0 0 auto', fontSize: ctl }
+    : iconButton;
+  const ctlIcon = ios ? '0.58em' : 16;
+  const ctlGap = ios ? `calc(${ctl} * 0.22)` : 8;
+  const ctlInnerGap = ios ? `calc(${ctl} * 0.16)` : 6;
+  const panelBottom = ios ? `calc(${ctl} + 8px)` : 34;
 
   /** The page's existing mediaRef and the player's own ref both point at this video. */
   const setVideo = useCallback(
@@ -446,30 +456,55 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
           onBlur={finishScrub}
         />
       </div>
-      <div className="row between" style={{ gap: 8, alignItems: 'center', flexWrap: ios ? 'wrap' : 'nowrap' }}>
-        <button type="button" style={iconButton} title={playing ? 'Pause' : 'Play'} aria-label={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>
-          {playing ? <Pause size={16} /> : <Play size={16} />}
+      <div className="row between" style={{ gap: ctlGap, alignItems: 'center', flexWrap: 'nowrap', width: ios ? '100%' : undefined }}>
+        <button type="button" style={ctlBtn} title={playing ? 'Pause' : 'Play'} aria-label={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>
+          {playing ? <Pause size={ctlIcon} /> : <Play size={ctlIcon} />}
         </button>
-        <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: ios ? 'wrap' : 'nowrap' }}>
-          <span style={{ color: '#fff', fontSize: 12, fontVariantNumeric: 'tabular-nums', opacity: 0.9, whiteSpace: 'nowrap' }}>
+        <div
+          className="row"
+          style={{
+            gap: ctlInnerGap,
+            alignItems: 'center',
+            flexWrap: 'nowrap',
+            flex: ios ? '1 1 auto' : undefined,
+            minWidth: ios ? 0 : undefined,
+          }}
+        >
+          <span
+            style={{
+              color: '#fff',
+              fontSize: ios ? `calc(${ctl} * 0.42)` : 12,
+              fontVariantNumeric: 'tabular-nums',
+              opacity: 0.9,
+              whiteSpace: 'nowrap',
+              flexShrink: ios ? 1 : undefined,
+              minWidth: ios ? 0 : undefined,
+              overflow: ios ? 'hidden' : undefined,
+              textOverflow: ios ? 'ellipsis' : undefined,
+            }}
+          >
             {formatPlayerTime(seconds)} / {formatPlayerTime(duration)}
           </span>
           <div style={{ position: 'relative' }} onMouseEnter={holdPanel} onMouseLeave={releasePanel}>
             <button
               type="button"
-              style={iconButton}
+              style={ctlBtn}
               title="Playback speed"
               aria-label="Playback speed"
               onClick={() => togglePanel('speed')}
             >
-              <Gauge size={16} />
-              <span style={{ fontSize: 11, width: 38, textAlign: 'center', display: 'inline-block', fontVariantNumeric: 'tabular-nums' }}>{rate}×</span>
+              <Gauge size={ctlIcon} />
+              {!ios && (
+                <span style={{ fontSize: 11, width: 38, textAlign: 'center', display: 'inline-block', fontVariantNumeric: 'tabular-nums' }}>
+                  {rate}×
+                </span>
+              )}
             </button>
             {panel === 'speed' && (
               <div
                 style={{
                   position: 'absolute',
-                  bottom: 34,
+                  bottom: panelBottom,
                   right: 0,
                   background: 'rgba(18,18,18,0.95)',
                   borderRadius: 8,
@@ -497,18 +532,18 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
           <div style={{ position: 'relative' }} onMouseEnter={holdPanel} onMouseLeave={releasePanel}>
             <button
               type="button"
-              style={iconButton}
+              style={ctlBtn}
               title={audible ? 'Mute' : 'Unmute'}
               aria-label={audible ? 'Mute' : 'Unmute'}
               onClick={toggleMute}
             >
-              {audible ? <Volume2 size={16} /> : <VolumeX size={16} />}
+              {audible ? <Volume2 size={ctlIcon} /> : <VolumeX size={ctlIcon} />}
             </button>
             {panel === 'sound' && (
               <div
                 style={{
                   position: 'absolute',
-                  bottom: 34,
+                  bottom: panelBottom,
                   left: '50%',
                   transform: 'translateX(-50%)',
                   background: 'rgba(18,18,18,0.95)',
@@ -543,22 +578,22 @@ export function NativeVideoPlayer({ src, download, name, mime, autoplay = false,
           </div>
           <button
             type="button"
-            style={{ ...iconButton, opacity: download ? 1 : 0.5 }}
+            style={{ ...ctlBtn, opacity: download ? 1 : 0.5 }}
             title="Download"
             aria-label="Download"
             disabled={!download}
             onClick={downloadVideo}
           >
-            <Download size={16} />
+            <Download size={ctlIcon} />
           </button>
           <button
             type="button"
-            style={iconButton}
+            style={ctlBtn}
             title={full ? 'Leave full screen' : 'Full screen'}
             aria-label={full ? 'Leave full screen' : 'Full screen'}
             onClick={toggleFullscreen}
           >
-            {full ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+            {full ? <Minimize2 size={ctlIcon} /> : <Maximize2 size={ctlIcon} />}
           </button>
         </div>
       </div>

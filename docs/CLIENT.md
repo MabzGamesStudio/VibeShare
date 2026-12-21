@@ -24,14 +24,22 @@ The left panel lists your pages. Three come preset — **Videos**, **Shorts** an
 your subscriptions; formats, topics, creator kinds, a lower age rating), its
 layout and what it shows with each item, in your order. *Customize* on any page
 (or *Settings → Pages*) edits it with a live preview; pages can be reordered,
-hidden from the panel, duplicated, reset or deleted.
+hidden from the panel, duplicated, reset or deleted. Pages that use a safe
+viewing area (Shorts and the Images layout) open it from the Display tab in a
+full-screen editor that starts at the whole screen: the box is divided into
+Top/Right/Bottom/Left regions — pick one, then drag, scroll or use the arrow keys
+to move that edge — with Done, Cancel and Reset. The header can also be kept
+sticky or allowed to scroll away.
 
 - **Videos**: a grid of large thumbnails with title, creator and platform
   (VibeShare for content published here) — swap the platform for the like count,
   add views or duration, drop the thumbnail…
 - **Shorts**: one vertical video at a time, filling the screen. Swipe (or scroll,
   or use ↑/↓) to the next or previous one; the short in view plays and the others
-  stop. Tap to pause, one tap for sound, like, share or open the details.
+  stop. Tap to pause, one tap for sound, like, share or open the details. On a
+  phone the page itself does not scroll — only the shorts list does — and a
+  **Fullscreen** button beside *Customize* hides the top bar and page header so
+  only the content fills the screen; **Exit fullscreen** returns (or press Escape).
 - **Images**: an endless one-column feed of images (videos in it play as they
   scroll into view).
 - Layouts: grid, list, vertical swipe, one-column feed, masonry wall. Thumbnails
@@ -233,6 +241,10 @@ a simulator build, and — with App Store Connect secrets — signed TestFlight
 builds. Details: [mobile/README.md](../mobile/README.md). For chunked VVSH
 streaming options on iOS (WebM/ManagedMediaSource, native AVPlayer, loopback
 bridge), see [IOS_VVSH.md](IOS_VVSH.md).
+
+On a phone every text-entry control is rendered at 16px and automatic focusing
+is skipped, so iOS Safari does not zoom/scroll the page into a field and leave it
+cut off after the keyboard closes.
 
 Known limits: live streaming is not implemented (streaming is on-demand,
 chunked, seekable); the web client cannot run the storage service (it only runs

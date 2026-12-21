@@ -18,6 +18,7 @@ import { Chips, CopyButton, Loading, Modal, Spinner, toggle } from '../component
 import { ThumbPicker } from '../components/PublishFields';
 import { useThumbnailSrc } from '../media';
 import { formatDuration, splitList, timeAgo } from '../util';
+import { isMobileViewport } from '../mobileViewport';
 import { Groups, Topics } from './GroupsTopics';
 import { ListControls, Pager, Sentinel, useConsoleList, type Paging } from './paging';
 import { admin, message } from './api';
@@ -2076,7 +2077,7 @@ function CensoredWordsCard() {
                     <input
                       type="text"
                       value={edit.to}
-                      autoFocus
+                      autoFocus={!isMobileViewport()}
                       onChange={(e) => setEdit({ from: entry, to: e.target.value })}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') rename(entry, edit.to);

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FeedItem, FeedResponse } from '../../../../src/shared/clientapi';
 import { errorMessage } from '../../api';
-import { reusableSnapshot, type PagedSnapshot } from './feedLoad';
+import { snapshotForVisit, type PagedSnapshot } from './feedLoad';
 
 export interface Paged {
   items: FeedItem[];
@@ -18,12 +18,22 @@ export interface Paged {
   reload: () => void;
 }
 
+export interface PagedOptions {
+  /**
+   * Keep this listing in the session snapshot cache (default true), so coming back shows
+   * it at once. Pass false for a page that must ask the nodes again on every visit
+   * (Subscriptions: the request also triggers and collects the creator refresh job).
+   */
+  cache?: boolean;
+}
+
 /**
  * Items of a page, fetched a page at a time. `key` identifies what is being listed:
  * when it changes, everything starts over. Every page after the first waits `pauseMs`
  * first: friction, so racing through a list does not spend credits on unseen content.
  */
-export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: string, pauseMs = 0): Paged {
+export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: string, pauseMs = 0, options: PagedOptions = {}): Paged {
+  const cache = options.cache !== false;
   const [items, setItems] = useState<FeedItem[]>([]);
   const itemsRef = useRef<FeedItem[]>([]);
   const [errors, setErrors] = useState<FeedResponse['errors']>([]);
@@ -46,9 +56,11 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
   pause.current = pauseMs;
   const keyRef = useRef(key);
   keyRef.current = key;
+  const cacheRef = useRef(cache);
+  cacheRef.current = cache;
 
   const save = useCallback((at: string) => {
-    if (at !== keyRef.current) return;
+    if (!cacheRef.current || at !== keyRef.current) return;
     snapshots.set(at, {
       items: itemsRef.current,
       cursor: cursor.current,
@@ -115,7 +127,7 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
     // at once (and the scroll position with them) instead of refetching from the start.
     // An empty response is not kept: it may have been a moment when the nodes had nothing
     // ready, so the next visit (or refresh) asks again rather than repeating the message.
-    const saved = reusableSnapshot(snapshots.get(key));
+    const saved = snapshotForVisit(snapshots.get(key), !cache);
     if (!saved) snapshots.delete(key);
     itemsRef.current = saved ? [...saved.items] : [];
     setItems(itemsRef.current);
@@ -132,7 +144,7 @@ export function usePaged(load: (cursor?: string) => Promise<FeedResponse>, key: 
     }
     setLoadedKey(null);
     void fetchPage(true);
-  }, [key, fetchPage]);
+  }, [key, fetchPage, cache]);
 
   const loadMore = useCallback(() => {
     if (finished.current || busy.current) return;

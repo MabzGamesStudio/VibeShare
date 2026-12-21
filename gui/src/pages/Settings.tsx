@@ -24,6 +24,7 @@ import { CodeBox, Modal, Switch } from '../components/ui';
 import { FoldableId } from '../components/FoldableId';
 import { HOSTING_PLATFORMS } from '../earn/hosting';
 import { useApp } from '../state';
+import { isMobileViewport } from '../mobileViewport';
 import { chooseConsent, choosePlatform, loadConsent, platformChoices } from '../consent';
 import { clearLogs, logLines, setDebugLogs, subscribeLogs } from '../log';
 import { HistorySection } from './History';
@@ -687,7 +688,7 @@ function ProfilesCard() {
           <div className="form-stack">
             <label className="field">
               Name
-              <input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="Work, Family, Anonymous…" autoFocus />
+              <input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="Work, Family, Anonymous…" autoFocus={!isMobileViewport()} />
             </label>
             <Switch
               checked={hidden}
@@ -747,7 +748,7 @@ function ProfilesCard() {
             </p>
             <label className="field">
               Username
-              <input type="text" value={unlockUser} onChange={(e) => setUnlockUser(e.target.value)} autoFocus />
+              <input type="text" value={unlockUser} onChange={(e) => setUnlockUser(e.target.value)} autoFocus={!isMobileViewport()} />
             </label>
             <label className="field">
               Password
@@ -778,7 +779,7 @@ function ProfilesCard() {
           <div className="form-stack">
             <label className="field">
               Username
-              <input type="text" value={unlockUser} onChange={(e) => setUnlockUser(e.target.value)} autoFocus />
+              <input type="text" value={unlockUser} onChange={(e) => setUnlockUser(e.target.value)} autoFocus={!isMobileViewport()} />
             </label>
             <label className="field">
               Password
@@ -852,7 +853,7 @@ function ProfilesCard() {
             <div className="form-grid">
               <label className="field">
                 Username
-                <input type="text" value={deleteUser} onChange={(e) => setDeleteUser(e.target.value)} autoComplete="off" autoFocus />
+                <input type="text" value={deleteUser} onChange={(e) => setDeleteUser(e.target.value)} autoComplete="off" autoFocus={!isMobileViewport()} />
               </label>
               <label className="field">
                 Password

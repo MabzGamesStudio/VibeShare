@@ -17,13 +17,14 @@ interface Snapshot {
 interface FeedLoad {
   mixToken(seed: string, refresh: number): string;
   reusableSnapshot(saved: Snapshot | undefined): Snapshot | undefined;
+  snapshotForVisit(saved: Snapshot | undefined, fresh: boolean): Snapshot | undefined;
   emptyStateVisible(load: { loaded: boolean; loading: boolean; items: number; failure: string | null }): boolean;
 }
 
 // gui/src is client code (it imports React elsewhere), so the Node test program does not
 // typecheck it through a static import; load the pure helper the way the routing test
 // loads gui/src/util.ts.
-const { emptyStateVisible, mixToken, reusableSnapshot } = (await import(
+const { emptyStateVisible, mixToken, reusableSnapshot, snapshotForVisit } = (await import(
   pathToFileURL(resolve(import.meta.dirname, '../../gui/src/components/feed/feedLoad.ts')).href
 )) as FeedLoad;
 
@@ -55,6 +56,13 @@ describe('feed mixes', () => {
     // until a full reload. An empty list must be a cache miss, so the next visit asks again.
     assert.equal(reusableSnapshot(snapshot([])), undefined);
     assert.equal(reusableSnapshot(undefined), undefined);
+  });
+
+  it('does not restore a kept snapshot for a fresh visit', () => {
+    const kept = snapshot(['a', 'b']);
+    assert.equal(snapshotForVisit(kept, true), undefined, 'a fresh page asks the nodes again instead of reusing the session copy');
+    assert.equal(snapshotForVisit(kept, false), kept, 'normal pages keep their session copy');
+    assert.equal(snapshotForVisit(snapshot([]), false), undefined, 'an empty answer is never restored either way');
   });
 
   it('shows the empty state only after the first request for the current mix has settled', () => {

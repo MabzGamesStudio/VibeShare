@@ -17,10 +17,24 @@ export const CARD_PAGE: PageConfig = {
   fields: ['title', 'creator', 'published'],
 };
 
-/** A grid of content from algorithm nodes that loads more as you scroll, with per-node errors. */
-export function Feed({ load, deps, empty }: { load: (cursor?: string) => Promise<FeedResponse>; deps: unknown[]; empty?: ReactNode }) {
+/**
+ * A grid of content from algorithm nodes that loads more as you scroll, with per-node
+ * errors. `fresh` asks the nodes again on every mount instead of showing this session's
+ * kept copy (the Subscriptions tab uses it so each visit triggers and sees the refresh).
+ */
+export function Feed({
+  load,
+  deps,
+  empty,
+  fresh = false,
+}: {
+  load: (cursor?: string) => Promise<FeedResponse>;
+  deps: unknown[];
+  empty?: ReactNode;
+  fresh?: boolean;
+}) {
   const { state } = useApp();
-  const paged = usePaged(load, JSON.stringify(deps), state?.settings.loadPauseMs ?? 1500);
+  const paged = usePaged(load, JSON.stringify(deps), state?.settings.loadPauseMs ?? 1500, { cache: !fresh });
   const sentinel = useSentinel(paged.loadMore, !paged.done, paged.items.length);
   return (
     <>

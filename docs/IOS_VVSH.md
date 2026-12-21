@@ -266,6 +266,12 @@ A second pass fixed the issues that remained on long videos and while browsing:
   a timeupdate can no longer start a second parallel chunk walk that queues behind the
   first. While an ordered window is still fetching, the stall timer no longer switches to
   the whole-file fallback.
+- **Chunk order after skipping ahead.** An explicit seek invalidates the active window and
+  queued windows (`invalidate()`); the window loop recomputes the next missing chunk from
+  the current playhead before every request, so it never requests a chunk behind the
+  playhead. The seek target is fetched directly (joining an in-flight old fetch if needed)
+  and an old walk that returns after the seek drops its bytes instead of appending them.
+  A stale window's error cannot replace the new seek's state.
 - **Controls hid while scrolling.** The VibeShare panel now stays up on iPhone/iPad, and
   on desktop any page scroll/wheel/touch/pointer/click resets the 2.6 s hide timer; it
   also stays visible while paused, scrubbing, pressing a control, or with a menu open.
@@ -273,8 +279,12 @@ A second pass fixed the issues that remained on long videos and while browsing:
   same plain black player box (instead of a light shimmer) and the `<video>` surface itself
   is black from the first render; the Watch page also no longer resolves an unnecessary
   whole-stream blob for VVSH content in page mode.
-- Ordinary native video files on Watch use the same VibeShare controls (native
-  `controls` + the VibeShare panel below on iPhone/iPad).
+- **Controls fit one line.** On iPhone/iPad each VibeShare row button is a square using
+  `min(36px, 7vw)`, so the whole row fits without wrapping and every button and icon scales
+  down together as the screen narrows. Speed is icon-only there (its rate stays in the
+  slider panel); VVSH's encoding `<select>` becomes a square Layers button opening a
+  quality panel. The same layout applies to ordinary native video files on Watch, which
+  use the same controls (native `controls` + the VibeShare panel below on iPhone/iPad).
 
 ### A2. In-app localhost origin to get a service worker
 

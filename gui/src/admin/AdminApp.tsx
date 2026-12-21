@@ -6,6 +6,7 @@ import { FoldableId } from '../components/FoldableId';
 import { CryptoSafetyNotice } from '../components/CryptoSafetyNotice';
 import { postToast, ToastArea } from './toasts';
 import { formatBytes, timeAgo } from '../util';
+import { isMobileViewport } from '../mobileViewport';
 import { admin, loadToken, message, setToken } from './api';
 import { PageSize, Pager, useConsoleList } from './paging';
 import { AlgorithmTabs } from './AlgorithmTabs';
@@ -71,7 +72,7 @@ function Login({ onLogin }: { onLogin: () => void }) {
         <p className="small muted">
           The admin token is in the node's data directory (<code>admin-token</code>) and is printed when the node starts.
         </p>
-        <input type="password" value={token} onChange={(e) => setValue(e.target.value)} placeholder="Admin token" autoFocus />
+        <input type="password" value={token} onChange={(e) => setValue(e.target.value)} placeholder="Admin token" autoFocus={!isMobileViewport()} />
         {error && <div className="banner danger small">{error}</div>}
         <button className="primary" type="submit" disabled={!token.trim()}>
           Sign in

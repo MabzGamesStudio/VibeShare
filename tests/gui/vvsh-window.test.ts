@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { createVvshWindowScheduler, requestVvshWindowOnWaiting } from '../../gui/src/components/vvshWindow.js';
 import { chunkAt, type VvshMeta } from '../../src/shared/vvsh.js';
@@ -98,5 +99,58 @@ describe('VVSH MediaSource prefetch windows', () => {
     await flush();
     assert.deepEqual([...requested], [0, 1, 2], 'waiting itself schedules the missing boundary chunk');
     assert.deepEqual(errors, []);
+  });
+});
+
+describe('invalidation when the viewer seeks', () => {
+  it('drops the queued old window and lets a new one start while the old chunk walk is still finishing', async () => {
+    const oldFetch = deferred();
+    const newFetch = deferred();
+    const calls: { at: number; currentAtStart: boolean; currentAtEnd?: boolean }[] = [];
+    const schedule = createVvshWindowScheduler(async (at, _id, context) => {
+      const call: { at: number; currentAtStart: boolean; currentAtEnd?: boolean } = { at, currentAtStart: context.isCurrent() };
+      calls.push(call);
+      if (at === 0) {
+        await oldFetch.promise;
+        call.currentAtEnd = context.isCurrent();
+      } else if (at === 8) {
+        await newFetch.promise;
+        call.currentAtEnd = context.isCurrent();
+      }
+    });
+
+    const initial = schedule(0, 'r');
+    const staleQueued = schedule(2, 'r');
+    schedule.invalidate();
+    assert.equal(schedule.pending(), false, 'an invalidated window no longer counts as an active network wait');
+    const afterSeek = schedule(8, 'r');
+    assert.deepEqual(calls.map((call) => call.at), [0, 8], 'the seek window starts at once; queued 2 is dropped and never runs');
+    assert.equal(calls[0].currentAtStart, true);
+    assert.equal(calls[1].currentAtStart, true);
+    assert.equal(schedule.pending(), true);
+
+    oldFetch.resolve();
+    await initial;
+    await staleQueued;
+    assert.equal(calls[0].currentAtEnd, false, 'the old drain is told it is no longer current');
+    assert.equal(calls[1].at, 8);
+    assert.equal(calls.some((call) => call.at === 2), false);
+
+    newFetch.resolve();
+    await afterSeek;
+    assert.equal(calls[1].currentAtEnd, true);
+    assert.equal(schedule.pending(), false);
+  });
+});
+
+describe('player seek invalidation wiring', () => {
+  it('invalidates the old window on a seek and requests each next chunk from the live playhead', () => {
+    const player = readFileSync(new URL('../../gui/src/components/VvshPlayer.tsx', import.meta.url), 'utf8');
+    assert.match(player, /windowScheduler\.current\?\.invalidate\(\)/, 'playFrom invalidates the active window');
+    assert.match(player, /const seek = \+\+seekEpoch\.current;/, 'each seek gets its own epoch');
+    assert.match(player, /mseWant\(chunkAt\(meta, at\), active\.current, still, true\)/, 'the seek target is a priority fetch that can join an old in-flight fetch');
+    assert.match(player, /mseWindowRun\(st, at, id, context\.isCurrent\)/, 'window runs receive their generation validity');
+    assert.match(player, /const playhead = v && Number\.isFinite\(v\.currentTime\) \? v\.currentTime : at;/, 'the window recomputes from the live playhead');
+    assert.match(player, /await mseWant\(next, id, isCurrent\);/, 'each chosen chunk is checked against the current generation');
   });
 });

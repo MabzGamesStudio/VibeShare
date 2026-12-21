@@ -1,5 +1,5 @@
 import { Users } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import type { FeedResponse } from '../../../src/shared/clientapi';
 import { api } from '../api';
 import { Feed } from '../components/Feed';
@@ -10,6 +10,7 @@ import { viewPath } from '../util';
 
 export function SubscriptionsPage() {
   const { state } = useApp();
+  const visit = useLocation().key;
   if (!state) return null;
   const subscriptions = state.subscriptions;
 
@@ -31,7 +32,8 @@ export function SubscriptionsPage() {
         </Empty>
       ) : (
         <Feed
-          deps={[subscriptions.map((s) => s.id).join()]}
+          fresh
+          deps={[subscriptions.map((s) => s.id).join(), visit]}
           load={(cursor) => api<FeedResponse>('/api/subscriptions/feed', { body: { cursor } })}
         />
       )}

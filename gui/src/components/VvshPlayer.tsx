@@ -5,7 +5,7 @@
 // decoded stream is the exact uploaded video, so the controls behave like a normal
 // player while the bytes still arrive chunk by chunk.
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { Download, FileDown, Gauge, Maximize2, Minimize2, Pause, Play, Volume2, VolumeX } from 'lucide-react';
+import { Download, FileDown, Gauge, Layers, Maximize2, Minimize2, Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import { chunkAt, pathToChunk, previewAt, serializeVvshFile, type VvshFile } from '../../../src/shared/vvsh.js';
 import { readClusterTimecode, webmClusters, webmStandaloneInit } from '../../../src/shared/webm';
 import { assembleVvshWebm, decodeVvshChunk, decodeVvshFrames, exportVvshStream, playableVvshWebmChunk } from '../../../src/shared/vvsh-encode.js';
@@ -59,11 +59,17 @@ const walked = new Map<string, { index: number; path: string[]; base: number }>(
 // twice for the same chunk helps nobody.
 const inflight = new Map<string, Promise<Uint8Array>>();
 
-async function fetchChunk(nodeId: string, file: VvshFile, index: number, rendition: string): Promise<Uint8Array> {
+async function fetchChunk(
+  nodeId: string,
+  file: VvshFile,
+  index: number,
+  rendition: string,
+  stillCurrent?: () => boolean
+): Promise<Uint8Array> {
   const key = `${nodeId}:${file.root}:${index}:${rendition}`;
   const running = inflight.get(key);
   if (running) return running;
-  const task = fetchChunkOnce(nodeId, file, index, rendition);
+  const task = fetchChunkOnce(nodeId, file, index, rendition, stillCurrent);
   inflight.set(key, task);
   void task
     .catch(() => undefined)
@@ -71,7 +77,7 @@ async function fetchChunk(nodeId: string, file: VvshFile, index: number, renditi
   return task;
 }
 
-async function fetchChunkOnce(nodeId: string, file: VvshFile, index: number, rendition: string): Promise<Uint8Array> {
+async function fetchChunkOnce(nodeId: string, file: VvshFile, index: number, rendition: string, stillCurrent?: () => boolean): Promise<Uint8Array> {
   const started = performance.now();
   // A branch already verified for a nearby chunk shortens the walk: the answer's path
   // says which branch sits above which chunks (its first hash is at `pathDepth`).
@@ -89,14 +95,22 @@ async function fetchChunkOnce(nodeId: string, file: VvshFile, index: number, ren
   const answer = await api<{ data: string; path: string[]; pathDepth: number }>('/api/vvsh/chunk', {
     body: { nodeId, root: file.root, chunkCount: file.meta.chunkCount, index, rendition, ...(from ? { from } : {}) },
   });
-  walked.set(file.root, { index, path: answer.path, base: answer.pathDepth ?? 0 });
+  // A request that finished after its window was invalidated is not part of the new
+  // playhead's sequence: do not advance the shared walk hint or print it as if it were
+  // requested now. (Its bytes are still returned if a still-current target joined it.)
+  const live = !stillCurrent || stillCurrent();
+  if (live) {
+    walked.set(file.root, { index, path: answer.path, base: answer.pathDepth ?? 0 });
+  }
   const raw = fromBase64url(answer.data);
-  debugLog(
-    'chunk',
-    `chunk ${index} (${rendition})${from ? ` from branch ${from.hash.slice(0, 10)}… depth ${from.depth}` : ' from root'} → ${raw.length} bytes · ${
-      answer.path.length
-    } steps · ${Math.round(performance.now() - started)}ms`
-  );
+  if (live) {
+    debugLog(
+      'chunk',
+      `chunk ${index} (${rendition})${from ? ` from branch ${from.hash.slice(0, 10)}… depth ${from.depth}` : ' from root'} → ${raw.length} bytes · ${
+        answer.path.length
+      } steps · ${Math.round(performance.now() - started)}ms`
+    );
+  }
   if (file.meta.codec === 'vvsh-webm/1') return playableVvshWebmChunk(raw, index, file.meta.chunkSeconds);
   const blocks = decodeVvshFrames(decodeVvshChunk(raw));
   const out = new Uint8Array(blocks.reduce((total, block) => total + block.length, 0));
@@ -169,8 +183,10 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   // aborted them as an opaque 500. The scheduler coalesces to the newest playhead and
   // never runs a second window until the active one has appended its chunks in order.
   const windowScheduler = useRef<VvshWindowRequest | null>(null);
+  /** Bumped by every explicit seek; stale target fetches do not append or report. */
+  const seekEpoch = useRef(0);
   const playingRef = useRef(false);
-  const panelRef = useRef<'speed' | 'sound' | 'download' | null>(null);
+  const panelRef = useRef<'speed' | 'sound' | 'download' | 'quality' | null>(null);
   const overControlsRef = useRef(false);
   const pressingRef = useRef(false);
   /** The only path to video.play(): the viewer must want playback and not be scrubbing. */
@@ -261,14 +277,33 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     msePump();
   };
 
-  /** One chunk a moment needs: fetched (verified against the tree) and appended alone. */
-  const mseWant = async (index: number, id: string) => {
+  /**
+   * One chunk a moment needs: fetched (verified against the tree) and appended alone.
+   * `stillCurrent` is false after a newer seek (or invalidation): the bytes are dropped
+   * rather than appended behind the new playhead. `priority` is the chunk being sought:
+   * it may join a window fetch that is already in flight for the same chunk, even though
+   * `requested` already holds the index.
+   */
+  const mseWant = async (index: number, id: string, stillCurrent?: () => boolean, priority = false) => {
     const st = mse.current;
-    if (!alive.current || !st || st.requested.has(index)) return;
+    if (!alive.current || !st) return;
+    const live = () => alive.current && mse.current === st && (!stillCurrent || stillCurrent());
+    if (!priority) {
+      if (st.requested.has(index)) return;
+    } else if (st.appended.has(index) || st.queue.some((entry) => entry.index === index)) {
+      // Already buffered/queued: the seek target is where it needs to be.
+      return;
+    }
     st.requested.add(index); // before the fetch: nobody fetches the same chunk twice
     try {
-      const block = await fetchChunk(nodeId, file, index, id);
-      if (mse.current !== st) return;
+      const block = await fetchChunk(nodeId, file, index, id, stillCurrent);
+      if (!live()) {
+        // A seek moved the playhead while this window was fetching: never append a chunk
+        // behind it. Keep requested if a priority fetch of the same index appended it.
+        if (!st.appended.has(index) && !st.queue.some((entry) => entry.index === index)) st.requested.delete(index);
+        debugLog('chunk', `chunk ${index} dropped — the playhead moved before it arrived`);
+        return;
+      }
       // The debug log names every segment that reaches the browser: which chunk, how
       // many bytes, and where it sits on the timeline — that is where a stop shows up.
       let at = '?';
@@ -278,32 +313,52 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       } catch {
         // not a WebM segment (a frames-mode stream plays elsewhere)
       }
+      st.requested.add(index);
       mseAppend(block, `chunk ${index} · ${block.length} bytes · first cluster t=${at}`, index);
     } catch (error) {
-      // A failed request is not an appended chunk: the next window may retry it.
-      st.requested.delete(index);
+      // A failed request is not an appended chunk: the next window may retry it. Do not
+      // erase an index that another still-current fetch already appended/queued.
+      if (!st.appended.has(index) && !st.queue.some((entry) => entry.index === index)) st.requested.delete(index);
       throw error;
     }
   };
 
-  /** One ordered window drain for one MediaSource: the scheduler never overlaps two. */
-  const mseWindowRun = async (st: NonNullable<typeof mse.current>, at: number, id: string) => {
-    if (!alive.current || mse.current !== st) return;
+  /** One ordered window drain for one MediaSource: the scheduler never overlaps two,
+      and each chunk is chosen from the playhead's CURRENT position so a seek never lets
+      an old window keep fetching chunks behind it. */
+  const mseWindowRun = async (st: NonNullable<typeof mse.current>, at: number, id: string, isCurrent: () => boolean) => {
+    const live = () => alive.current && mse.current === st && isCurrent();
+    if (!live()) return;
     // A managed source tells us when it wants data (startstreaming) and when it has
     // enough (endstreaming); fetching during the quiet stretch would defeat that.
     if (mmsOnly && (!st.ready || !mmsStreaming.current)) return;
     const ahead = Math.max(meta.chunkSeconds, prefetchSeconds);
-    const from = chunkAt(meta, at);
-    const to = Math.min(meta.chunkCount - 1, chunkAt(meta, at + ahead));
-    const missing: number[] = [];
-    for (let index = from; index <= to; index++) if (!st.requested.has(index)) missing.push(index);
-    debugLog('fetch', `window chunks ${from}–${to} for ${id} (${missing.length} missing)`);
-    // Fetch and append in timeline order. Parallel responses used to reach SourceBuffer
-    // in completion order, which could put later WebM chunks ahead of their dependencies.
-    for (const index of missing) {
-      if (!alive.current || mse.current !== st) return; // the page was left: stop fetching
-      if (mmsOnly && !mmsStreaming.current) return; // the browser has enough for now
-      await mseWant(index, id);
+    let loggedRange = '';
+    // Recompute every iteration rather than freezing an old `missing` list: playback
+    // advances and seeks move the "behind us" boundary. A chunk is only ever requested
+    // when its index is at or ahead of the current playhead; already-requested ones are
+    // skipped, so ahead chunks fill in timeline order.
+    while (live()) {
+      if (mmsOnly && !mmsStreaming.current) return;
+      const v = video.current;
+      const playhead = v && Number.isFinite(v.currentTime) ? v.currentTime : at;
+      const from = chunkAt(meta, playhead);
+      const to = Math.min(meta.chunkCount - 1, chunkAt(meta, playhead + ahead));
+      let next: number | undefined;
+      for (let index = from; index <= to; index++) {
+        if (!st.requested.has(index)) {
+          next = index;
+          break;
+        }
+      }
+      const range = `${from}–${to}`;
+      if (range !== loggedRange) {
+        debugLog('fetch', `window chunks ${range} for ${id} (next ${next ?? 'none'})`);
+        loggedRange = range;
+      }
+      if (next === undefined) return;
+      await mseWant(next, id, isCurrent);
+      if (!live()) return;
     }
   };
 
@@ -345,7 +400,16 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     // scheduler's in-flight drain sees mse.current !== its source and exits; its pending
     // requests are irrelevant now. On a seek within this source, the newest request
     // replaces older pending ones.
-    windowScheduler.current = createVvshWindowScheduler((at, id) => mseWindowRun(st, at, id));
+    windowScheduler.current = createVvshWindowScheduler(async (at, id, context) => {
+      try {
+        await mseWindowRun(st, at, id, context.isCurrent);
+      } catch (error) {
+        // A seek invalidated this window: its failure (or its bytes) belong to the old
+        // playhead and must not flash an error or report over the newer seek.
+        if (context.isCurrent() && alive.current && mse.current === st) throw error;
+        debugLog('fetch', `ignored stale window failure: ${errorMessage(error)}`);
+      }
+    });
     mmsStreaming.current = false;
     // The events must be in place before the source is given to the element, or the
     // first startstreaming could be missed. On a managed source there is no fallback
@@ -484,7 +548,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   const [downloadPct, setDownloadPct] = useState<number | null>(null);
   // One open panel at a time (speed / sound / download): it fades away a second after the
   // pointer leaves it and closes when anything outside is clicked.
-  const [panel, setPanel] = useState<'speed' | 'sound' | 'download' | null>(null);
+  const [panel, setPanel] = useState<'speed' | 'sound' | 'download' | 'quality' | null>(null);
   panelRef.current = panel;
   const panelTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const controlsBox = useRef<HTMLDivElement | null>(null);
@@ -552,7 +616,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
   // are captured and sized by the publisher — that is recorded in the file.
   const scrubWidth = Math.min(640, Math.max(80, Number(state?.settings?.vvshScrubWidth ?? 220)));
 
-  const keepPanel = useCallback((name: 'speed' | 'sound' | 'download') => {
+  const keepPanel = useCallback((name: 'speed' | 'sound' | 'download' | 'quality') => {
     if (panelTimer.current) clearTimeout(panelTimer.current);
     setPanel(name);
   }, []);
@@ -752,6 +816,9 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
       // viewer has already started playing must not seek back to the beginning. Explicit
       // seeks (and a quality change) carry their position until it is applied.
       pendingSeek.current = initial ? null : at;
+      // An old stall timer must not switch to the whole-file fallback while the new
+      // seek target is still being fetched.
+      window.clearTimeout(stallTimer.current);
       if (native.current) {
         debugLog('seek', `seek to ${at.toFixed(1)}s — range streaming: only the bytes this seek needs are fetched`);
         const v = video.current;
@@ -773,6 +840,12 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         // Sparse playback: the chunk that moment needs goes first, and only the window
         // ahead follows — nothing between the old position and the new one is fetched.
         setError(null);
+        // Every explicit seek starts a new epoch: any window drain still walking the old
+        // playhead sees isCurrent()/still() false and cannot request or append chunks
+        // behind the new position.
+        const seek = ++seekEpoch.current;
+        const still = () => alive.current && seekEpoch.current === seek;
+        windowScheduler.current?.invalidate();
         const want = meta.bitrates.find((entry) => entry.id === active.current) ?? meta.bitrates[0];
         const st = mse.current;
         const playNow = () => {
@@ -816,8 +889,11 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
         // The reopen branch above covers a missing source; this keeps the resume on a known one.
         if (!st) return;
         try {
-          await mseWant(chunkAt(meta, at), active.current);
-          if (mse.current !== st) return;
+          // The seek target is a priority fetch: if an invalidated old window is already
+          // fetching this same chunk, join it instead of treating the index as "requested"
+          // and leaving the new playhead waiting. A stale old waiter drops its append.
+          await mseWant(chunkAt(meta, at), active.current, still, true);
+          if (!still() || mse.current !== st) return;
           if (mmsOnly) {
             // An explicit seek is fresh demand: after endstreaming, fetch the target and
             // the window ahead without waiting for a startstreaming/waiting event. A later
@@ -830,7 +906,7 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
           void mseWindow(at, active.current).catch((error) => mseWindowFailed(error, st));
         } catch (error) {
           // A newer seek has replaced this source: its fetch failure is no longer the player's.
-          if (mse.current !== st) return;
+          if (!still() || mse.current !== st) return;
           if (pendingSeek.current === at) pendingSeek.current = null;
           // A fetch or resume failure is recoverable: keep the source (and the chunks
           // already buffered) so seeking again resumes instead of opening a new one.
@@ -992,6 +1068,17 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
     padding: '5px 8px',
     cursor: 'pointer',
   };
+  // On iPhone/iPad every row button is a square and the whole row stays on one line.
+  // The size is a viewport-relative min(): it is 36px on a wide tablet and shrinks
+  // proportionally as the screen narrows, with its Lucide icon sized in em.
+  const ctl = 'min(36px, 7vw)';
+  const ctlBtn: CSSProperties = ios
+    ? { ...iconBtn, width: ctl, height: ctl, minWidth: 0, padding: 0, gap: 0, justifyContent: 'center', flex: '0 0 auto', fontSize: ctl }
+    : iconBtn;
+  const ctlIcon = ios ? '0.58em' : 16;
+  const ctlGap = ios ? `calc(${ctl} * 0.22)` : 8;
+  const ctlInnerGap = ios ? `calc(${ctl} * 0.16)` : 6;
+  const panelBottom = ios ? `calc(${ctl} + 8px)` : 34;
   const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3];
   const setSpeed = (value: number) => {
     setRate(value);
@@ -1155,6 +1242,12 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
                 msePump();
                 return;
               }
+              if (pendingSeek.current !== null) {
+                // A seek target (and possibly a reopen) is still on its way. Waiting
+                // during that fetch is normal, not a chunk-border stall.
+                debugLog('stream', 'waiting — a seek target is still being fetched, not falling back');
+                return;
+              }
               if (windowScheduler.current?.pending()) {
                 // A slow chunk walk is a network wait, not a broken chunk border. Do
                 // not switch to the all-chunk assembled fallback while a window is still
@@ -1299,130 +1392,212 @@ export function VvshPlayer({ nodeId, file, name }: { nodeId: string; file: VvshF
               onKeyUp={finishScrub}
             />
           </div>
-          <div className="row between" style={{ gap: 8, alignItems: 'center', flexWrap: ios ? 'wrap' : 'nowrap' }}>
-            <button style={iconBtn} title={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>
-              {playing ? <Pause size={16} /> : <Play size={16} />}
+          <div className="row between" style={{ gap: ctlGap, alignItems: 'center', flexWrap: 'nowrap', width: ios ? '100%' : undefined }}>
+            <button style={ctlBtn} title={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>
+              {playing ? <Pause size={ctlIcon} /> : <Play size={ctlIcon} />}
             </button>
-            <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: ios ? 'wrap' : 'nowrap' }}>
-            <span style={{ color: '#fff', fontSize: 12, fontVariantNumeric: 'tabular-nums', opacity: 0.9, whiteSpace: 'nowrap' }}>
-              {fmt(seconds)} / {fmt(video.current?.duration || meta.totalSeconds)}
-            </span>
-            <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('speed')} onMouseLeave={releasePanel}>
-              <button style={iconBtn} title="Playback speed" onClick={() => setPanel((open) => (open === 'speed' ? null : 'speed'))}>
-                <Gauge size={16} />
-                <span style={{ fontSize: 11, width: 38, textAlign: 'center', display: 'inline-block', fontVariantNumeric: 'tabular-nums' }}>{rate}×</span>
-              </button>
-              {panel === 'speed' && (
-                <div
-                  style={{ position: 'absolute', bottom: 34, right: 0, background: 'rgba(18,18,18,0.95)', borderRadius: 8, padding: 10, width: 150, zIndex: 4 }}
-                  onMouseEnter={() => keepPanel('speed')}
-                  onMouseLeave={releasePanel}
-                >
-                  <input
-                    type="range"
-                    min={0}
-                    max={SPEEDS.length - 1}
-                    step={1}
-                    value={Math.max(0, SPEEDS.indexOf(rate))}
-                    aria-label="Playback speed"
-                    style={{ width: '100%' }}
-                    onChange={(e) => setSpeed(SPEEDS[Number(e.target.value)])}
-                  />
-                  <div style={{ color: '#fff', textAlign: 'center', fontSize: 11 }}>{rate}× · 0.25 – 3</div>
-                </div>
-              )}
-            </div>
-            <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('sound')} onMouseLeave={releasePanel}>
-              <button style={iconBtn} title={volume > 0 && !video.current?.muted ? 'Mute' : 'Unmute'} onClick={toggleMute}>
-                {volume > 0 && !video.current?.muted ? <Volume2 size={16} /> : <VolumeX size={16} />}
-              </button>
-              {panel === 'sound' && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    bottom: 34,
-                    left: '50%',
-                    transform: 'translateX(-50%)',
-                    background: 'rgba(18,18,18,0.95)',
-                    borderRadius: 8,
-                    padding: '10px 8px',
-                    zIndex: 4,
-                  }}
-                  onMouseEnter={() => keepPanel('sound')}
-                  onMouseLeave={releasePanel}
-                >
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={volume}
-                    aria-label="Sound"
-                    style={{ writingMode: 'vertical-lr', direction: 'rtl', height: 88, width: 22 }}
-                    onChange={(e) => {
-                      const next = Number(e.target.value);
-                      setVolume(next);
-                      if (video.current) {
-                        video.current.volume = next;
-                        video.current.muted = next === 0;
-                      }
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-            <select
-              value={rendition}
-              onChange={(e) => changeRendition(e.target.value)}
-              title="Encoding"
-              style={{ ...iconBtn, padding: '4px 5px', appearance: 'auto', maxWidth: 110 }}
+            <div
+              className="row"
+              style={{
+                gap: ctlInnerGap,
+                alignItems: 'center',
+                flexWrap: 'nowrap',
+                flex: ios ? '1 1 auto' : undefined,
+                minWidth: ios ? 0 : undefined,
+              }}
             >
-              <option value="auto">Auto</option>
-              {meta.bitrates.map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {entry.label}
-                </option>
-              ))}
-            </select>
-            <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('download')} onMouseLeave={releasePanel}>
-              <button style={iconBtn} title="Download" onClick={() => setPanel((open) => (open === 'download' ? null : 'download'))}>
-                <Download size={16} />
-              </button>
-              {panel === 'download' && (
-                <div
-                  style={{ position: 'absolute', bottom: 34, right: 0, background: 'rgba(18,18,18,0.95)', borderRadius: 8, padding: 6, minWidth: 168, zIndex: 4 }}
-                  onMouseEnter={() => keepPanel('download')}
-                  onMouseLeave={releasePanel}
+              <span
+                style={{
+                  color: '#fff',
+                  fontSize: ios ? `calc(${ctl} * 0.42)` : 12,
+                  fontVariantNumeric: 'tabular-nums',
+                  opacity: 0.9,
+                  whiteSpace: 'nowrap',
+                  flexShrink: ios ? 1 : undefined,
+                  minWidth: ios ? 0 : undefined,
+                  overflow: ios ? 'hidden' : undefined,
+                  textOverflow: ios ? 'ellipsis' : undefined,
+                }}
+              >
+                {fmt(seconds)} / {fmt(video.current?.duration || meta.totalSeconds)}
+              </span>
+              <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('speed')} onMouseLeave={releasePanel}>
+                <button style={ctlBtn} title="Playback speed" onClick={() => setPanel((open) => (open === 'speed' ? null : 'speed'))}>
+                  <Gauge size={ctlIcon} />
+                  {!ios && (
+                    <span style={{ fontSize: 11, width: 38, textAlign: 'center', display: 'inline-block', fontVariantNumeric: 'tabular-nums' }}>
+                      {rate}×
+                    </span>
+                  )}
+                </button>
+                {panel === 'speed' && (
+                  <div
+                    style={{ position: 'absolute', bottom: panelBottom, right: 0, background: 'rgba(18,18,18,0.95)', borderRadius: 8, padding: 10, width: 150, zIndex: 4 }}
+                    onMouseEnter={() => keepPanel('speed')}
+                    onMouseLeave={releasePanel}
+                  >
+                    <input
+                      type="range"
+                      min={0}
+                      max={SPEEDS.length - 1}
+                      step={1}
+                      value={Math.max(0, SPEEDS.indexOf(rate))}
+                      aria-label="Playback speed"
+                      style={{ width: '100%' }}
+                      onChange={(e) => setSpeed(SPEEDS[Number(e.target.value)])}
+                    />
+                    <div style={{ color: '#fff', textAlign: 'center', fontSize: 11 }}>{rate}× · 0.25 – 3</div>
+                  </div>
+                )}
+              </div>
+              <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('sound')} onMouseLeave={releasePanel}>
+                <button style={ctlBtn} title={volume > 0 && !video.current?.muted ? 'Mute' : 'Unmute'} onClick={toggleMute}>
+                  {volume > 0 && !video.current?.muted ? <Volume2 size={ctlIcon} /> : <VolumeX size={ctlIcon} />}
+                </button>
+                {panel === 'sound' && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      bottom: panelBottom,
+                      left: '50%',
+                      transform: 'translateX(-50%)',
+                      background: 'rgba(18,18,18,0.95)',
+                      borderRadius: 8,
+                      padding: '10px 8px',
+                      zIndex: 4,
+                    }}
+                    onMouseEnter={() => keepPanel('sound')}
+                    onMouseLeave={releasePanel}
+                  >
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={volume}
+                      aria-label="Sound"
+                      style={{ writingMode: 'vertical-lr', direction: 'rtl', height: 88, width: 22 }}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setVolume(next);
+                        if (video.current) {
+                          video.current.volume = next;
+                          video.current.muted = next === 0;
+                        }
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+              {ios ? (
+                <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('quality')} onMouseLeave={releasePanel}>
+                  <button style={ctlBtn} title="Encoding" onClick={() => setPanel((open) => (open === 'quality' ? null : 'quality'))}>
+                    <Layers size={ctlIcon} />
+                  </button>
+                  {panel === 'quality' && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        bottom: panelBottom,
+                        right: 0,
+                        background: 'rgba(18,18,18,0.95)',
+                        borderRadius: 8,
+                        padding: 6,
+                        minWidth: 150,
+                        zIndex: 4,
+                      }}
+                      onMouseEnter={() => keepPanel('quality')}
+                      onMouseLeave={releasePanel}
+                    >
+                      <button
+                        style={{ ...iconBtn, width: '100%', justifyContent: 'space-between', background: 'transparent' }}
+                        onClick={() => {
+                          setPanel(null);
+                          changeRendition('auto');
+                        }}
+                      >
+                        <span>Auto</span>
+                        {rendition === 'auto' && <span style={{ fontSize: 11, opacity: 0.7 }}>current</span>}
+                      </button>
+                      {meta.bitrates.map((entry) => (
+                        <button
+                          key={entry.id}
+                          style={{ ...iconBtn, width: '100%', justifyContent: 'space-between', background: 'transparent' }}
+                          onClick={() => {
+                            setPanel(null);
+                            changeRendition(entry.id);
+                          }}
+                        >
+                          <span>{entry.label}</span>
+                          {rendition === entry.id && <span style={{ fontSize: 11, opacity: 0.7 }}>current</span>}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <select
+                  value={rendition}
+                  onChange={(e) => changeRendition(e.target.value)}
+                  title="Encoding"
+                  style={{ ...iconBtn, padding: '4px 5px', appearance: 'auto', maxWidth: 110 }}
                 >
+                  <option value="auto">Auto</option>
                   {meta.bitrates.map((entry) => (
+                    <option key={entry.id} value={entry.id}>
+                      {entry.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <div style={{ position: 'relative' }} onMouseEnter={() => keepPanel('download')} onMouseLeave={releasePanel}>
+                <button style={ctlBtn} title="Download" onClick={() => setPanel((open) => (open === 'download' ? null : 'download'))}>
+                  <Download size={ctlIcon} />
+                </button>
+                {panel === 'download' && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      bottom: panelBottom,
+                      right: 0,
+                      background: 'rgba(18,18,18,0.95)',
+                      borderRadius: 8,
+                      padding: 6,
+                      minWidth: 168,
+                      zIndex: 4,
+                    }}
+                    onMouseEnter={() => keepPanel('download')}
+                    onMouseLeave={releasePanel}
+                  >
+                    {meta.bitrates.map((entry) => (
+                      <button
+                        key={entry.id}
+                        style={{ ...iconBtn, width: '100%', justifyContent: 'space-between', background: 'transparent' }}
+                        onClick={() => {
+                          setPanel(null);
+                          void downloadVideo(entry.id);
+                        }}
+                      >
+                        <span>{entry.label}</span>
+                        <span style={{ fontSize: 11, opacity: 0.7 }}>{entry.bytes ? `${(entry.bytes / (1024 * 1024)).toFixed(1)} MB` : ''}</span>
+                      </button>
+                    ))}
                     <button
-                      key={entry.id}
                       style={{ ...iconBtn, width: '100%', justifyContent: 'space-between', background: 'transparent' }}
                       onClick={() => {
                         setPanel(null);
-                        void downloadVideo(entry.id);
+                        downloadVvsh();
                       }}
                     >
-                      <span>{entry.label}</span>
-                      <span style={{ fontSize: 11, opacity: 0.7 }}>{entry.bytes ? `${(entry.bytes / (1024 * 1024)).toFixed(1)} MB` : ''}</span>
+                      <span>.vvsh file</span>
+                      <FileDown size={14} />
                     </button>
-                  ))}
-                  <button
-                    style={{ ...iconBtn, width: '100%', justifyContent: 'space-between', background: 'transparent' }}
-                    onClick={() => {
-                      setPanel(null);
-                      downloadVvsh();
-                    }}
-                  >
-                    <span>.vvsh file</span>
-                    <FileDown size={14} />
-                  </button>
-                </div>
-              )}
-            </div>
-            <button style={iconBtn} title={full ? 'Leave full screen' : 'Full screen'} onClick={toggleFullscreen}>
-              {full ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-            </button>
+                  </div>
+                )}
+              </div>
+              <button style={ctlBtn} title={full ? 'Leave full screen' : 'Full screen'} onClick={toggleFullscreen}>
+                {full ? <Minimize2 size={ctlIcon} /> : <Maximize2 size={ctlIcon} />}
+              </button>
             </div>
           </div>
         </div>

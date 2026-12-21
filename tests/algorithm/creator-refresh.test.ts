@@ -1,10 +1,12 @@
 // Subscribed creators are looked up on their own platforms when the subscriptions
 // feed is loaded: the request answers with what has landed within its short wait,
 // the lookups continue in the background, and each creator is re-checked only every
-// crawler.creatorRefreshHours. Fast and offline: tests/fakeweb.ts stands in for
-// YouTube's channel feed.
+// crawler.subscriptionsJob.refreshHours (1h by default). Fast and offline:
+// tests/fakeweb.ts stands in for YouTube's channel feed.
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
+import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { describe, it } from 'node:test';
 import { startFakeWeb } from '../fakeweb.js';
@@ -76,10 +78,62 @@ describe('subscription creator refresh', () => {
       await latest(node, ['yt:UC1']);
       await latest(node, ['yt:UC1']);
       await latest(node, ['yt:UC1']);
-      // One fetch of the channel feed for three page loads (creatorRefreshHours).
+      // One fetch of the channel feed for three page loads (subscriptionsJob.refreshHours).
       assert.equal(fw.hits.get('/yt/feeds/videos.xml'), 1);
     } finally {
       await cleanup();
+      fw.close();
+    }
+  });
+
+  it('uses the dedicated one-hour subscriptions window even when a saved config pins creatorRefreshHours to 6', async () => {
+    const fw = await startFakeWeb();
+    const { dir, cleanup } = tempDir();
+    // An existing node's saved config: only the old three subscriptionsJob keys and the
+    // old six-hour general window. Defaults are merged under it on start.
+    writeFileSync(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        crawler: {
+          creatorRefreshHours: 6,
+          subscriptionsJob: { maxCreatorsPerRun: 24, maxCallsPerRun: 48, maxRunSeconds: 20 },
+        },
+      })
+    );
+    const node = await startAlgorithm(
+      {
+        crawler: {
+          enabled: true,
+          allowPrivateAddresses: true,
+          hostDelayMs: 0,
+          adapters: { youtube: { siteUrl: `${fw.url}/yt`, channels: ['UC1'] } },
+        },
+      },
+      dir
+    );
+    node.crawler.stop();
+    try {
+      assert.equal(node.config.crawler.creatorRefreshHours, 6, 'the saved general window is preserved');
+      assert.equal(node.config.crawler.subscriptionsJob.refreshHours, 1, 'the new one-hour job default was merged in');
+
+      await latest(node, ['yt:UC1']);
+      assert.equal(fw.hits.get('/yt/feeds/videos.xml'), 1);
+      const state = (node.crawler as unknown as { state: { creatorChecks: Record<string, number> } }).state;
+      const key = Object.keys(state.creatorChecks).find((entry) => entry.startsWith('yt:UC1|'));
+      assert.ok(key, 'the creator lookup was recorded');
+
+      // Still inside the subscriptions hour: not fetched again.
+      state.creatorChecks[key!] = Date.now() - 59 * 60_000;
+      await latest(node, ['yt:UC1']);
+      assert.equal(fw.hits.get('/yt/feeds/videos.xml'), 1, 'the hour has not elapsed');
+
+      // After an hour it is due again — even though the general refresh is six hours.
+      state.creatorChecks[key!] = Date.now() - 61 * 60_000;
+      await latest(node, ['yt:UC1']);
+      assert.equal(fw.hits.get('/yt/feeds/videos.xml'), 2, 'the subscriptions job uses its own one-hour window');
+    } finally {
+      await node.stop();
+      cleanup();
       fw.close();
     }
   });
