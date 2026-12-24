@@ -69,6 +69,7 @@ import { Credits } from './credits.js';
 import { Feeds, type FeedKind } from './feeds.js';
 import { Profiles } from './profile.js';
 import { Publishing } from './publish.js';
+import { UrlTracker } from './urlTracker.js';
 
 export { encodeCursor, decodeCursor, type FeedKind } from './feeds.js';
 
@@ -108,6 +109,7 @@ export class ClientCore {
   readonly nodes: NodeManager;
   readonly fetcher: Fetcher;
   readonly publisher: Publisher;
+  readonly urlTracker: UrlTracker;
   readonly cache: ChunkStore;
   readonly uploads: UploadStore;
   /** The bloom filters of content the user has seen (selected, previewed, sent to nodes). */
@@ -128,6 +130,7 @@ export class ClientCore {
     this.uploads = options.uploads;
     this.traces = options.traces ?? NO_TRACES;
     this.nodes = new NodeManager(this.store, options.transport, this.traces);
+    this.urlTracker = new UrlTracker(this);
     this.fetcher = new Fetcher(this.nodes, this.cache, this.traces, () => this.settings.cdnMode);
     this.publisher = new Publisher(this.store, this.nodes, options.uploads, this.traces);
     this.blooms = new BloomBook(this.store, this.traces);

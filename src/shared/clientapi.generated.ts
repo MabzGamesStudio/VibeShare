@@ -6,10 +6,11 @@
 // compile error instead of a runtime surprise. `npm test` regenerates this module in
 // memory and fails when this checked-in copy is out of date: change the route table or
 // the generator's contract, run `npm run generate:api`, and commit the result.
+import type { UrlTrackerCheckReport, UrlTrackerStatus } from '../client/urlTracker.js';
 import type { BloomStatus, ClientState, CommentPostRequest, CommentsResponse, ContentView, CreatorView, ExternalPublishRequest, FeedResponse, GroupView, HistoryItem, Job, LibraryItem, NodeEntry, PageFilters, PageSource, ProfileSummary, PublishPreview, PublishRequest, SavedState, SearchHistoryItem, Settings, Subscription, ToastMessage, TopicView } from './clientapi.js';
 import type { Manifest } from './content.js';
 import type { ProfileExportEnvelope, ProfileExportField } from './profile-export.js';
-import type { AccountFilterState, AccountLinkProposal, AccountLinkResponse, BloomStorageState, CreatorContentResponse, CreatorContentSuggestion, CreatorIconResponse, CreatorIconSuggestion, CreatorInfo, GroupSuggestion, GroupSuggestionResponse, Invoice, PaymentReceipt, Preferences, TopicCreateResponse, TopicInfo, TopicSuggestion, TopicSuggestionResponse } from './protocol.js';
+import type { AccountFilterState, AccountLinkProposal, AccountLinkResponse, AutoUploadCreateResponse, AutoUploadJob, AutoUploadJobInput, AutoUploadJobPatch, AutoUploadJobsResponse, AutoUploadTransformRequest, AutoUploadTransformResult, BloomStorageState, CreatorContentResponse, CreatorContentSuggestion, CreatorIconResponse, CreatorIconSuggestion, CreatorInfo, GroupSuggestion, GroupSuggestionResponse, Invoice, PaymentReceipt, Preferences, ProviderDownloadQueueAddResponse, TopicCreateResponse, TopicInfo, TopicSuggestion, TopicSuggestionResponse } from './protocol.js';
 import type { VvshBuildConfig } from './vvsh-encode.js';
 import type { VvshConvertQuote, VvshFile, VvshFrameStats } from './vvsh.js';
 
@@ -17,6 +18,8 @@ import type { VvshConvertQuote, VvshFile, VvshFrameStats } from './vvsh.js';
 export interface ClientApiSpec {
   'get-version': { method: 'GET'; path: '/api/version'; request: void; response: { version: number } };
   'get-state': { method: 'GET'; path: '/api/state'; request: void; response: ClientState };
+  'get-url-tracker': { method: 'GET'; path: '/api/url-tracker'; request: void; response: UrlTrackerStatus };
+  'post-url-tracker-check': { method: 'POST'; path: '/api/url-tracker/check'; request: { force?: boolean }; response: UrlTrackerCheckReport };
   'post-nodes': { method: 'POST'; path: '/api/nodes'; request: { text?: string }; response: { added: NodeEntry[]; errors: { ref: string; error: string }[] } };
   'get-nodes-export': { method: 'GET'; path: '/api/nodes/export'; request: void; response: { text: string } };
   'get-nodes-discover': { method: 'GET'; path: '/api/nodes/discover'; request: void; response: { refs: string[]; errors: { node: string; name: string; error: string }[] } };
@@ -32,6 +35,13 @@ export interface ClientApiSpec {
   'get-nodes-id-storage-jobs': { method: 'GET'; path: '/api/nodes/:id/storage-jobs'; request: void; response: { items: { cid: string; title?: string; bytes: number; jobId: string; source: 'open job' | 'your assignment'; earned?: number }[] } };
   'post-nodes-id-content-urls': { method: 'POST'; path: '/api/nodes/:id/content-urls'; request: { items?: { cid?: string; url?: string; baseUrl?: string }[] }; response: { results: unknown[] } };
   'post-nodes-id-content-urls-fetch': { method: 'POST'; path: '/api/nodes/:id/content-urls/fetch'; request: { cid?: string }; response: unknown };
+  'post-nodes-id-content-queue': { method: 'POST'; path: '/api/nodes/:id/content-queue'; request: { urls: string[] }; response: ProviderDownloadQueueAddResponse };
+  'post-auto-upload-validate': { method: 'POST'; path: '/api/auto-upload/validate'; request: { algorithmNodeId: string } & AutoUploadTransformRequest; response: AutoUploadTransformResult };
+  'get-auto-upload-jobs': { method: 'GET'; path: '/api/auto-upload/jobs'; request: void; response: AutoUploadJobsResponse };
+  'post-auto-upload-jobs': { method: 'POST'; path: '/api/auto-upload/jobs'; request: { algorithmNodeId: string; providerNodeId: string } & Omit<AutoUploadJobInput, 'id' | 'providerRef' | 'delegation'>; response: AutoUploadCreateResponse };
+  'patch-auto-upload-jobs-id': { method: 'PATCH'; path: '/api/auto-upload/jobs/:id'; request: { algorithmNodeId: string } & AutoUploadJobPatch; response: { job: AutoUploadJob } };
+  'delete-auto-upload-jobs-id': { method: 'DELETE'; path: '/api/auto-upload/jobs/:id'; request: void; response: { ok: true } };
+  'post-auto-upload-jobs-id-run': { method: 'POST'; path: '/api/auto-upload/jobs/:id/run'; request: { algorithmNodeId: string }; response: { job: AutoUploadJob } };
   'get-dev-info': { method: 'GET'; path: '/api/dev/info'; request: void; response: { dev: boolean } };
   'get-nodes-id-dev-host': { method: 'GET'; path: '/api/nodes/:id/dev-host'; request: void; response: unknown };
   'post-nodes-id-dev-host': { method: 'POST'; path: '/api/nodes/:id/dev-host'; request: { cid?: string; data?: string }; response: unknown };
@@ -145,6 +155,8 @@ export interface ClientApiSpec {
 export const CLIENT_API: { [K in keyof ClientApiSpec]: { method: ClientApiSpec[K]['method']; path: ClientApiSpec[K]['path'] } } = {
   'get-version': { method: 'GET', path: '/api/version' },
   'get-state': { method: 'GET', path: '/api/state' },
+  'get-url-tracker': { method: 'GET', path: '/api/url-tracker' },
+  'post-url-tracker-check': { method: 'POST', path: '/api/url-tracker/check' },
   'post-nodes': { method: 'POST', path: '/api/nodes' },
   'get-nodes-export': { method: 'GET', path: '/api/nodes/export' },
   'get-nodes-discover': { method: 'GET', path: '/api/nodes/discover' },
@@ -160,6 +172,13 @@ export const CLIENT_API: { [K in keyof ClientApiSpec]: { method: ClientApiSpec[K
   'get-nodes-id-storage-jobs': { method: 'GET', path: '/api/nodes/:id/storage-jobs' },
   'post-nodes-id-content-urls': { method: 'POST', path: '/api/nodes/:id/content-urls' },
   'post-nodes-id-content-urls-fetch': { method: 'POST', path: '/api/nodes/:id/content-urls/fetch' },
+  'post-nodes-id-content-queue': { method: 'POST', path: '/api/nodes/:id/content-queue' },
+  'post-auto-upload-validate': { method: 'POST', path: '/api/auto-upload/validate' },
+  'get-auto-upload-jobs': { method: 'GET', path: '/api/auto-upload/jobs' },
+  'post-auto-upload-jobs': { method: 'POST', path: '/api/auto-upload/jobs' },
+  'patch-auto-upload-jobs-id': { method: 'PATCH', path: '/api/auto-upload/jobs/:id' },
+  'delete-auto-upload-jobs-id': { method: 'DELETE', path: '/api/auto-upload/jobs/:id' },
+  'post-auto-upload-jobs-id-run': { method: 'POST', path: '/api/auto-upload/jobs/:id/run' },
   'get-dev-info': { method: 'GET', path: '/api/dev/info' },
   'get-nodes-id-dev-host': { method: 'GET', path: '/api/nodes/:id/dev-host' },
   'post-nodes-id-dev-host': { method: 'POST', path: '/api/nodes/:id/dev-host' },

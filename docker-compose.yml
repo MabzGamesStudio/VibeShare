@@ -1,26 +1,58 @@
-# A provider node and an algorithm node, with data in named volumes.
+# VibeShare provider + algorithm nodes with persistent named volumes.
+#
+# Quick start (first run):
 #   docker compose up -d
-#   docker compose logs   # shows each node's reference and admin token
-# Set PUBLIC_HOST to the address clients use to reach this machine.
+#   docker compose logs provider algorithm   # prints reference, dashboard URL and admin token
+#
+# Data layout (never remove or recreate these volumes):
+#   provider-data  -> /data/provider   identity, admin-token, config, ledger, content index, blobs, ...
+#   algorithm-data -> /data/algorithm  identity, admin-token, config, ledger, registry, thumbnails, ...
+# Both nodes run with VIBESHARE_HOME=/data; --data makes the chosen directory explicit.
+# A named volume survives `docker compose down`, image pulls, rebuilds and container
+# recreation. It does NOT survive `docker compose down -v` or `docker volume rm`.
+#
+# Upgrade:
+#   docker compose pull provider algorithm     # or: docker compose build --pull provider algorithm
+#   docker compose up -d --no-build             # or: docker compose up -d --build
+# Keep the Compose project name (checkout directory / `-p`) and the image tag stable.
+# `docker compose up -d` still works for the first start. Use `docker compose down` only
+# when you mean to stop both nodes; never pass -v unless you intend to erase all state.
+# See docs/DEPLOYMENT.md for backup, restore, update, verification and Kubernetes.
+#
+# Image tag: set VIBESHARE_IMAGE in .env (or the environment) to a release tag, e.g.
+#   VIBESHARE_IMAGE=ghcr.io/mabzgamesstudio/vibeshare:0.1.0
+# The default follows :latest for convenience; pinning a tag makes upgrades explicit.
+# Set PUBLIC_HOST to the address clients use to reach this machine. For production,
+# use the public HTTPS hostnames in each --public-url (edit the command or the node's
+# config) and put a TLS reverse proxy in front of ports 7701/7702.
 services:
   provider:
     build: .
-    image: ghcr.io/mabzgamesstudio/vibeshare:latest
-    command: ['provider', '--public-url', 'http://${PUBLIC_HOST:-localhost}:7701']
+    image: ${VIBESHARE_IMAGE:-ghcr.io/mabzgamesstudio/vibeshare:latest}
+    command: ['provider', '--data', '/data/provider', '--public-url', 'http://${PUBLIC_HOST:-localhost}:7701']
+    environment:
+      VIBESHARE_HOME: /data
     ports: ['7701:7701']
     volumes: ['provider-data:/data']
+    stop_grace_period: 30s
+    init: true
     restart: unless-stopped
 
   algorithm:
     build: .
-    image: ghcr.io/mabzgamesstudio/vibeshare:latest
-    command: ['algorithm', '--public-url', 'http://${PUBLIC_HOST:-localhost}:7702']
+    image: ${VIBESHARE_IMAGE:-ghcr.io/mabzgamesstudio/vibeshare:latest}
+    command: ['algorithm', '--data', '/data/algorithm', '--public-url', 'http://${PUBLIC_HOST:-localhost}:7702']
+    environment:
+      VIBESHARE_HOME: /data
     ports: ['7702:7702']
     volumes: ['algorithm-data:/data']
+    stop_grace_period: 30s
+    init: true
     restart: unless-stopped
 
   # Optional: S3-compatible storage for the provider. Add it as a backend in the
   # provider config (storage.backends) with endpoint http://minio:9000.
+  # Its volume is provider storage too: back it up and never delete it with `down -v`.
   # minio:
   #   image: minio/minio
   #   command: server /data --console-address :9001
@@ -29,6 +61,7 @@ services:
   #   ports: ['9001:9001']
 
 volumes:
+  # Named volumes are the nodes' entire state. Do not delete or recreate them to upgrade.
   provider-data:
   algorithm-data:
   # minio-data:

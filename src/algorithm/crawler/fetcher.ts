@@ -67,6 +67,16 @@ export interface Fetched {
   json<T>(): T;
 }
 
+export interface PoliteGetOptions {
+  accept?: string;
+  maxBytes?: number;
+  /**
+   * Check robots.txt before fetching (default: true). A false value is the per-adapter
+   * bypass an operator acknowledges; it skips fetching robots.txt for this call too.
+   */
+  robots?: boolean;
+}
+
 export interface HostStats {
   requests: number;
   blocked: number;
@@ -99,8 +109,9 @@ function isPrivateAddress(address: string): boolean {
 
 /**
  * HTTP for the crawler, polite by construction: robots.txt is honoured for every URL
- * (and every redirect hop), each host gets at most one request per delay, bodies and
- * waiting times are bounded, and internal addresses are refused.
+ * (and every redirect hop) unless a caller explicitly passes robots:false, each host
+ * gets at most one request per delay, bodies and waiting times are bounded, and
+ * internal addresses are refused.
  */
 export class PoliteFetcher {
   readonly token: string;
@@ -283,18 +294,23 @@ export class PoliteFetcher {
 
   /**
    * GET a URL the polite way. Throws RobotsDisallowed when robots.txt forbids it (for
-   * the URL or any redirect target) and FetchFailed for non-2xx answers.
+   * the URL or any redirect target) and FetchFailed for non-2xx answers. Passing
+   * `robots: false` skips robots checks and fetching robots.txt, while still applying
+   * the private-address guard, per-host spacing, redirect bound and response limits.
    */
-  async get(url: string, options: { accept?: string; maxBytes?: number } = {}): Promise<Fetched> {
+  async get(url: string, options: PoliteGetOptions = {}): Promise<Fetched> {
+    const checkRobots = options.robots !== false;
     let current = new URL(url);
     for (let hop = 0; hop <= 5; hop++) {
       if (current.protocol !== 'http:' && current.protocol !== 'https:') throw new FetchFailed(`Unsupported URL ${current}`);
       await this.checkAddress(current);
       const stats = this.stats(current.host);
-      const robots = await this.robotsFor(current.origin);
-      if (!robots.isAllowed(this.token, current.pathname + current.search)) {
-        stats.blocked++;
-        throw new RobotsDisallowed(current.toString());
+      if (checkRobots) {
+        const robots = await this.robotsFor(current.origin);
+        if (!robots.isAllowed(this.token, current.pathname + current.search)) {
+          stats.blocked++;
+          throw new RobotsDisallowed(current.toString());
+        }
       }
       await this.slot(current.origin, this.delayFor(current.origin));
       stats.requests++;

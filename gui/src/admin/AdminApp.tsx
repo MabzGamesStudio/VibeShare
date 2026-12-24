@@ -15,6 +15,7 @@ import { DeleteReview } from './DeleteReview';
 import { Review } from './Review';
 import { TracingTab } from './TracingTab';
 import { EncryptionSettings } from './EncryptionSettings';
+import { UrlTrackerPanel } from './UrlTrackerPanel';
 
 export interface Status {
   reference: string;
@@ -1254,6 +1255,8 @@ export interface FieldDef {
   integer?: boolean;
   /** Bool fields whose label is the negation of the stored value: the operator picks Yes and the config stores false. */
   invert?: boolean;
+  /** Render as a password field (API tokens and other secrets). */
+  secret?: boolean;
 }
 
 const COMMON_FIELDS: FieldDef[] = [
@@ -1365,7 +1368,7 @@ function SettingsTab({ groups, only }: { groups: FieldGroup[]; only?: string }) 
                 ) : (
                   <input
                     key={JSON.stringify(value)}
-                    type={field.type === 'number' ? 'number' : 'text'}
+                    type={field.type === 'number' ? 'number' : field.secret ? 'password' : 'text'}
                     min={field.min}
                     defaultValue={field.type === 'list' ? ((value as string[]) ?? []).join(', ') : String(value ?? '')}
                     onBlur={(e) => {
@@ -1860,7 +1863,7 @@ export function AdminApp() {
               <button
                 className={`tab ${
                   tab === id ||
-                  (id === 'content' && (tab === 'add-local' || tab === 'suggestions' || tab === 'content-review' || tab === 'delete-review')) ||
+                  (id === 'content' && (tab === 'add-local' || tab === 'suggestions' || tab === 'content-review' || tab === 'delete-review' || tab === 'download-queue')) ||
                   (id === 'storage' && tab === 'storage-jobs') ||
                   (id === 'peers' && (tab === 'peers' || tab === 'algorithm-peers')) ||
                   (id === 'accounts' && tab === 'moderation') ||
@@ -1892,6 +1895,7 @@ export function AdminApp() {
                         Delete review
                         {(status.pending?.removals ?? 0) > 0 ? <span className="badge">{status.pending?.removals}</span> : null}
                       </button>
+                      <button onClick={() => (setTabMenu(null), setTab('download-queue'), load())}>Download queue</button>
                     </>
                   )}
                   {id === 'peers' && provider && (
@@ -2066,6 +2070,77 @@ const ENCRYPTION_GROUP: FieldGroup = {
   extra: (config, save) => <EncryptionSettings config={config} save={save} />,
 };
 
+// Both node kinds can advertise their public URL through an Ethereum contract. The
+// node holds no private key: the operator connects a wallet in the admin panel below
+// the fields to publish or lock the record.
+const URL_TRACKER_GROUP: FieldGroup = {
+  id: 'url-tracker',
+  label: 'Ethereum URL tracker',
+  fields: [
+    {
+      path: 'urlTracker.enabled',
+      label: 'Track this node’s public URL on Ethereum',
+      type: 'bool',
+      hint: 'Off by default. The node advertises its Ethereum address and URL tracker contract in signed info; clients can then find it at the URLs published on-chain. No ETH is held by the contract; the node never stores a wallet key.',
+    },
+    {
+      path: 'urlTracker.ethereumAddress',
+      label: 'Ethereum address (public key)',
+      type: 'text',
+      hint: 'The address that owns this node’s URL record — connect the matching wallet below. You can paste an Ethereum address or a public key; private keys are never accepted or stored.',
+    },
+    {
+      path: 'urlTracker.contractAddress',
+      label: 'URL tracker contract address',
+      type: 'text',
+      hint: 'The deployed UrlTracker contract (see ethereum/README.md and docs/ETHEREUM.md for deployment directions).',
+    },
+    { path: 'urlTracker.rpcUrl', label: 'Ethereum RPC URL', type: 'text', hint: 'JSON-RPC endpoint, e.g. https://ethereum-rpc.publicnode.com or your own node. Clients may use their own RPC.' },
+    { path: 'urlTracker.chainId', label: 'Ethereum chain ID', type: 'number', min: 1, integer: true, hint: '1 = Ethereum mainnet; 11155111 = Sepolia; check the network you deployed on.' },
+  ],
+  extra: (config) => <UrlTrackerPanel config={config} />,
+};
+
+// Provider-only: optional Apify downloader that resolves a page URL to a media file.
+// The provider does not hold any private Apify config; the token is saved in config.json
+// like the platform API keys and is only sent to the configured Apify API endpoint.
+const APIFY_GROUP: FieldGroup = {
+  id: 'apify',
+  label: 'Apify video downloader',
+  fields: [
+    {
+      path: 'apify.enabled',
+      label: 'Download URLs through Apify',
+      type: 'bool',
+      hint: 'Off: fetch each URL directly. On: the provider asks Apify to resolve/download the URL, then ingests the returned media file; the original URL is still the content source.',
+    },
+    {
+      path: 'apify.autoConfigure',
+      label: 'Auto-configure the recommended video downloader',
+      type: 'bool',
+      hint: 'On: use the built-in actor (hgservices/video-downloader-converter), input template and videoFileUrl result field. Off: use the custom fields below.',
+    },
+    {
+      path: 'apify.apiToken',
+      label: 'Apify API token',
+      type: 'text',
+      secret: true,
+      hint: 'From apify.com → Settings → API tokens. Stored on this node; never sent to clients.',
+    },
+    { path: 'apify.actorId', label: 'Actor ID (custom mode)', type: 'text', hint: 'e.g. user/actor-name. Used when auto-configure is off.' },
+    {
+      path: 'apify.input',
+      label: 'Actor input JSON template (custom mode)',
+      type: 'text',
+      hint: 'JSON with {{url}} and optional {{name}} placeholders. Used when auto-configure is off.',
+    },
+    { path: 'apify.resultField', label: 'Result field (custom mode)', type: 'text', hint: 'Dataset item field holding the media URL (default videoFileUrl).' },
+    { path: 'apify.apiBaseUrl', label: 'Apify API base URL', type: 'text', hint: 'Default https://api.apify.com/v2' },
+    { path: 'apify.maxWaitSeconds', label: 'Longest Apify run wait (seconds)', type: 'number', min: 1 },
+    { path: 'apify.pollMs', label: 'Apify poll interval (ms)', type: 'number', min: 100, integer: true },
+  ],
+};
+
 const PROVIDER_GROUPS: FieldGroup[] = [
   {
     id: 'general',
@@ -2141,6 +2216,8 @@ const PROVIDER_GROUPS: FieldGroup[] = [
       { path: 'storageService.auto.rewards.completion', label: 'Credits at the end of the term', type: 'number' },
     ],
   },
+  URL_TRACKER_GROUP,
+  APIFY_GROUP,
   CREDITS_TRANSFERS_GROUP,
   ENCRYPTION_GROUP,
   LOGGING_GROUP,
@@ -2280,6 +2357,7 @@ const ALGORITHM_GROUPS: FieldGroup[] = [
       { path: 'console.comments.perPage', label: 'Comments: items per page', type: 'number', hint: '5–500' },
     ],
   },
+  URL_TRACKER_GROUP,
   CREDITS_TRANSFERS_GROUP,
   ENCRYPTION_GROUP,
   LOGGING_GROUP,

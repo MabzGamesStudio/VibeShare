@@ -5,8 +5,10 @@ import type { AuthMode, NodeEntry } from '../../../src/shared/clientapi';
 import { parseNodeRef } from '../../../src/shared/noderef';
 import { encryptionScheme, selectEncryptionScheme } from '../../../src/shared/encryption';
 import type { AlgorithmInfo, ProviderInfo } from '../../../src/shared/protocol';
+import type { ProviderDownloadQueueAddResponse } from '../../../src/shared/protocol/downloads';
 import { api, errorMessage } from '../api';
 import { AddNodes } from '../components/AddNodes';
+import { UrlTrackerSettings } from '../components/UrlTrackerSettings';
 import { CopyButton, Modal, StatusDot, Switch } from '../components/ui';
 import { useApp } from '../state';
 import { formatBytes, shortId, viewPath } from '../util';
@@ -62,6 +64,78 @@ function NodeFacts({ node }: { node: NodeEntry }) {
       {a.rewards.vote > 0 && <span className="badge accent">+{a.rewards.vote} per vote</span>}
       {a.rewards.acceptedSuggestion > 0 && <span className="badge accent">+{a.rewards.acceptedSuggestion} per accepted tag</span>}
     </div>
+  );
+}
+
+/**
+ * Manual submission to one content provider's download queue. The provider does the
+ * download and (for video) the .vvsh encoding; this is only the URL hand-off, so there
+ * is no queue view here. Rejected URLs stay in the box for correction.
+ */
+function NodeQueueSubmit({ node }: { node: NodeEntry }) {
+  const { toast } = useApp();
+  const [urls, setUrls] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ tone: 'info' | 'warn' | 'danger'; text: string } | null>(null);
+
+  const submit = async () => {
+    const list = urls
+      .split(/[\n,]+/)
+      .map((url) => url.trim())
+      .filter(Boolean);
+    if (!list.length) {
+      toast('Enter at least one URL to add to this provider’s queue', 'error');
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const result = await api<ProviderDownloadQueueAddResponse>(`/api/nodes/${node.id}/content-queue`, { body: { urls: list } });
+      const added = result.added ?? [];
+      const skipped = result.skipped ?? [];
+      const pieces = [`${added.length} URL${added.length === 1 ? '' : 's'} added`];
+      if (skipped.length) pieces.push(`${skipped.length} skipped: ${skipped.map((entry) => `${entry.url} (${entry.reason})`).join('; ')}`);
+      setFeedback({ tone: skipped.length ? 'warn' : 'info', text: `${pieces.join('; ')} in ${node.name}’s download queue.` });
+      setUrls(skipped.map((entry) => entry.url).join(', '));
+    } catch (error) {
+      const detail = errorMessage(error);
+      setFeedback({ tone: 'danger', text: detail });
+      toast(detail, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form
+      className="node-queue-submit"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
+      <label className="field">
+        Add URLs to this provider’s download queue
+        <div className="node-queue-line">
+          <input
+            type="text"
+            value={urls}
+            placeholder="https://example.com/a.mp4, https://example.com/b.webm"
+            onChange={(e) => setUrls(e.target.value)}
+            aria-label={`URLs to add to ${node.name}'s download queue`}
+          />
+          <button type="submit" className="small" disabled={busy || !urls.trim()}>
+            {busy ? 'Adding…' : 'Add to queue'}
+          </button>
+        </div>
+        <span className="hint">Comma-separated or one per line. The provider downloads each URL and encodes video as .vvsh.</span>
+      </label>
+      {feedback && (
+        <div className={`banner small ${feedback.tone}`} aria-live="polite">
+          {feedback.text}
+        </div>
+      )}
+    </form>
   );
 }
 
@@ -195,6 +269,7 @@ function NodeCard({
             <span className="hint">Above this price the node is skipped and the next one is used.</span>
           </label>
         </div>
+        {node.type === 'provider' && node.enabled && <NodeQueueSubmit node={node} />}
         {peers.length > 0 && <PeerSuggestions refs={peers} />}
       </div>
       <div className="node-side">
@@ -431,6 +506,7 @@ export function NodesPage() {
         help="Decide what you see: they rank content, filter it by your preferences and mark it listed, blocked or unknown."
       />
       <NodeSection type="provider" title="Content providers" help="Send you the content (and charge their own credits for it)." />
+      <UrlTrackerSettings />
       {discovered !== null && (
         <Modal title="Peers of your peers" onClose={() => setDiscovered(null)}>
           <p className="small muted" style={{ marginBottom: 10 }}>

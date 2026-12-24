@@ -52,11 +52,16 @@ vibeshare algorithm --public-url https://feed.example.org
 
 All downloads (per-OS packages, Docker, 32-bit Linux servers, iOS, the web client), first-run detail and building from source: **[docs/QUICKSTART.md](docs/QUICKSTART.md)**.
 
+Running provider and algorithm nodes in production — Docker Compose, Kubernetes, persistent volumes, upgrades, backups and restores — is covered in **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**. AI assistants and new operators should start with **[AGENTS.md](AGENTS.md)**.
+
 ## What's inside
 
 - **[docs/CLIENT.md](docs/CLIENT.md)** — the client app: pages (Videos, Shorts, Images and your own), watching and sharing, publishing, earning credits, settings, profiles, privacy features, the web client and iOS build.
 - **[docs/NODES.md](docs/NODES.md)** — running provider and algorithm nodes: the admin console, storage backends, tiers, the storage service, peering, payments, crawling.
 - **[docs/OPERATORS.md](docs/OPERATORS.md)** — every configuration key, Tor, and the security checklist.
+- **[docs/ETHEREUM.md](docs/ETHEREUM.md)** — optional Ethereum URL tracking: the small registry contract, how nodes advertise it, wallet-based publishing/locking and how clients cache URLs and wait out the trust delay. Deployment guide: [ethereum/README.md](ethereum/README.md).
+- **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** — the deployment runbook: what persists under `/data`, Docker Compose and Kubernetes (PVCs, volumes, probes), safe image upgrades, backups/restores, capacity growth and verification.
+- **[AGENTS.md](AGENTS.md)** — the concise AI/operator guide: repository map, commands, data directories, ports/types, deployment files, admin UI tabs and upgrade safety rules.
 - **[docs/ENCRYPTION.md](docs/ENCRYPTION.md)** — identity keys (ML-DSA-87), request/data verification, token lifetimes and refresh, encryption schemes, YouTube API data lifetime.
 - **[docs/PROTOCOL.md](docs/PROTOCOL.md)** — the wire protocol: identifiers, node info, accounts, credits, and every route as tables.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — the codebase: module map, import graph, where each kind of change goes.
@@ -68,17 +73,17 @@ All downloads (per-OS packages, Docker, 32-bit Linux servers, iOS, the web clien
 
 - **Content ids.** Native content is split into chunks (1 MiB by default). A JSON manifest lists the chunks' hashes; the content id is `vs1` + the base32 SHA-256 of the manifest. Nothing has to be trusted: clients check every manifest and chunk against its hash. Manifests can be signed by the creator's key.
 - **Sources in the id.** An id can carry fallbacks: `vs1…~yt:dQw4w9WgXcQ~ia:some-item`. Ids of external content are just the source: `yt:…`, `vimeo:…`, `ia:…`, `ipfs:…`, `url:…`. If no provider has native content, the client embeds the first fallback.
-- **Node references** pin the node's ML-DSA-87 key (or its legacy Ed25519 key), and `/v1/info` is signed by it, so a hijacked domain cannot impersonate a node.
+- **Node references** pin the node's ML-DSA-87 key (or its legacy Ed25519 key), and `/v1/info` is signed by it, so a hijacked domain cannot impersonate a node. Optionally, a node can also advertise its public URL(s) in a small Ethereum registry contract; clients that opt in cache the record and only move a node to a new URL after a trust delay (`urlTracker` in `/v1/info`). The node never holds a wallet key and the contract never holds ETH.
 - **Credits** are per node and never leave it. Clients pay providers per chunk and algorithm nodes per request (if they charge); nodes pay clients for services.
 - **Storage service.** Client nodes keep a long-poll open to the providers they store for, so providers can request chunks back even behind NAT.
 
 ## Repository layout
 
-`src/shared/` (wire types and commons) · `src/node/` (the server-node base: identity, ledger, accounts, payments, moderation — recently renamed from `src/commerce/`) · `src/provider/` · `src/algorithm/` · `src/client/` · `src/demo/` · `src/cli.ts` · `gui/` (React app + admin console) · `distribution/` (static web client) · `desktop/` · `mobile/` · `scripts/` · `examples/` · `tests/`. Full map: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+`src/shared/` (wire types and commons) · `src/node/` (the server-node base: identity, ledger, accounts, payments, moderation — recently renamed from `src/commerce/`) · `src/provider/` · `src/algorithm/` · `src/client/` · `src/demo/` · `src/cli.ts` · `gui/` (React app + admin console) · `distribution/` (static web client) · `desktop/` · `mobile/` · `ethereum/` (optional URL tracker contract) · `deploy/` (Docker/Kubernetes files) · `scripts/` · `examples/` · `tests/`. Full map: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Development
 
-`npm test` and `npm run typecheck` cover the nodes, tests and GUI; `npm run demo` runs the demo from source; `npm run build` compiles to `dist/` and `gui/dist/`. The full command table and the guide for navigating the code are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+`npm test` and `npm run typecheck` cover the nodes, tests and GUI; `npm run demo` runs the demo from source; `npm run build` compiles to `dist/` and `gui/dist/`. The full command table and the guide for navigating the code are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); the AI/operator quick guide is [AGENTS.md](AGENTS.md).
 
 ## Status and limits
 

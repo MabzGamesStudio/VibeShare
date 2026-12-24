@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { BaseNode, DEFAULT_NODE_TOR, type BaseConfig, type NodeOptions } from '../node/node.js';
 import { defaultEncryptionConfig } from '../shared/encryption.js';
+import { DEFAULT_URL_TRACKER_NODE_CONFIG } from '../shared/ethereum.js';
 import { defaultCryptoPaymentConfigs } from '../node/payments.js';
 import { balanceHeaders, balanceVersion, type Account } from '../node/ledger.js';
 import { buildManifestFromBuffer, chunkIdOf, contentIdOf, bytesCid, bytesMatchCid, bytesMatchManifest, mimeFromName, MiB, validateManifest, type Manifest, type ManifestMeta } from '../shared/content.js';
@@ -63,7 +64,8 @@ import {
   type BlobBackend,
 } from './storage/backends.js';
 import { basename } from 'node:path';
-import { convertVvsh, defaultVvshConfig, quoteVvsh, type VvshConvertPricing } from './vvsh.js';
+import { convertVvsh, defaultVvshConfig, defaultVvshConfigForHeight, quoteVvsh, type VvshConvertPricing } from './vvsh.js';
+import { APIFY_DEFAULTS, fetchApifyMediaUrl, renderApifyInput, type ApifyConfig } from './apify.js';
 import { defaultTiersConfig, TierManager, tierJob, withDefaultTiers, type TierState, type TiersConfig } from './tiers.js';
 import { vvshEncoderBackend, setTranscodeTracing } from './transcode.js';
 import {
@@ -81,6 +83,16 @@ import type { VvshConvertQuote, VvshHash } from '../shared/vvsh.js';
 import { parseVvshNode, pathToChunk } from '../shared/vvsh.js';
 import { canonicalJson, fromBase64url } from '../shared/encoding.js';
 import { fetchMime, fetchName, fetchTarget, looksLikeVideo, probeVideo, readResponseBytes, safeFetch, vvshNameFor, type FetchTarget } from './ingest.js';
+import type {
+  ProviderDownloadInitiator,
+  ProviderDownloadItem,
+  ProviderDownloadQueueAddResponse,
+  ProviderDownloadQueueView,
+  ProviderDownloadStatus,
+  ProviderDownloadType,
+  ProviderDownloadVvshRef,
+} from '../shared/protocol/downloads.js';
+import { AUTO_UPLOAD_DELEGATION_HEADER, decodeAutoUploadDelegation, encodeAutoUploadDelegation, verifyAutoUploadDelegation } from '../shared/delegation.js';
 
 export interface ProviderConfig extends BaseConfig {
   pricing: ProviderPricing & {
@@ -155,6 +167,12 @@ export interface ProviderConfig extends BaseConfig {
     maxBytes: number;
   };
   /**
+   * Optional Apify video-downloader hook for URL ingest. When enabled, page URLs are
+   * resolved by an Apify actor to a direct media URL, which this node then downloads
+   * through the normal safe-fetch path. The original URL stays the content source/id.
+   */
+  apify: ApifyConfig;
+  /**
    * Downloadable content copies that clients point here: a client gives a download URL
    * (and its cid) or a base URL, this node pulls content from it, and pays the client for
    * every download whose bytes hash to the cid exactly.
@@ -192,6 +210,7 @@ export function providerDefaults(): ProviderConfig {
     trustProxy: false,
     tor: { ...DEFAULT_NODE_TOR },
     transfers: { minSenderBalance: 1000 },
+    urlTracker: { ...DEFAULT_URL_TRACKER_NODE_CONFIG },
     encryption: defaultEncryptionConfig(),
     signup: { grant: 500, powBits: 0, anonymous: true, perIpPerHour: 30 },
     payments: [{ id: 'voucher', type: 'voucher' }, ...defaultCryptoPaymentConfigs()],
@@ -208,6 +227,7 @@ export function providerDefaults(): ProviderConfig {
     peering: { peers: [], acceptPush: true, sync: { enabled: false, intervalMs: 3_600_000, sendRatePerMin: 120, receiveRatePerMin: 120 } },
     contentUrls: { autoAccept: true, maxUrlsPerClient: 16, maxBaseUrlsPerClient: 4, creditPerDownload: 2 },
     contentFetch: { allowPrivateAddresses: false, timeoutMs: 30_000, maxRedirects: 5, maxBytes: 4 * 1024 * MiB },
+    apify: { ...APIFY_DEFAULTS },
     vvsh: { convert: { perMiB: 1, perChunk: 1, perRendition: 2, perPreview: 1 }, chunkPerMiB: 1, defaults: defaultVvshConfig() },
     tiers: defaultTiersConfig(),
     encoder: { ...DEFAULT_ENCODER_CONFIG },
@@ -334,6 +354,58 @@ interface FetchVvshResult {
   error?: string;
 }
 
+/** The fetch request fields shared by `/v1/content/fetch` and the download queue. */
+interface FetchIngestRequest {
+  url?: string;
+  name?: string;
+  title?: string;
+  meta?: ManifestMeta;
+  vvsh?: unknown;
+  config?: unknown;
+  createdAt?: string;
+  /** Queue downloads ask for one source-matched encoding; API callers keep the configured defaults. */
+  vvshAuto?: boolean;
+}
+
+/** Who is being charged and credited for a URL ingest. Operator mode charges nothing. */
+interface FetchIngestActor {
+  account?: Account;
+  uploader: string;
+  operator: boolean;
+}
+
+/** Live progress hooks used by the download queue; the synchronous API passes none. */
+interface FetchIngestHooks {
+  onResponse?: (info: { name: string; mime: string; type: ProviderDownloadType }) => void;
+  onProgress?: (
+    phase: 'downloading' | 'processing' | 'storing',
+    progress: number,
+    detail?: { downloadProgress?: number; processProgress?: number }
+  ) => void;
+  isCancelled?: () => boolean;
+}
+
+/** A queue row was deleted while its download was in flight. */
+class DownloadCancelledError extends Error {}
+
+interface FetchIngestResult {
+  id: string;
+  cid: string;
+  url: string;
+  finalUrl: string;
+  source: string;
+  name: string;
+  mime: string;
+  type: ProviderDownloadType;
+  size: number;
+  dataHash: string;
+  createdAt: string;
+  status: string;
+  costs: { download: number; storage: number; vvsh: number; total: number; balance?: number };
+  vvsh: FetchVvshResult;
+  announcements: FetchAnnouncement[];
+}
+
 export class ProviderNode extends BaseNode<ProviderConfig> {
   readonly store: ContentStore;
   readonly service: StorageService;
@@ -355,6 +427,10 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
   private vvshConverter: typeof convertVvsh = convertVvsh;
   /** Automatic .vvsh streams made by URL ingest, keyed by raw cid and build settings. */
   private fetchedVvsh = new Map<string, { rawCid: string; cid: string; id: string; name: string }>();
+  /** Persisted URL download queue (latest completed row + errors + active rows). */
+  private downloadQueue: JsonFile<{ items: ProviderDownloadItem[] }>;
+  private downloadWorkerRunning = false;
+  private downloadStop = false;
   private gcTimer: NodeJS.Timeout;
   private tierTimer: NodeJS.Timeout;
   private endpointTimer: NodeJS.Timeout;
@@ -376,6 +452,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     this.contentUrls = new JsonFile(this.path('content-urls.json'), () => ({ items: {} }));
     this.downloads = new JsonFile(this.path('downloads.json'), () => ({ items: {} }));
     this.suggestions = new JsonFile(this.path('suggestions.json'), () => ({ items: {} }));
+    this.downloadQueue = new JsonFile<{ items: ProviderDownloadItem[] }>(this.path('download-queue.json'), () => ({ items: [] }));
     this.service = new StorageService(
       this.path('storage-service.json'),
       this.ledger,
@@ -542,6 +619,45 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     if (!(Number(contentFetch.timeoutMs) > 0)) throw badRequest('contentFetch.timeoutMs must be a positive number');
     if (!Number.isInteger(contentFetch.maxRedirects) || contentFetch.maxRedirects < 0) throw badRequest('contentFetch.maxRedirects must be zero or a positive integer');
     if (!(Number(contentFetch.maxBytes) >= 0)) throw badRequest('contentFetch.maxBytes must be zero or a positive number');
+    if (config.apify?.enabled) {
+      const apify = config.apify;
+      if (typeof apify.apiToken !== 'string' || !apify.apiToken.trim()) {
+        throw badRequest('apify.apiToken is required when the Apify downloader is enabled');
+      }
+      if (!(Number(apify.maxWaitSeconds) > 0) || !Number.isFinite(Number(apify.maxWaitSeconds))) {
+        throw badRequest('apify.maxWaitSeconds must be a positive number');
+      }
+      if (!(Number(apify.pollMs) > 0) || !Number.isFinite(Number(apify.pollMs))) {
+        throw badRequest('apify.pollMs must be a positive number');
+      }
+      let apiBase: URL | undefined;
+      try {
+        apiBase = new URL(String(apify.apiBaseUrl ?? ''));
+      } catch {
+        apiBase = undefined;
+      }
+      if (!apiBase || (apiBase.protocol !== 'http:' && apiBase.protocol !== 'https:')) {
+        throw badRequest('apify.apiBaseUrl must be an http(s) URL');
+      }
+      // autoConfigure always uses the built-in actor/input/result field, so custom
+      // values may be anything the operator left in those fields. Only custom mode
+      // needs them to be valid.
+      if (!apify.autoConfigure) {
+        if (typeof apify.actorId !== 'string' || !apify.actorId.trim()) throw badRequest('apify.actorId is required when autoConfigure is false');
+        try {
+          renderApifyInput(String(apify.input ?? ''), { url: 'https://example.com/video', name: 'video' });
+        } catch (error) {
+          throw badRequest(`apify.input: ${(error as Error).message}`);
+        }
+        if (
+          typeof apify.resultField !== 'string' ||
+          !apify.resultField.trim() ||
+          apify.resultField.split('.').some((part) => !part.trim())
+        ) {
+          throw badRequest('apify.resultField must be a non-empty dotted field path');
+        }
+      }
+    }
     if (!isCompressionMode(config.storage.compression)) throw badRequest("storage.compression must be 'gzip', 'vvsh' or 'none'");
     const ids = new Set<string>();
     for (const backend of config.storage.backends) {
@@ -1690,148 +1806,189 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     return announcements;
   }
 
-  protected registerRoutes(): void {
-    const router = this.router;
-    registerRemovalRoutes(this);
-
-    // URL ingest: download http(s) content, save it under the content id derived from
-    // the bytes and the canonical URL source, and build a .vvsh stream when the bytes are
-    // a video. Registered before `/v1/content/:cid`: the static POST path cannot be
-    // shadowed by that GET, but static routes belong before parameter routes.
-    router.post('/v1/content/fetch', async (ctx) => {
-      const account = this.auth.require(ctx);
-      const body = await readJson<{
-        url?: string;
-        name?: string;
-        title?: string;
-        meta?: ManifestMeta;
-        vvsh?: unknown;
-        config?: unknown;
-        createdAt?: string;
-      }>(ctx.req, 1 * MiB);
-      if (body.meta !== undefined && (!body.meta || typeof body.meta !== 'object' || Array.isArray(body.meta))) {
-        throw badRequest('meta must be an object');
-      }
-      const target = fetchTarget(body.url);
-      const fetchConfig = this.config.contentFetch;
-      const upload = this.config.pricing.upload;
-      const maxBytes = Math.min(
-        fetchConfig.maxBytes > 0 ? fetchConfig.maxBytes : Number.MAX_SAFE_INTEGER,
-        upload.maxBytes > 0 ? upload.maxBytes : Number.MAX_SAFE_INTEGER
-      );
-      const fetched = await safeFetch(target, {
-        allowPrivateAddresses: fetchConfig.allowPrivateAddresses,
-        timeoutMs: fetchConfig.timeoutMs,
-        maxRedirects: fetchConfig.maxRedirects,
-      });
-      if (!fetched.response.ok) {
-        await fetched.response.body?.cancel().catch(() => undefined);
-        throw new HttpError(502, 'bad_gateway', `The URL answered HTTP ${fetched.response.status}`);
-      }
-      const data = await readResponseBytes(fetched.response, maxBytes);
-      if (!data.length) throw badRequest('The URL returned no content');
-
-      const name = fetchName(body.name, target.url);
-      const mime = fetchMime(fetched.response.headers.get('content-type'), name);
-      const videoCandidate = looksLikeVideo(mime, name);
-      const probe = videoCandidate ? await probeVideo(new Uint8Array(data)) : null;
-
-      const meta: ManifestMeta = { ...(body.meta ?? {}) };
-      if (typeof body.title === 'string' && body.title.trim() && !meta.title) meta.title = body.title.trim().slice(0, 300);
-      if (probe) {
-        meta.durationSeconds = probe.totalSeconds;
-        meta.format ??= 'video';
-      }
-
-      let requestedCreatedAt: string | undefined;
-      if (typeof body.createdAt === 'string') {
-        const when = Date.parse(body.createdAt);
-        if (Number.isNaN(when)) throw badRequest('createdAt must be an ISO date');
-        requestedCreatedAt = new Date(when).toISOString();
-      } else {
-        const lastModified = fetched.response.headers.get('last-modified');
-        if (lastModified && !Number.isNaN(Date.parse(lastModified))) requestedCreatedAt = new Date(lastModified).toISOString();
-      }
-      const createdAt = requestedCreatedAt ?? new Date().toISOString();
-
-      let vvshConfig: VvshBuildConfig | undefined;
-      let vvshQuote: VvshConvertQuote | undefined;
-      if (probe) {
-        try {
-          vvshConfig = this.fetchVvshConfig(body.vvsh ?? body.config, data.length, probe.totalSeconds);
-          vvshQuote = quoteVvsh(this.config.vvsh.convert, { bytes: data.length, totalSeconds: probe.totalSeconds, config: vvshConfig });
-        } catch (error) {
-          if (error instanceof HttpError) throw error;
-          throw badRequest(`Invalid vvsh settings: ${(error as Error).message}`);
-        }
-      }
-
-      const source = parseSource(target.source);
-      if (!source) throw badRequest('url could not be represented as a source');
-      // Reuse an earlier ingest of exactly these bytes/name/MIME/metadata from this URL:
-      // its content id is the stable one already published, and a retry costs nothing.
-      let rawManifest = this.findFetchedRaw(target.source, data, name, mime, meta, requestedCreatedAt);
-      if (!rawManifest) {
-        try {
-          rawManifest = await buildManifestFromBuffer(
-            data,
-            { name, mime, meta, sources: [target.source], createdAt },
-            (id, chunk) => this.store.putChunk(id, chunk)
-          );
-          validateManifest(rawManifest);
-        } catch (error) {
-          if ((error as Error).message.startsWith('Invalid manifest')) throw badRequest((error as Error).message);
-          throw error;
-        }
-      }
-      const rawCid = contentIdOf(rawManifest);
-      const rawId = withSources(rawCid, [source]);
-      const existingRaw = Boolean(this.store.getContent(rawCid));
-
-      const vvshName = vvshNameFor(name);
-      const vvshConfigKey = vvshConfig ? canonicalJson(vvshConfig) : '';
-      const vvshMeta: ManifestMeta | undefined =
-        probe && vvshConfig
-          ? {
-              ...meta,
-              durationSeconds: probe.totalSeconds,
-              format: meta.format ?? 'video',
-              x: { ...(meta.x ?? {}), sourceContentId: rawCid, vvshConfig: vvshConfigKey },
-            }
-          : undefined;
-      const vvshKey = vvshConfigKey ? `${rawCid}|${vvshConfigKey}` : '';
-      const cachedVvsh = vvshKey ? this.fetchedVvsh.get(vvshKey) : undefined;
-      const cachedVvshManifest = cachedVvsh ? this.store.getManifest(cachedVvsh.cid) : undefined;
-      const scannedVvsh = !cachedVvshManifest && vvshConfigKey ? this.findFetchedVvsh(rawCid, vvshConfigKey) : undefined;
-      const existingVvsh =
-        cachedVvsh && cachedVvshManifest
-          ? { cid: cachedVvsh.cid, id: cachedVvsh.id, name: cachedVvsh.name, manifest: cachedVvshManifest }
-          : scannedVvsh
-            ? { cid: scannedVvsh.cid, id: withSources(scannedVvsh.cid, [source]), name: scannedVvsh.manifest.name, manifest: scannedVvsh.manifest }
-            : undefined;
-
-      const downloadCost = existingRaw ? 0 : this.fetchDownloadPrice(account, data.length, rawCid);
-      const storageCost = existingRaw || upload.mode !== 'paid' ? 0 : Math.ceil((data.length / MiB) * upload.perMiB);
-      const vvshCost = probe && !existingVvsh ? vvshQuote?.credits ?? 0 : 0;
-      const required = downloadCost + storageCost + vvshCost;
-      const balance = this.ledger.get(account.id)?.balance ?? account.balance;
-      if (required > 0 && balance < required) {
-        throw new HttpError(402, 'payment_required', `Fetching and storing this URL costs ${required} credits`, {
-          price: required,
-          download: downloadCost,
-          storage: storageCost,
-          vvsh: vvshCost,
-        });
-      }
-
-      let downloadCharged = 0;
-      let storageCharged = 0;
-      let rawAdded = false;
+  /**
+   * Downloads and ingests one URL. Shared by the synchronous `/v1/content/fetch`
+   * endpoint and the download queue: the caller supplies an account (client/auto-upload,
+   * charged like a fetch) or operator mode (no charges, uploader `operator`, accepted
+   * without review like admin imports), plus optional progress/cancellation hooks.
+   */
+  private async ingestFetchedUrl(input: FetchIngestRequest, actor: FetchIngestActor, hooks?: FetchIngestHooks): Promise<FetchIngestResult> {
+    if (input.meta !== undefined && (!input.meta || typeof input.meta !== 'object' || Array.isArray(input.meta))) {
+      throw badRequest('meta must be an object');
+    }
+    const account = actor.operator ? undefined : actor.account;
+    const target = fetchTarget(input.url);
+    const fetchConfig = this.config.contentFetch;
+    const upload = this.config.pricing.upload;
+    const maxBytes = Math.min(
+      fetchConfig.maxBytes > 0 ? fetchConfig.maxBytes : Number.MAX_SAFE_INTEGER,
+      upload.maxBytes > 0 ? upload.maxBytes : Number.MAX_SAFE_INTEGER
+    );
+    const name = fetchName(input.name, target.url);
+    // Optional Apify hook: resolve the original page URL to a direct media URL first.
+    // The original URL is never fetched directly in this mode, and the resolved URL is
+    // fetched normally (never sent to Apify again) so the source/content id stays original.
+    let downloadTarget = target;
+    let usedApify = false;
+    if (this.config.apify?.enabled) {
+      if (hooks?.isCancelled?.()) throw new DownloadCancelledError();
+      let resultUrl: string;
       try {
-        if (!existingRaw) {
-          await this.store.addContent(rawManifest, account.id, this.config.review.enabled ? 'pending' : undefined);
-          rawAdded = true;
-          this.autoJob(rawCid, rawManifest);
+        const resolved = await fetchApifyMediaUrl(this.config.apify, target.url.href, { name, sourceUrl: target.url.href });
+        resultUrl = resolved.resultUrl;
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(502, 'apify_failed', `Apify downloader failed: ${(error as Error).message}`);
+      }
+      try {
+        downloadTarget = fetchTarget(resultUrl);
+      } catch (error) {
+        throw new HttpError(502, 'apify_failed', `Apify returned an unusable media URL: ${(error as Error).message}`);
+      }
+      usedApify = true;
+      if (hooks?.isCancelled?.()) throw new DownloadCancelledError();
+    }
+    const fetched = await safeFetch(downloadTarget, {
+      allowPrivateAddresses: fetchConfig.allowPrivateAddresses,
+      timeoutMs: fetchConfig.timeoutMs,
+      maxRedirects: fetchConfig.maxRedirects,
+    });
+    if (!fetched.response.ok) {
+      await fetched.response.body?.cancel().catch(() => undefined);
+      throw new HttpError(502, 'bad_gateway', `The URL answered HTTP ${fetched.response.status}`);
+    }
+    const mime = fetchMime(fetched.response.headers.get('content-type'), name);
+    // A video can arrive as application/octet-stream; the URL/name and later the probe
+    // decide. With Apify the media's URL name can reveal the format too, while the
+    // content source/name above remains the original URL. Set it before downloading so
+    // the queue row shows `video`, not `file`.
+    const mediaName = usedApify ? fetchName(input.name, downloadTarget.url) : name;
+    const videoCandidate = looksLikeVideo(mime, name) || looksLikeVideo(mime, mediaName);
+    const detectedType: ProviderDownloadType = videoCandidate
+      ? 'video'
+      : mime.startsWith('audio/')
+        ? 'audio'
+        : mime.startsWith('image/')
+          ? 'image'
+          : 'file';
+    hooks?.onResponse?.({ name, mime, type: detectedType });
+    const data = await readResponseBytes(fetched.response, maxBytes, (received, total) => {
+      if (hooks?.isCancelled?.()) return;
+      const downloadProgress = total && total > 0 ? Math.min(100, Math.round((received / total) * 100)) : undefined;
+      hooks?.onProgress?.(
+        'downloading',
+        downloadProgress === undefined ? 0 : Math.round(downloadProgress * 0.55),
+        downloadProgress === undefined ? undefined : { downloadProgress }
+      );
+    });
+    if (!data.length) throw badRequest('The URL returned no content');
+    if (hooks?.isCancelled?.()) throw new DownloadCancelledError();
+
+    const probe = videoCandidate ? await probeVideo(new Uint8Array(data)) : null;
+    if (probe) hooks?.onProgress?.('processing', 55, { processProgress: 0 });
+    else hooks?.onProgress?.('storing', 55);
+
+    const meta: ManifestMeta = { ...(input.meta ?? {}) };
+    if (typeof input.title === 'string' && input.title.trim() && !meta.title) meta.title = input.title.trim().slice(0, 300);
+    if (probe) {
+      meta.durationSeconds = probe.totalSeconds;
+      meta.format ??= 'video';
+    }
+
+    let requestedCreatedAt: string | undefined;
+    if (typeof input.createdAt === 'string') {
+      const when = Date.parse(input.createdAt);
+      if (Number.isNaN(when)) throw badRequest('createdAt must be an ISO date');
+      requestedCreatedAt = new Date(when).toISOString();
+    } else {
+      const lastModified = fetched.response.headers.get('last-modified');
+      if (lastModified && !Number.isNaN(Date.parse(lastModified))) requestedCreatedAt = new Date(lastModified).toISOString();
+    }
+    const createdAt = requestedCreatedAt ?? new Date().toISOString();
+
+    let vvshConfig: VvshBuildConfig | undefined;
+    let vvshQuote: VvshConvertQuote | undefined;
+    if (probe) {
+      try {
+        vvshConfig = input.vvshAuto
+          ? this.fetchVvshConfig({ bitrates: defaultVvshConfigForHeight(probe.height).bitrates }, data.length, probe.totalSeconds)
+          : this.fetchVvshConfig(input.vvsh ?? input.config, data.length, probe.totalSeconds);
+        vvshQuote = quoteVvsh(this.config.vvsh.convert, { bytes: data.length, totalSeconds: probe.totalSeconds, config: vvshConfig });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw badRequest(`Invalid vvsh settings: ${(error as Error).message}`);
+      }
+    }
+
+    const source = parseSource(target.source);
+    if (!source) throw badRequest('url could not be represented as a source');
+    // Reuse an earlier ingest of exactly these bytes/name/MIME/metadata from this URL:
+    // its content id is the stable one already published, and a retry costs nothing.
+    let rawManifest = this.findFetchedRaw(target.source, data, name, mime, meta, requestedCreatedAt);
+    if (!rawManifest) {
+      try {
+        rawManifest = await buildManifestFromBuffer(
+          data,
+          { name, mime, meta, sources: [target.source], createdAt },
+          (id, chunk) => this.store.putChunk(id, chunk)
+        );
+        validateManifest(rawManifest);
+      } catch (error) {
+        if ((error as Error).message.startsWith('Invalid manifest')) throw badRequest((error as Error).message);
+        throw error;
+      }
+    }
+    const rawCid = contentIdOf(rawManifest);
+    const rawId = withSources(rawCid, [source]);
+    const existingRaw = Boolean(this.store.getContent(rawCid));
+
+    const vvshName = vvshNameFor(name);
+    const vvshConfigKey = vvshConfig ? canonicalJson(vvshConfig) : '';
+    const vvshMeta: ManifestMeta | undefined =
+      probe && vvshConfig
+        ? {
+            ...meta,
+            durationSeconds: probe.totalSeconds,
+            format: meta.format ?? 'video',
+            x: { ...(meta.x ?? {}), sourceContentId: rawCid, vvshConfig: vvshConfigKey },
+          }
+        : undefined;
+    const vvshKey = vvshConfigKey ? `${rawCid}|${vvshConfigKey}` : '';
+    const cachedVvsh = vvshKey ? this.fetchedVvsh.get(vvshKey) : undefined;
+    const cachedVvshManifest = cachedVvsh ? this.store.getManifest(cachedVvsh.cid) : undefined;
+    const scannedVvsh = !cachedVvshManifest && vvshConfigKey ? this.findFetchedVvsh(rawCid, vvshConfigKey) : undefined;
+    const existingVvsh =
+      cachedVvsh && cachedVvshManifest
+        ? { cid: cachedVvsh.cid, id: cachedVvsh.id, name: cachedVvsh.name, manifest: cachedVvshManifest }
+        : scannedVvsh
+          ? { cid: scannedVvsh.cid, id: withSources(scannedVvsh.cid, [source]), name: scannedVvsh.manifest.name, manifest: scannedVvsh.manifest }
+          : undefined;
+
+    const downloadCost = existingRaw || !account ? 0 : this.fetchDownloadPrice(account, data.length, rawCid);
+    const storageCost = existingRaw || !account || upload.mode !== 'paid' ? 0 : Math.ceil((data.length / MiB) * upload.perMiB);
+    const vvshCost = probe && !existingVvsh && account ? vvshQuote?.credits ?? 0 : 0;
+    const required = downloadCost + storageCost + vvshCost;
+    const balance = account ? this.ledger.get(account.id)?.balance ?? account.balance : 0;
+    if (required > 0 && balance < required) {
+      throw new HttpError(402, 'payment_required', `Fetching and storing this URL costs ${required} credits`, {
+        price: required,
+        download: downloadCost,
+        storage: storageCost,
+        vvsh: vvshCost,
+      });
+    }
+    if (hooks?.isCancelled?.()) throw new DownloadCancelledError();
+
+    let downloadCharged = 0;
+    let storageCharged = 0;
+    let rawAdded = false;
+    try {
+      if (!existingRaw) {
+        const review = actor.operator ? undefined : this.config.review.enabled ? 'pending' : undefined;
+        await this.store.addContent(rawManifest, actor.uploader, review);
+        rawAdded = true;
+        this.autoJob(rawCid, rawManifest);
+        if (account) {
           const charged = this.charge(account, data.length, rawCid, 'content fetch');
           downloadCharged = charged.charged;
           if (storageCost > 0) {
@@ -1839,161 +1996,500 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
             storageCharged = storageCost;
           }
         }
-      } catch (error) {
-        if (storageCharged > 0) this.ledger.credit(account.id, storageCharged, 'content fetch refund', rawCid);
-        if (downloadCharged > 0) this.ledger.credit(account.id, downloadCharged, 'content fetch refund', rawCid);
-        if (rawAdded) await this.removeContent(rawCid).catch(() => undefined);
-        throw error;
       }
+    } catch (error) {
+      if (account && storageCharged > 0) this.ledger.credit(account.id, storageCharged, 'content fetch refund', rawCid);
+      if (account && downloadCharged > 0) this.ledger.credit(account.id, downloadCharged, 'content fetch refund', rawCid);
+      if (rawAdded) await this.removeContent(rawCid).catch(() => undefined);
+      throw error;
+    }
 
-      let vvshResult: FetchVvshResult;
-      let vvshCid: string | undefined;
-      let vvshManifest: Manifest | undefined;
-      if (!probe || !vvshConfig || !vvshQuote) {
-        vvshResult = {
-          status: 'skipped',
-          name: vvshName,
-          ...(videoCandidate ? { error: 'The response declared a video but its video track could not be parsed' } : {}),
-        };
-      } else if (existingVvsh) {
-        vvshCid = existingVvsh.cid;
-        vvshManifest = existingVvsh.manifest;
+    let vvshResult: FetchVvshResult;
+    let vvshCid: string | undefined;
+    let vvshManifest: Manifest | undefined;
+    if (!probe || !vvshConfig || !vvshQuote) {
+      vvshResult = {
+        status: 'skipped',
+        name: vvshName,
+        ...(videoCandidate ? { error: 'The response declared a video but its video track could not be parsed' } : {}),
+      };
+    } else if (existingVvsh) {
+      vvshCid = existingVvsh.cid;
+      vvshManifest = existingVvsh.manifest;
+      vvshResult = {
+        status: this.store.isPending(vvshCid) ? 'pending' : 'ready',
+        id: existingVvsh.id,
+        cid: vvshCid,
+        name: existingVvsh.name,
+        quote: vvshQuote,
+        charged: 0,
+        config: vvshConfig,
+      };
+    } else {
+      let vvshCharged = 0;
+      if (hooks?.isCancelled?.()) throw new DownloadCancelledError();
+      try {
+        const { manifest: built } = await this.vvshConverter(
+          data,
+          {
+            name: vvshName,
+            totalSeconds: probe.totalSeconds,
+            config: vvshConfig,
+            meta: vvshMeta,
+            sourceMime: mime,
+            createdAt: rawManifest.createdAt,
+            onProgress: (percent) => {
+              const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+              hooks?.onProgress?.('processing', Math.min(95, 55 + Math.round(clamped * 0.4)), { processProgress: clamped });
+            },
+          },
+          async (hash, bytes) => {
+            await this.store.putChunk(hash, Buffer.from(bytes));
+          }
+        );
+        vvshManifest = { ...built, sources: [target.source] };
+        validateManifest(vvshManifest);
+        vvshCid = contentIdOf(vvshManifest);
+        hooks?.onProgress?.('storing', 95, { processProgress: 100 });
+        const already = Boolean(this.store.getContent(vvshCid));
+        if (!already) {
+          if (account && vvshQuote.credits > 0) {
+            this.ledger.debit(account.id, vvshQuote.credits, 'vvsh convert', vvshName);
+            vvshCharged = vvshQuote.credits;
+          }
+          try {
+            const review = actor.operator ? undefined : this.config.review.enabled ? 'pending' : undefined;
+            await this.store.addContent(vvshManifest, actor.uploader, review);
+            this.autoJob(vvshCid, vvshManifest);
+          } catch (error) {
+            if (account && vvshCharged > 0) {
+              this.ledger.credit(account.id, vvshCharged, 'vvsh convert refund', vvshName);
+              vvshCharged = 0;
+            }
+            throw error;
+          }
+        }
+        const vvshId = withSources(vvshCid, [source]);
+        this.fetchedVvsh.set(vvshKey, { rawCid, cid: vvshCid, id: vvshId, name: vvshName });
         vvshResult = {
           status: this.store.isPending(vvshCid) ? 'pending' : 'ready',
-          id: existingVvsh.id,
+          id: vvshId,
           cid: vvshCid,
-          name: existingVvsh.name,
+          name: vvshName,
           quote: vvshQuote,
-          charged: 0,
+          charged: vvshCharged,
           config: vvshConfig,
         };
-      } else {
-        let vvshCharged = 0;
-        try {
-          const { manifest: built } = await this.vvshConverter(
-            data,
-            {
-              name: vvshName,
-              totalSeconds: probe.totalSeconds,
-              config: vvshConfig,
-              meta: vvshMeta,
-              sourceMime: mime,
-              createdAt: rawManifest.createdAt,
-            },
-            async (hash, bytes) => {
-              await this.store.putChunk(hash, Buffer.from(bytes));
-            }
-          );
-          vvshManifest = { ...built, sources: [target.source] };
-          validateManifest(vvshManifest);
-          vvshCid = contentIdOf(vvshManifest);
-          const already = Boolean(this.store.getContent(vvshCid));
-          if (!already) {
-            if (vvshQuote.credits > 0) {
-              this.ledger.debit(account.id, vvshQuote.credits, 'vvsh convert', vvshName);
-              vvshCharged = vvshQuote.credits;
-            }
-            try {
-              await this.store.addContent(vvshManifest, account.id, this.config.review.enabled ? 'pending' : undefined);
-              this.autoJob(vvshCid, vvshManifest);
-            } catch (error) {
-              if (vvshCharged > 0) {
-                this.ledger.credit(account.id, vvshCharged, 'vvsh convert refund', vvshName);
-                vvshCharged = 0;
-              }
-              throw error;
-            }
-          }
-          const vvshId = withSources(vvshCid, [source]);
-          this.fetchedVvsh.set(vvshKey, { rawCid, cid: vvshCid, id: vvshId, name: vvshName });
-          vvshResult = {
-            status: this.store.isPending(vvshCid) ? 'pending' : 'ready',
-            id: vvshId,
-            cid: vvshCid,
-            name: vvshName,
-            quote: vvshQuote,
-            charged: vvshCharged,
-            config: vvshConfig,
-          };
-        } catch (error) {
-          if (vvshCharged > 0) {
-            this.ledger.credit(account.id, vvshCharged, 'vvsh convert refund', vvshName);
-            vvshCharged = 0;
-          }
-          vvshManifest = undefined;
-          this.traces.trace('error', 'provider.node', 'content fetch vvsh failed', {
-            error: (error as Error).message,
-            data: this.traces.summarize({ url: target.text, cid: rawCid.slice(0, 16), name: vvshName }),
-          });
-          vvshResult = {
-            status: 'error',
-            name: vvshName,
-            quote: vvshQuote,
-            charged: vvshCharged,
-            config: vvshConfig,
-            error: (error as Error).message,
-          };
+      } catch (error) {
+        if (error instanceof DownloadCancelledError) throw error;
+        if (account && vvshCharged > 0) {
+          this.ledger.credit(account.id, vvshCharged, 'vvsh convert refund', vvshName);
+          vvshCharged = 0;
         }
+        vvshManifest = undefined;
+        this.traces.trace('error', 'provider.node', 'content fetch vvsh failed', {
+          error: (error as Error).message,
+          data: this.traces.summarize({ url: target.text, cid: rawCid.slice(0, 16), name: vvshName }),
+        });
+        vvshResult = {
+          status: 'error',
+          name: vvshName,
+          quote: vvshQuote,
+          charged: vvshCharged,
+          config: vvshConfig,
+          error: (error as Error).message,
+        };
       }
+    }
 
-      // For a video the derived .vvsh is announced first: both entries carry the URL
-      // source, and the algorithm resolves a source lookup to the first listed match,
-      // so a viewer following the URL lands on the chunked stream rather than the raw
-      // file. The raw file is still announced and is findable by its own id.
-      if (vvshManifest && vvshResult.id && vvshCid) {
-        vvshResult.announcements = await this.announceFetched(vvshManifest, vvshResult.id, target.source);
-      }
-      const announcements = await this.announceFetched(rawManifest, rawId, target.source);
-      const trusted = Boolean(
-        this.config.review.enabled && this.config.algorithmPeers?.autoAccept && this.config.algorithmPeers?.refs?.length
-      );
-      let rawAcceptedByAlgorithm = false;
-      if (trusted && this.store.isPending(rawCid)) {
-        const checked = await this.reviewWithAlgorithms(rawCid);
-        rawAcceptedByAlgorithm = checked.accepted;
-      }
-      if (vvshCid && !this.store.isPending(rawCid) && this.store.isPending(vvshCid)) await this.publishReviewed(vvshCid);
-      if (vvshCid) vvshResult.status = this.store.isPending(vvshCid) ? 'pending' : 'ready';
+    hooks?.onProgress?.('storing', 95, probe ? { processProgress: 100 } : undefined);
+    // For a video the derived .vvsh is announced first: both entries carry the URL
+    // source, and the algorithm resolves a source lookup to the first listed match,
+    // so a viewer following the URL lands on the chunked stream rather than the raw
+    // file. The raw file is still announced and is findable by its own id.
+    if (vvshManifest && vvshResult.id && vvshCid) {
+      vvshResult.announcements = await this.announceFetched(vvshManifest, vvshResult.id, target.source);
+    }
+    hooks?.onProgress?.('storing', 97);
+    const announcements = await this.announceFetched(rawManifest, rawId, target.source);
+    const trusted = Boolean(
+      !actor.operator && this.config.review.enabled && this.config.algorithmPeers?.autoAccept && this.config.algorithmPeers?.refs?.length
+    );
+    let rawAcceptedByAlgorithm = false;
+    if (trusted && this.store.isPending(rawCid)) {
+      const checked = await this.reviewWithAlgorithms(rawCid);
+      rawAcceptedByAlgorithm = checked.accepted;
+    }
+    if (vvshCid && !this.store.isPending(rawCid) && this.store.isPending(vvshCid)) await this.publishReviewed(vvshCid);
+    if (vvshCid) vvshResult.status = this.store.isPending(vvshCid) ? 'pending' : 'ready';
+    hooks?.onProgress?.('storing', 99);
 
-      const pending = this.store.isPending(rawCid);
-      this.traces.trace('basic', 'provider.node', 'content fetched from URL', {
-        data: this.traces.summarize({
-          cid: rawCid.slice(0, 16),
-          url: target.text,
-          bytes: data.length,
-          mime,
-          video: Boolean(probe),
-          vvsh: vvshResult.status,
-          download: downloadCharged,
-          storage: storageCharged,
-          vvshCharged: vvshResult.charged ?? 0,
-          review: pending ? 'pending' : 'accepted',
-          announcements: announcements.length,
-          rawAcceptedByAlgorithm,
-        }),
-      });
-      return {
-        id: rawId,
-        cid: rawCid,
+    const pending = this.store.isPending(rawCid);
+    this.traces.trace('basic', 'provider.node', 'content fetched from URL', {
+      data: this.traces.summarize({
+        cid: rawCid.slice(0, 16),
         url: target.text,
-        finalUrl: fetched.url.href,
-        source: target.source,
-        name,
+        bytes: data.length,
         mime,
-        size: data.length,
-        dataHash: bytesCid(data),
-        createdAt: rawManifest.createdAt,
-        status: pending ? 'pending' : 'ready',
-        costs: {
-          download: downloadCharged,
-          storage: storageCharged,
-          vvsh: vvshResult.charged ?? 0,
-          total: downloadCharged + storageCharged + (vvshResult.charged ?? 0),
-          balance: this.ledger.get(account.id)?.balance,
-        },
-        vvsh: vvshResult,
-        announcements,
+        video: Boolean(probe),
+        apify: usedApify,
+        vvsh: vvshResult.status,
+        download: downloadCharged,
+        storage: storageCharged,
+        vvshCharged: vvshResult.charged ?? 0,
+        review: pending ? 'pending' : 'accepted',
+        announcements: announcements.length,
+        rawAcceptedByAlgorithm,
+      }),
+    });
+    return {
+      id: rawId,
+      cid: rawCid,
+      url: target.text,
+      finalUrl: fetched.url.href,
+      source: target.source,
+      name,
+      mime,
+      type: detectedType,
+      size: data.length,
+      dataHash: bytesCid(data),
+      createdAt: rawManifest.createdAt,
+      status: pending ? 'pending' : 'ready',
+      costs: {
+        download: downloadCharged,
+        storage: storageCharged,
+        vvsh: vvshResult.charged ?? 0,
+        total: downloadCharged + storageCharged + (vvshResult.charged ?? 0),
+        balance: account ? this.ledger.get(account.id)?.balance : undefined,
+      },
+      vvsh: vvshResult,
+      announcements,
+    };
+  }
+
+  /** Re-numbers queue rows 1-based in their current order. */
+  private normalizeDownloadQueue(): void {
+    this.downloadQueue.data.items.forEach((item, index) => {
+      item.order = index + 1;
+    });
+  }
+
+  /** The admin/client view of the persisted queue. */
+  private downloadQueueView(): ProviderDownloadQueueView {
+    this.normalizeDownloadQueue();
+    const items = this.downloadQueue.data.items;
+    const completed = items
+      .filter((item) => item.status === 'completed')
+      .sort((a, b) => Date.parse(b.completedAt ?? '') - Date.parse(a.completedAt ?? ''));
+    const latest = completed[0];
+    return {
+      items,
+      total: items.length,
+      running: this.downloadWorkerRunning,
+      ...(latest ? { latestCompletedId: latest.id } : {}),
+    };
+  }
+
+  /** Validates the common `{urls: string[]}` queue request shape. */
+  private downloadQueueUrls(value: unknown): string[] {
+    if (!Array.isArray(value)) throw badRequest('urls must be a list of http(s) URLs');
+    if (value.length > 100) throw badRequest('At most 100 URLs can be queued at once');
+    return value.map((entry) => String(entry ?? ''));
+  }
+
+  /**
+   * Appends valid URLs to the queue. Invalid/unsupported URLs and duplicates of active
+   * rows are reported in `skipped`; one bad URL never rejects the rest of the batch.
+   */
+  private addDownloadQueueUrls(urls: string[], initiator: ProviderDownloadInitiator): ProviderDownloadQueueAddResponse {
+    const added: string[] = [];
+    const skipped: { url: string; reason: string }[] = [];
+    const seen = new Set<string>();
+    for (const raw of urls) {
+      const original = String(raw ?? '').trim();
+      if (!original) {
+        skipped.push({ url: original, reason: 'empty URL' });
+        continue;
+      }
+      let target: FetchTarget;
+      try {
+        target = fetchTarget(original);
+      } catch (error) {
+        skipped.push({ url: original, reason: (error as Error).message });
+        continue;
+      }
+      const url = target.text;
+      if (seen.has(url)) {
+        skipped.push({ url: original, reason: 'duplicate URL in this request' });
+        continue;
+      }
+      seen.add(url);
+      const active = this.downloadQueue.data.items.some(
+        (item) => item.url === url && (item.status === 'queued' || item.status === 'downloading' || item.status === 'processing' || item.status === 'storing')
+      );
+      if (active) {
+        skipped.push({ url: original, reason: 'already queued' });
+        continue;
+      }
+      const item: ProviderDownloadItem = {
+        id: randomId('dq-', 10),
+        url,
+        type: 'auto',
+        status: 'queued',
+        progress: 0,
+        order: this.downloadQueue.data.items.length + 1,
+        initiator: { ...initiator },
+        name: fetchName(undefined, target.url),
+        createdAt: new Date().toISOString(),
       };
+      this.downloadQueue.data.items.push(item);
+      added.push(url);
+    }
+    if (added.length) {
+      this.normalizeDownloadQueue();
+      this.downloadQueue.changed();
+      this.startDownloadWorker();
+    }
+    return { ...this.downloadQueueView(), added, skipped };
+  }
+
+  /** Persisted reorder: named rows first in that order, unmentioned rows keep their relative order. */
+  private reorderDownloadQueue(ids: string[]): ProviderDownloadQueueView {
+    const current = this.downloadQueue.data.items;
+    const seen = new Set<string>();
+    const order: ProviderDownloadItem[] = [];
+    for (const raw of ids) {
+      const id = String(raw ?? '').trim();
+      if (!id || seen.has(id)) continue;
+      const item = current.find((entry) => entry.id === id);
+      if (!item) continue;
+      seen.add(id);
+      order.push(item);
+    }
+    for (const item of current) if (!seen.has(item.id)) order.push(item);
+    this.downloadQueue.data.items = order;
+    this.normalizeDownloadQueue();
+    this.downloadQueue.changed();
+    return this.downloadQueueView();
+  }
+
+  /** Removes a row; an in-flight lookup notices it is gone and is not re-added. */
+  private removeDownloadQueueItem(id: string): ProviderDownloadQueueView {
+    const before = this.downloadQueue.data.items.length;
+    this.downloadQueue.data.items = this.downloadQueue.data.items.filter((item) => item.id !== id);
+    if (this.downloadQueue.data.items.length !== before) {
+      this.normalizeDownloadQueue();
+      this.downloadQueue.changed();
+    }
+    return this.downloadQueueView();
+  }
+
+  private startDownloadWorker(): void {
+    if (this.downloadWorkerRunning) return;
+    this.downloadStop = false;
+    void this.runDownloadQueue().catch((error) => log.warn('download queue:', error));
+  }
+
+  /** On startup: in-flight rows become queued again and processing resumes in order. */
+  private resumeDownloadQueue(): void {
+    let changed = false;
+    for (const item of this.downloadQueue.data.items) {
+      if (item.status === 'downloading' || item.status === 'processing' || item.status === 'storing') {
+        item.status = 'queued';
+        item.progress = 0;
+        delete item.downloadProgress;
+        delete item.processProgress;
+        delete item.startedAt;
+        delete item.completedAt;
+        delete item.error;
+        changed = true;
+      }
+    }
+    // Only the newest completed row survives a reload, even if an older file has more.
+    const completed = this.downloadQueue.data.items
+      .filter((item) => item.status === 'completed')
+      .sort((a, b) => Date.parse(b.completedAt ?? '') - Date.parse(a.completedAt ?? ''));
+    const keep = completed[0]?.id;
+    if (completed.length > 1) {
+      this.downloadQueue.data.items = this.downloadQueue.data.items.filter((item) => item.status !== 'completed' || item.id === keep);
+      changed = true;
+    }
+    if (changed) {
+      this.normalizeDownloadQueue();
+      this.downloadQueue.changed();
+    }
+    this.startDownloadWorker();
+  }
+
+  /** Sequential worker: one queued row at a time, in persisted order. */
+  private async runDownloadQueue(): Promise<void> {
+    if (this.downloadWorkerRunning) return;
+    this.downloadWorkerRunning = true;
+    try {
+      while (!this.downloadStop) {
+        const item = this.downloadQueue.data.items.find((entry) => entry.status === 'queued');
+        if (!item) break;
+        await this.processDownloadQueueItem(item);
+      }
+    } finally {
+      this.downloadWorkerRunning = false;
+      this.normalizeDownloadQueue();
+      this.downloadQueue.changed();
+    }
+  }
+
+  private downloadQueueVvsh(vvsh: FetchVvshResult): ProviderDownloadVvshRef {
+    return {
+      status: vvsh.status,
+      ...(vvsh.id ? { id: vvsh.id } : {}),
+      ...(vvsh.cid ? { cid: vvsh.cid } : {}),
+      ...(vvsh.name ? { name: vvsh.name } : {}),
+      ...(vvsh.quote ? { quote: vvsh.quote } : {}),
+      ...(vvsh.error ? { error: vvsh.error } : {}),
+    };
+  }
+
+  /** One queue row: download, optional source-matched .vvsh conversion, latest-completed pruning. */
+  private async processDownloadQueueItem(item: ProviderDownloadItem): Promise<void> {
+    const present = () => this.downloadQueue.data.items.includes(item);
+    if (!present()) return;
+    item.status = 'downloading';
+    item.startedAt = new Date().toISOString();
+    delete item.completedAt;
+    delete item.error;
+    delete item.downloadProgress;
+    delete item.processProgress;
+    item.progress = 0;
+    this.downloadQueue.changed();
+
+    const operator = item.initiator.via === 'operator';
+    const account = operator ? undefined : item.initiator.account ? this.ledger.get(item.initiator.account) : undefined;
+    try {
+      if (!operator && !account) throw new Error('The provider account for this download no longer exists');
+      const result = await this.ingestFetchedUrl(
+        { url: item.url, vvshAuto: true },
+        { account, uploader: operator ? 'operator' : account!.id, operator },
+        {
+          isCancelled: () => !present(),
+          onResponse: ({ name, type }) => {
+            if (!present()) return;
+            item.name = name;
+            item.type = type;
+            item.status = 'downloading';
+            this.downloadQueue.changed();
+          },
+          onProgress: (phase, progress, detail) => {
+            if (!present()) return;
+            const clamped = Math.max(0, Math.min(99, Math.round(progress)));
+            item.status = phase;
+            item.progress = Math.max(item.progress, clamped);
+            if (detail?.downloadProgress !== undefined) {
+              item.downloadProgress = Math.max(0, Math.min(100, Math.round(detail.downloadProgress)));
+            }
+            if (detail?.processProgress !== undefined) {
+              item.processProgress = Math.max(0, Math.min(100, Math.round(detail.processProgress)));
+            }
+            this.downloadQueue.changed();
+          },
+        }
+      );
+      if (!present()) return;
+      item.name = result.name;
+      item.type = result.type;
+      item.rawCid = result.cid;
+      item.cid = result.vvsh?.cid ?? result.cid;
+      item.vvsh = this.downloadQueueVvsh(result.vvsh);
+      item.status = 'completed';
+      item.progress = 100;
+      item.downloadProgress = 100;
+      if (result.type === 'video') item.processProgress = 100;
+      item.completedAt = new Date().toISOString();
+      // Latest-completed rule: a newly completed row replaces every older completed row.
+      this.downloadQueue.data.items = this.downloadQueue.data.items.filter(
+        (other) => other.id === item.id || other.status !== 'completed'
+      );
+      this.normalizeDownloadQueue();
+      this.downloadQueue.changed();
+    } catch (error) {
+      if (error instanceof DownloadCancelledError) return;
+      if (!present()) return;
+      item.status = 'error';
+      item.error = (error as Error).message;
+      item.completedAt = new Date().toISOString();
+      this.downloadQueue.changed();
+    }
+  }
+
+  protected registerRoutes(): void {
+    const router = this.router;
+    registerRemovalRoutes(this);
+
+    // Content download queue. Admin rows are operator downloads (no charges, uploader
+    // `operator`); the public POST accepts a client account or a signed auto-upload
+    // delegation that charges the provider key account. Static routes precede
+    // `/v1/content/:cid` and `/v1/admin/content/:cid` parameter routes.
+    router.get('/v1/admin/content/queue', (ctx) => {
+      this.requireAdmin(ctx);
+      return this.downloadQueueView();
+    });
+    router.post('/v1/admin/content/queue', async (ctx) => {
+      this.requireAdmin(ctx);
+      const body = await readJson<{ urls?: unknown }>(ctx.req, 1 * MiB);
+      return this.addDownloadQueueUrls(this.downloadQueueUrls(body.urls), { via: 'operator' });
+    });
+    router.put('/v1/admin/content/queue/order', async (ctx) => {
+      this.requireAdmin(ctx);
+      const body = await readJson<{ ids?: unknown }>(ctx.req);
+      if (!Array.isArray(body.ids)) throw badRequest('ids must be a list of queue ids');
+      return this.reorderDownloadQueue(body.ids.map((id) => String(id ?? '')));
+    });
+    router.delete('/v1/admin/content/queue/:id', (ctx) => {
+      this.requireAdmin(ctx);
+      return this.removeDownloadQueueItem(ctx.params.id);
+    });
+    router.post('/v1/content/queue', async (ctx) => {
+      // A signed auto-upload delegation travels in the JSON body: a post-quantum
+      // delegation is ~14 KB and does not fit in an HTTP header. A client account uses
+      // the normal bearer auth. The header remains a fallback only for compact callers.
+      const body = await readJson<{ urls?: unknown; delegation?: unknown }>(ctx.req, 1 * MiB);
+      const candidate = body.delegation;
+      const header = ctx.req.headers[AUTO_UPLOAD_DELEGATION_HEADER];
+      const rawHeader = Array.isArray(header) ? header[0] : header;
+      const delegation =
+        candidate !== undefined
+          ? candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+            ? decodeAutoUploadDelegation(
+                encodeAutoUploadDelegation(candidate as Parameters<typeof encodeAutoUploadDelegation>[0])
+              )
+            : null
+          : rawHeader !== undefined
+            ? decodeAutoUploadDelegation(rawHeader)
+            : undefined;
+      let initiator: ProviderDownloadInitiator;
+      if (delegation !== undefined) {
+        if (!delegation) throw forbidden('Invalid auto-upload delegation');
+        const problem = verifyAutoUploadDelegation(delegation, { provider: this.identity.id });
+        if (problem) throw forbidden(problem);
+        const account = this.ledger.get(delegation.account);
+        if (!account || account.kind !== 'key') throw forbidden('The auto-upload delegation account is not a key account on this provider');
+        initiator = { via: 'auto-upload', account: delegation.account, algorithm: delegation.algorithm, user: delegation.user };
+      } else {
+        const account = this.auth.require(ctx);
+        initiator = { via: 'client', account: account.id };
+      }
+      return this.addDownloadQueueUrls(this.downloadQueueUrls(body.urls), initiator);
+    });
+
+    // URL ingest: download http(s) content, save it under the content id derived from
+    // the bytes and the canonical URL source, and build a .vvsh stream when the bytes are
+    // a video. Registered before `/v1/content/:cid`: the static POST path cannot be
+    // shadowed by that GET, but static routes belong before parameter routes.
+    router.post('/v1/content/fetch', async (ctx) => {
+      const account = this.auth.require(ctx);
+      const body = await readJson<FetchIngestRequest>(ctx.req, 1 * MiB);
+      const result = await this.ingestFetchedUrl({ ...body, vvshAuto: false }, { account, uploader: account.id, operator: false });
+      const { type: _type, ...response } = result;
+      return response;
     });
 
     router.get('/v1/content/:cid', async (ctx) => {
@@ -3755,6 +4251,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
 
   async start(): Promise<void> {
     await super.start();
+    this.resumeDownloadQueue();
     this.startSync();
     // Refresh every holder's status right away (async — startup never waits for it):
     // stale rows and old one-strike damage heal without waiting for the next schedule.
@@ -3776,6 +4273,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
   }
 
   async stop(): Promise<void> {
+    this.downloadStop = true;
     this.stopSync();
     clearInterval(this.gcTimer);
     clearInterval(this.reviewSyncTimer);
@@ -3791,6 +4289,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     this.store.flush();
     this.uploads.flush();
     this.suggestions.flush();
+    this.downloadQueue.flush();
     this.service.flush();
   }
 }

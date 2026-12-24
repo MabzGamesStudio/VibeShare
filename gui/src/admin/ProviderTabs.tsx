@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
-import { UploadCloud } from 'lucide-react';
-import { CopyButton, Loading, Modal, StatusDot, Switch } from '../components/ui';
-import { formatBytes, timeAgo } from '../util';
+import { ArrowDown, ArrowUp, Menu, RefreshCw, Trash2, UploadCloud } from 'lucide-react';
+import { CopyButton, Loading, Modal, Spinner, StatusDot, Switch } from '../components/ui';
+import { formatBytes, shortId, timeAgo } from '../util';
 import { admin, adminBytes, adminUpload, message } from './api';
 import { ListControls, Pager, Sentinel, useConsoleList } from './paging';
 import { parseVvshNode, type VvshFile, type VvshNode } from '../../../src/shared/vvsh.js';
@@ -10,6 +10,14 @@ import { assembleVvshWebm, normalizeVvshWebmChunk } from '../../../src/shared/vv
 import { useToast } from './AdminApp';
 import { ManualContentSync } from './ManualContentSync';
 import { StorageJobs } from './StorageJobs';
+import type {
+  ProviderDownloadInitiator,
+  ProviderDownloadItem,
+  ProviderDownloadQueueAddResponse,
+  ProviderDownloadQueueView,
+  ProviderDownloadStatus,
+  ProviderDownloadType,
+} from '../../../src/shared/protocol/downloads.js';
 import { freeSlots, holderState, jobOutcomeLong, jobTags } from './job-state';
 
 type CompressionMode = 'gzip' | 'vvsh' | 'none';
@@ -2044,9 +2052,475 @@ function Tiers() {
   );
 }
 
+
+// -------------------------------------------------------------- download queue
+
+// Poll the provider's queue while this page is open: rows are added by clients and
+// auto-uploaders elsewhere, so an operator who only ever watches this tab still sees them.
+const QUEUE_POLL_MS = 1800;
+
+const QUEUE_STATUS_LABEL: Record<ProviderDownloadStatus, string> = {
+  queued: 'Queued',
+  downloading: 'Downloading',
+  processing: 'Encoding .vvsh',
+  storing: 'Storing',
+  completed: 'Completed',
+  error: 'Failed',
+};
+
+const QUEUE_STATUS_TONE: Record<ProviderDownloadStatus, string> = {
+  queued: '',
+  downloading: 'accent',
+  processing: 'accent',
+  storing: 'accent',
+  completed: 'ok',
+  error: 'danger',
+};
+
+const QUEUE_TYPE_LABEL: Record<ProviderDownloadType, string> = {
+  auto: 'Detecting…',
+  video: 'Video',
+  audio: 'Audio',
+  image: 'Image',
+  file: 'File',
+};
+
+function queueUrlsFromText(text: string): string[] {
+  return text
+    .split(/[\n,]+/)
+    .map((url) => url.trim())
+    .filter(Boolean);
+}
+
+function percent(value: number | undefined): number {
+  return Math.max(0, Math.min(100, Math.round(value ?? 0)));
+}
+
+/** Who submitted a row, in the operator's terms: operator, client account, or auto-uploader. */
+function QueueInitiator({ initiator }: { initiator: ProviderDownloadInitiator }) {
+  if (initiator.via === 'operator') return <span>Operator</span>;
+  if (initiator.via === 'client') {
+    return (
+      <span title={initiator.account}>
+        Client account
+        {initiator.account ? (
+          <>
+            {' '}
+            · <span className="mono">{shortId(initiator.account, 12)}</span>
+          </>
+        ) : null}
+      </span>
+    );
+  }
+  return (
+    <span>
+      Auto-upload
+      {initiator.algorithm ? (
+        <>
+          {' '}
+          · algorithm <span className="mono" title={initiator.algorithm}>{shortId(initiator.algorithm, 12)}</span>
+        </>
+      ) : null}
+      {initiator.user ? (
+        <>
+          {' '}
+          · user <span className="mono" title={initiator.user}>{shortId(initiator.user, 12)}</span>
+        </>
+      ) : null}
+    </span>
+  );
+}
+
+/** One row's extra detail line: phase progress, the completed cid, or why it failed. */
+function queueRowDetail(item: ProviderDownloadItem): string {
+  if (item.status === 'downloading') {
+    return item.downloadProgress !== undefined ? `Download ${percent(item.downloadProgress)}%` : 'Downloading the URL';
+  }
+  if (item.status === 'processing') {
+    return item.processProgress !== undefined ? `VVSH encoding ${percent(item.processProgress)}%` : 'Encoding the video into .vvsh';
+  }
+  if (item.status === 'storing') return 'Storing the content on this node';
+  if (item.status === 'queued') return 'Waiting its turn';
+  return '';
+}
+
+/** Content → Download queue: operator-entered URLs the provider fetches (and encodes) in order. */
+function DownloadQueue() {
+  const [queue, setQueue] = useState<ProviderDownloadQueueView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [urls, setUrls] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [addResult, setAddResult] = useState<{ added: number; skipped: { url: string; reason: string }[] } | null>(null);
+  // Drag reorder: only the grip starts a drag, and a drop on the dragged row itself is
+  // ignored. The row stays plain text so URLs and labels can be selected normally.
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
+  const [toast, show] = useToast();
+
+  const load = useCallback(async (isAlive: () => boolean = () => true) => {
+    try {
+      const view = await admin<ProviderDownloadQueueView>('/v1/admin/content/queue');
+      if (!isAlive()) return;
+      setQueue(view);
+      setLoadError(null);
+    } catch (error) {
+      if (isAlive()) setLoadError(message(error));
+    }
+  }, []);
+
+  // Poll while mounted. The recursive timeout waits for each answer, so a slow node never
+  // stacks requests, and unmounting clears the one timer that could still fire.
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      await load(() => active);
+      if (active) timer = setTimeout(() => void tick(), QUEUE_POLL_MS);
+    };
+    void tick();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [load]);
+
+  const items = queue?.items ?? [];
+  const pendingUrls = queueUrlsFromText(urls);
+  const total = queue?.total ?? items.length;
+  const running = queue
+    ? queue.running || items.some((item) => item.status === 'downloading' || item.status === 'processing' || item.status === 'storing')
+    : false;
+
+  const add = async () => {
+    if (!pendingUrls.length || adding) return;
+    setAdding(true);
+    setActionError(null);
+    setAddResult(null);
+    try {
+      const response = await admin<ProviderDownloadQueueAddResponse>('/v1/admin/content/queue', { body: { urls: pendingUrls } });
+      const { added, skipped, ...view } = response;
+      const addedUrls = added ?? [];
+      const skippedUrls = skipped ?? [];
+      setQueue(view);
+      setAddResult({ added: addedUrls.length, skipped: skippedUrls });
+      // Leave rejected URLs in the box so they can be fixed; everything accepted clears.
+      setUrls(skippedUrls.map((entry) => entry.url).join(', '));
+      setLoadError(null);
+      show(
+        `Added ${addedUrls.length} URL${addedUrls.length === 1 ? '' : 's'} to the download queue${
+          skippedUrls.length ? `; ${skippedUrls.length} skipped` : ''
+        }`
+      );
+    } catch (error) {
+      const detail = message(error);
+      setActionError(detail);
+      show(detail);
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  /** Persists one order; shared by the up/down buttons and drag-and-drop. */
+  const saveOrder = async (ids: string[]) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      const view = await admin<ProviderDownloadQueueView>('/v1/admin/content/queue/order', { method: 'PUT', body: { ids } });
+      setQueue(view);
+      show('Download queue order saved');
+    } catch (error) {
+      const detail = message(error);
+      setActionError(detail);
+      show(detail);
+      await load();
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const reorder = (index: number, delta: number) => {
+    const target = index + delta;
+    if (target < 0 || target >= items.length || actionBusy) return;
+    const ids = items.map((item) => item.id);
+    [ids[index], ids[target]] = [ids[target], ids[index]];
+    void saveOrder(ids);
+  };
+
+  /** Moves the dragged row to the target row's position; dropping on itself is a no-op. */
+  const reorderFromDrop = (sourceId: string, targetId: string) => {
+    if (actionBusy || sourceId === targetId) return;
+    const from = items.findIndex((item) => item.id === sourceId);
+    const to = items.findIndex((item) => item.id === targetId);
+    if (from < 0 || to < 0) return;
+    const ids = items.map((item) => item.id);
+    const [moved] = ids.splice(from, 1);
+    ids.splice(to, 0, moved);
+    void saveOrder(ids);
+  };
+
+  const clearDrag = () => {
+    setDragId(null);
+    setDropTargetId(null);
+  };
+
+  const remove = async (item: ProviderDownloadItem) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      const view = await admin<ProviderDownloadQueueView>(`/v1/admin/content/queue/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+      setQueue(view);
+      show('Removed URL from the download queue');
+    } catch (error) {
+      const detail = message(error);
+      setActionError(detail);
+      show(detail);
+      await load();
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  return (
+    <div className="form-stack queue-page">
+      {toast && <div className="banner info small">{toast}</div>}
+      <div className="row between queue-head">
+        <div>
+          <h2>Download queue</h2>
+          <p className="small muted">
+            URLs this provider downloads in order; videos are encoded into .vvsh and stored in the catalog. Add URLs manually below, or let
+            clients and auto-uploaders submit them.
+          </p>
+        </div>
+        <div className="row queue-head-status">
+          <span className="badge" aria-live="polite">
+            {queue ? `${total} item${total === 1 ? '' : 's'} in queue` : 'Loading queue…'}
+          </span>
+          {running ? (
+            <span className="badge accent queue-running">
+              <Spinner /> Running
+            </span>
+          ) : (
+            <span className="badge">Idle</span>
+          )}
+          <button type="button" className="small icon" onClick={() => void load()} aria-label="Refresh download queue" title="Refresh">
+            <RefreshCw size={14} />
+          </button>
+        </div>
+      </div>
+
+      {loadError && (
+        <div className="banner danger small row between queue-error-banner">
+          <span>The queue could not be refreshed: {loadError}</span>
+          <button type="button" className="small" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      <div className="card form-stack">
+        <form
+          className="queue-add"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void add();
+          }}
+        >
+          <label className="field">
+            Add URLs to the queue
+            <div className="queue-add-row">
+              <textarea
+                value={urls}
+                rows={2}
+                placeholder="https://example.com/clip.mp4, https://example.com/album.wav"
+                aria-label="URLs to add to the download queue"
+                onChange={(e) => setUrls(e.target.value)}
+              />
+              <button type="submit" className="primary" disabled={adding || actionBusy || !pendingUrls.length}>
+                {adding ? 'Adding…' : 'Add URLs'}
+              </button>
+            </div>
+            <span className="hint">
+              Comma-separated or one per line. Each URL is downloaded once, in queue order; duplicate or invalid URLs are reported below.
+            </span>
+          </label>
+        </form>
+
+        {(addResult || actionError) && (
+          <div aria-live="polite">
+            {addResult && (
+              <div className={`banner small ${addResult.skipped.length ? 'warn' : 'info'}`}>
+                Added {addResult.added} URL{addResult.added === 1 ? '' : 's'}.
+                {addResult.skipped.length > 0 && (
+                  <div style={{ marginTop: 4 }}>
+                    Skipped {addResult.skipped.length}:{' '}
+                    {addResult.skipped.map((entry) => `${entry.url} (${entry.reason})`).join('; ')}
+                  </div>
+                )}
+              </div>
+            )}
+            {actionError && <div className="banner danger small">Could not update the queue: {actionError}</div>}
+          </div>
+        )}
+
+        {!queue ? (
+          loadError ? null : <Loading />
+        ) : items.length === 0 ? (
+          <div className="card muted small queue-empty">
+            The queue is empty. Add URLs above; operators can also add a URL from the Content page and clients can submit them from their
+            Content providers section.
+          </div>
+        ) : (
+          <div className="queue-list">
+            {items.map((item, index) => {
+              // Only the row named by latestCompletedId is the latest completion; older
+              // completed rows (if an older node ever exposes one) must not claim the cid.
+              const completesLatest = item.status === 'completed' && (!queue.latestCompletedId || item.id === queue.latestCompletedId);
+              const showCid = completesLatest && Boolean(item.cid);
+              const statusLabel = item.status === 'completed' && !completesLatest ? 'Stored' : QUEUE_STATUS_LABEL[item.status] ?? item.status;
+              const detail = queueRowDetail(item);
+              return (
+                <div
+                  key={item.id}
+                  className={`queue-row ${item.status === 'error' ? 'failed' : ''} ${dragId === item.id ? 'dragging' : ''} ${
+                    dropTargetId === item.id ? 'drop-target' : ''
+                  }`}
+                  onDragOver={(event) => {
+                    if (!dragId) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = 'move';
+                    setDropTargetId((current) => (current === item.id || dragId === item.id ? null : item.id));
+                  }}
+                  onDragLeave={(event) => {
+                    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                    setDropTargetId((current) => (current === item.id ? null : current));
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const sourceId = dragId;
+                    clearDrag();
+                    if (!sourceId || sourceId === item.id) return;
+                    void reorderFromDrop(sourceId, item.id);
+                  }}
+                >
+                  <div className="queue-order">
+                    {/* Only this grip is draggable; the row and its link must keep supporting
+                        normal text selection. The up/down buttons remain the keyboard path. */}
+                    <span
+                      className="queue-grip"
+                      draggable
+                      title="Drag to reorder"
+                      aria-label="Drag to reorder"
+                      onDragStart={(event) => {
+                        if (actionBusy) {
+                          event.preventDefault();
+                          return;
+                        }
+                        event.stopPropagation();
+                        event.dataTransfer.effectAllowed = 'move';
+                        event.dataTransfer.setData('text/plain', item.id);
+                        setDragId(item.id);
+                        setDropTargetId(null);
+                      }}
+                      onDragEnd={clearDrag}
+                    >
+                      <Menu size={16} />
+                    </span>
+                    <span className="queue-index" title="Queue order">
+                      {item.order ?? index + 1}
+                    </span>
+                    <button
+                      type="button"
+                      className="ghost icon small"
+                      disabled={index === 0 || actionBusy}
+                      onClick={() => void reorder(index, -1)}
+                      aria-label={`Move ${item.name ?? item.url} up`}
+                      title="Move up"
+                    >
+                      <ArrowUp size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost icon small"
+                      disabled={index === items.length - 1 || actionBusy}
+                      onClick={() => void reorder(index, 1)}
+                      aria-label={`Move ${item.name ?? item.url} down`}
+                      title="Move down"
+                    >
+                      <ArrowDown size={14} />
+                    </button>
+                  </div>
+
+                  <div className="queue-main">
+                    <div className="queue-line">
+                      <a className="queue-url" href={item.url} target="_blank" rel="noreferrer" title={item.url} draggable={false}>
+                        {item.url}
+                      </a>
+                      <span className="badge">{QUEUE_TYPE_LABEL[item.type] ?? item.type}</span>
+                      {item.vvsh && (
+                        <span
+                          className={`badge ${item.vvsh.status === 'ready' ? 'ok' : item.vvsh.status === 'error' ? 'danger' : ''}`}
+                          title={item.vvsh.error ?? item.vvsh.name}
+                        >
+                          VVSH {item.vvsh.status}
+                        </span>
+                      )}
+                      <span className={`badge ${QUEUE_STATUS_TONE[item.status] ?? ''}`}>{statusLabel}</span>
+                    </div>
+                    {item.name && <div className="small muted queue-name">{item.name}</div>}
+                    <div className="queue-meta tiny">
+                      <QueueInitiator initiator={item.initiator} />
+                      <span title={item.completedAt ?? item.startedAt ?? item.createdAt}>
+                        {timeAgo(item.completedAt ?? item.startedAt ?? item.createdAt)}
+                      </span>
+                    </div>
+                    <div className="queue-progress-line">
+                      <div className={`progress ${item.status === 'completed' ? 'done' : ''}`} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent(item.progress)}>
+                        <div style={{ width: `${percent(item.progress)}%` }} />
+                      </div>
+                      <span className="queue-pct tiny">{percent(item.progress)}%</span>
+                    </div>
+                    <div className="queue-detail tiny">
+                      {detail && <span>{detail}</span>}
+                      {showCid && (
+                        <span>
+                          cid <span className="mono" title={item.cid}>{shortId(item.cid, 16)}</span>
+                        </span>
+                      )}
+                      {item.status === 'error' && item.error && <span className="queue-error">Failed: {item.error}</span>}
+                      {item.vvsh?.status === 'error' && item.vvsh.error && <span className="queue-error">VVSH: {item.vvsh.error}</span>}
+                    </div>
+                  </div>
+
+                  <div className="queue-actions">
+                    <button
+                      type="button"
+                      className="small icon danger"
+                      disabled={actionBusy}
+                      onClick={() => void remove(item)}
+                      aria-label={`Remove ${item.name ?? item.url} from the queue`}
+                      title="Remove from queue"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function ProviderTabs({ tab }: { tab: string }) {
 
   if (tab === 'content') return <Content />;
+  if (tab === 'download-queue') return <DownloadQueue />;
   if (tab === 'add-local') return <AddLocal />;
   if (tab === 'suggestions') return <Suggestions />;
   if (tab === 'storage-jobs') return <StorageJobs />;

@@ -174,7 +174,11 @@ Common fields: `v`, `protocol { min, max }` and `features` (see [§8](#8-version
 
 Node references can name an onion address (`vs:provider:vk2…@http://….onion`); clients reach it through Tor's SOCKS port with remote name resolution. Since the node is identified by its key, a client may send requests for a node to its `onion` address instead of `url` (it checks the signed info either way).
 
-Providers add `pricing { manifest, perMiB, freeMiBPerDay, creatorShare, upload { mode, perMiB, maxBytes } }`, `services.storage { enabled, openJobs }` (deprecated in favour of the `features['storage-*']` keys) and `stats`. Algorithm nodes add `pricing { feed, search, lookup, submission }`, `rewards { vote, voteDailyCap, acceptedSuggestion, requireIdentity, autoAcceptAgreement }`, `ranking { strategy, description }`, `taxonomy.topics` and `stats`, plus the deprecated-in-favour-of-`features` optional fields `discovery`, `bloom` and `maxCreatorAccounts`.
+Providers add `pricing { manifest, perMiB, freeMiBPerDay, creatorShare, upload { mode, perMiB, maxBytes } }`, `services.storage { enabled, openJobs }` (deprecated in favour of the `features['storage-*']` keys) and `stats`. Algorithm nodes add `pricing { feed, search, lookup, submission, autoUpload? }` (`autoUpload` prices creating an auto-uploader job once, 10 credits by default), `rewards { vote, voteDailyCap, acceptedSuggestion, requireIdentity, autoAcceptAgreement }`, `ranking { strategy, description }`, `taxonomy.topics` and `stats`, plus the deprecated-in-favour-of-`features` optional fields `discovery`, `bloom` and `maxCreatorAccounts`.
+
+### URL tracking in signed info
+
+Both node kinds may add `urlTracker: { enabled, ethereumAddress, contractAddress, rpcUrl?, chainId }` while their `urlTracker` config is enabled. `ethereumAddress` is the checksummed address whose record belongs to the node (a configured `0x` address or compressed/uncompressed secp256k1 public key is normalised to it); `contractAddress` is the deployed `UrlTracker` contract; `rpcUrl` is the public JSON-RPC endpoint the node advertises (clients may use their own); `chainId` is the EVM chain id. The object is absent while disabled. It comes from the node's `urlTracker` config block (`enabled`, `ethereumAddress`, `contractAddress`, `rpcUrl`, `chainId`), writable through `PUT /v1/admin/config` on either node kind; disabled nodes may keep fields empty, while enabling requires a valid address, contract address, http(s) RPC URL and positive integer chain id. The node itself makes no Ethereum RPC calls and holds no wallet key: clients and the admin browser read `getEntry(address)` from the contract, and the admin wallet sends `setUrls`/`lockEdits` transactions. See [ETHEREUM.md](ETHEREUM.md).
 
 ## 3. Accounts and credits
 
@@ -227,6 +231,7 @@ On-chain invoices ask for an exact amount: the price plus a small unique tail, s
 | `HEAD /v1/content/:cid` | — | 200 if the node has the content |
 | `GET /v1/content/:cid` | if `pricing.manifest > 0` | The manifest |
 | `POST /v1/content/fetch` | yes | `{ url, name?, title?, meta?, createdAt?, vvsh? }` — download an http(s) URL and save it under a content id that includes its `url:` source; readable videos also get a `.vvsh` (parsed duration + node VVSH defaults, overridable via `vvsh.config`). Costs download (after the daily free allowance), paid storage and conversion, prechecked before storing; retries reuse the saved records. Returns `{ id, cid, source, costs, status, vvsh: { status, id, cid, … }, announcements, … }`. Private/local targets and redirects to them are refused unless `contentFetch.allowPrivateAddresses` is on |
+| `POST /v1/content/queue` | account or body `delegation` | `{ urls, delegation? }` → `ProviderDownloadQueueAddResponse` (the queue view plus `added` and `skipped: [{ url, reason }]`) — add up to 100 URLs to this provider's ordered download queue (see [Download queue](#download-queue)). A client account pays the normal fetch/storage/conversion charges; an `AutoUploadDelegation` in the body charges the provider key account it names. Per-URL refusals are returned in `skipped`, not as an error |
 | `POST /v1/has` `{ ids }` | — | `{ has: { id: bool } }` |
 | `GET /v1/quote/:cid` | optional | `{ size, perMiB, manifest, total, freeBytesLeft, balance }` |
 | `GET /v1/chunks/:chunkId?cid=` | if the price is > 0 | Chunk bytes. Headers `x-vs-charged`, `x-vs-balance`. `cid` selects per-content prices and the creator share. |
@@ -256,6 +261,16 @@ On-chain invoices ask for an exact amount: the price plus a small unique tail, s
 | `GET /v1/vvsh/convert/:jobId` | yes | The job's state: progress, warnings, the finished manifest |
 | `PUT /v1/vvsh/manifest` | yes | Commit the signed manifest of a converted stream: `{ cid }` |
 | `GET /v1/dev/host`, `PUT /v1/dev/host/:cid`, `GET /v1/dev/host/:cid`, `GET /v1/dev/host/base/:cid` | varies | **Developer builds only** (never registered in packaged releases): a static data host for testing the URL flows locally; `base/:cid` mirrors the `<base>/<cid>` shape clients offer |
+
+### Download queue
+
+A provider keeps one persisted, ordered download queue. Rows are downloaded one at a time, in `order`; a `POST /v1/content/queue` request takes at most 100 URLs and skips (with a reason in `skipped`) empty, invalid, non-http(s), duplicate in the request, and already-active URLs instead of failing the batch. A completed or failed URL may be queued again. A row (`ProviderDownloadItem`) carries `id`, `url`, `type` (`auto`, `video`, `audio`, `image`, `file`), `status` (`queued`, `downloading`, `processing`, `storing`, `completed`, `error`), `progress` (0–100; with optional `downloadProgress` and `processProgress`), `order` (1-based), `initiator`, `name?`, `cid?`, `rawCid?`, `vvsh?` (`{ status: ready|pending|skipped|error, id?, cid?, name?, quote?, error? }`), `error?` and timestamps (`createdAt`, `startedAt?`, `completedAt?`). `initiator` is `{ via: operator|client|auto-upload, account?, algorithm?, user? }`. A completed row's `cid` is its `.vvsh` cid when a stream was built, otherwise its raw content id. Only the latest completed row is kept; failed and active rows stay, and rows interrupted by a restart return to `queued`. Deleting a row that is downloading cancels it.
+
+The queue view (`ProviderDownloadQueueView`) is `{ items, total, running, latestCompletedId? }`. `GET /v1/admin/content/queue`, `POST /v1/admin/content/queue` (operator URLs), `PUT /v1/admin/content/queue/order` and `DELETE /v1/admin/content/queue/:id` are the operator's routes (see [§6](#6-admin-api)); operator rows are free, have uploader `operator`, and are accepted without review. Client and auto-upload rows are charged and reviewed like `POST /v1/content/fetch`: the paying account (the client account, or the provider key account named in the delegation) pays download, paid storage and `.vvsh` conversion costs (prechecked before storing, with retries reusing fetched bytes), and the content waits for review when `review.enabled` is on. Every completed row is announced to the provider's configured algorithm peers — a built `.vvsh` before its raw content — and operator rows are announced too. Every video row gets one automatic `.vvsh` encoding at the highest standard height that fits the source (2160p, 1440p, 1080p, 720p, 480p, 360p, 240p or 144p as the floor), with the provider's other VVSH defaults.
+
+An auto-uploader authorizes a queue submission by putting a signed `AutoUploadDelegation` in the request body (`{ urls, delegation }`) instead of using an account session; the algorithm node sends the object, and the provider checks it directly. (The base64url encoding of the same delegation in the `x-vs-delegation` header is still accepted as a fallback for compact delegations.) The provider verifies the signature over `"vibeshare-auto-upload-delegation\n" + canonicalJson(unsigned)` with the key behind `account`, requires that account to be a key account on this provider, and checks the delegation's provider, purpose/version and expiry (a future `issuedAt` up to 10 minutes ahead is tolerated for clock skew). The row's initiator is then `{ via: 'auto-upload', account, algorithm, user }`. The delegation format and job endpoints are in [Automatic subscriber uploads](#automatic-subscriber-uploads).
+
+Provider-local options add no wire fields. The optional Apify video-downloader hook (`apify` in the provider config, admin-only) changes how URL ingest and queue rows obtain media: the original page URL is resolved by an Apify actor and the returned media URL is fetched through the normal safe-fetch path, with the original `url:` source kept in the content id. It adds no new route, response field or `/v1/info` key. Dragging rows by the grip in the admin Download queue is likewise client-side: reordering still uses `PUT /v1/admin/content/queue/order`, and the rest of each row stays selectable text.
 
 Peering: a provider lists other providers as peers (`config.peering.peers`, each with `send` and `receive`), fetches chunks it is missing from them when nothing local has them, and pushes whole contents to them from the dashboard (or pulls a content's missing chunks from them).
 
@@ -330,8 +345,22 @@ whose endpoint fails the checks is **removed** from the job (assignment status
 | `POST /v1/creators/:id/icon-suggestion` | yes | Propose a new creator icon (`CreatorIconSuggestion`) |
 | `GET /v1/creator-icons/mine` | yes | This account's icon suggestions and their status |
 | `GET /v1/votes/:id` | optional | `{ likes, dislikes, vote }` — the vote counts and this account's own vote |
+| `POST /v1/auto-upload/validate` | yes | `AutoUploadTransformRequest` `{ code?, input? }` → `AutoUploadTransformResult` `{ ok, output?, error? }` — compile the optional JavaScript transformer (must define `transform(input)`; at most 64 KiB, sandboxed, 250 ms timeout) and, when `input` is given, run it on that test URL. Compile and test failures are a normal `ok: false` result, not an HTTP error |
+| `GET /v1/auto-upload/jobs` | yes | `{ jobs: AutoUploadJob[] }` — this account's auto-uploader jobs on this node, newest first; `running` is live and the private delegation is never returned |
+| `POST /v1/auto-upload/jobs` | yes | `AutoUploadJobInput` → `AutoUploadCreateResponse` `{ job, charged }` — create a job, charging `pricing.autoUpload` once (10 credits by default) after all validation; requires `authorized: true`, a full provider `providerRef`, and a signed delegation naming this algorithm node, the account, the job id and that provider |
+| `PATCH /v1/auto-upload/jobs/:id` | yes | `AutoUploadJobPatch` → `{ job }` — update the allowed fields (no job fee); the delegation, provider and id cannot be changed |
+| `DELETE /v1/auto-upload/jobs/:id` | yes | `{ ok: true }` — stop and delete the job |
+| `POST /v1/auto-upload/jobs/:id/run` | yes | Run the job now (waiting for a run already in flight) → `{ job }` with the updated last-run fields |
 
 Algorithm nodes list other nodes as peers (`config.peering.peers`, each with `fetch` and `serve`) and ask them for metadata or discoveries from the dashboard; finds come back as `PeerEntry` and can be adopted into the catalog as pending (origin `peer`).
+
+### Automatic subscriber uploads
+
+An account can let an algorithm node watch its subscriptions and submit their newest content to a provider account on a schedule. A job (`AutoUploadJobInput`) names a full `providerRef`, the `creators` to watch (subscription ids: creators, groups — expanded to their members — or topic ids), optional `platforms` (empty or omitted means all), `intervalHours` (1 by default, 1–720), `count` (10 by default, 1–100 pieces per run), `skipNativeCid` (on by default), an optional `transformer`, `authorized` (must be `true`), `enabled` (true by default), and a signed `delegation`. The client creates the delegation with the provider account's key; the algorithm node checks that it names this algorithm node, the account, the job id and the provider from `providerRef`, verifies its signature and expiry, and keeps it privately (it is never returned by the job APIs). Creating a job charges `pricing.autoUpload` once (10 credits by default; 0 makes it free) only after every validation passes; updating, running and deleting are free. A job id is unique and one account may hold at most 100 jobs. Inputs are bounded: 1–500 creators, up to 64 known platforms, 1–720 hours, 1–100 pieces per run, and at most 64 KiB of transformer code.
+
+A job that has never run starts about a second after it is created or enabled; after each run it waits `intervalHours` (and it can be started immediately with `POST /v1/auto-upload/jobs/:id/run`, which waits for a run already in flight). Disabling clears `nextRunAt` until it is enabled again. Jobs persist in `auto-upload.json`; on a restart enabled jobs re-arm from `nextRunAt`, and a run interrupted mid-request is retried as a whole. Each run reads the newest visible content of the job's subscription targets, filters by `platforms`, drops content that already has a VibeShare-native id when `skipNativeCid` is on, takes the newest `count`, and builds each download URL with the same preference as the client: page URL, then direct media URL, then an http(s) link (items with no http(s) URL are skipped). If a transformer is set, it receives `{ url, platform, creatorId, creatorName, title, contentId, contentKey }` for each item and returns the URL to download; it runs in a fresh sandboxed context (64 KiB of code, 250 ms timeout, no Node globals) and must return an http(s) URL. A failed transform skips that item and is reported in `lastError`; duplicate outputs are submitted once. The job submits the resulting URLs, with its delegation in the request body, to the provider's download queue (`POST /v1/content/queue`); the provider charges the provider account named in the delegation for download, conversion and storage. The algorithm's one-time job fee is separate; the provider has no separate auto-upload fee.
+
+`AutoUploadJob` returns the job's settings and state: `account`, `providerId`, `providerRef`, `providerAccount`, `algorithm`, `user`, `creators`, `platforms`, `intervalHours`, `count`, `skipNativeCid`, `transformer?`, `authorized`, `enabled`, `createdAt`, `nextRunAt?`, `lastRunAt?`, `lastError?`, `lastSubmitted?`, `lastUrls?`, `runs?` and live `running?`. The job routes require the owning algorithm-node account; another account's job answers 404. `PATCH` accepts only `creators`, `platforms`, `intervalHours`, `count`, `skipNativeCid`, `transformer`, `authorized` (only `true`) and `enabled`; the provider, id and delegation are fixed at creation. Changing `enabled` or `intervalHours` re-arms the schedule.
 
 ### Peering vocabulary and handshake
 
@@ -409,6 +438,10 @@ Both node types expose `/v1/admin/*` to the operator, authenticated with `x-admi
 | DELETE | `/v1/admin/content/:cid` | Remove the content and its index entry |
 | POST | `/v1/admin/content/import` | Import content from a file or URL on the server |
 | POST | `/v1/admin/content/upload` | Upload content straight from the dashboard |
+| GET | `/v1/admin/content/queue` | → the download queue view (`ProviderDownloadQueueView`) |
+| POST | `/v1/admin/content/queue` | `{ urls }` → add operator URLs (no charge; accepted directly); same response as `POST /v1/content/queue` |
+| PUT | `/v1/admin/content/queue/order` | `{ ids }` → reorder the queue (named rows first, the rest keep their relative order) → the view |
+| DELETE | `/v1/admin/content/queue/:id` | Remove a row (cancelling it if in flight) → the view |
 | POST | `/v1/admin/content/:cid/price` | Per-content price override |
 | POST | `/v1/admin/content/:cid/verify` | Re-check the stored chunks against their hashes |
 | POST | `/v1/admin/content/:cid/details` | Update the content's metadata |
@@ -528,6 +561,17 @@ The client node serves its GUI and a local API on `127.0.0.1:7700`. The API requ
 | GET | `/api/events` | Server-Sent Events (`event: nodes`) whenever a node's status or balance changes — why the GUI never polls |
 | GET | `/api/cache`, DELETE | Chunk-cache usage and clear |
 
+### Ethereum URL tracker
+
+Read-only view of the nodes' on-chain URL records. The daemon performs the JSON-RPC reads and caches the results in the client settings; no wallet is involved, no ETH moves and node processes themselves make no RPC calls. The daemon runs due checks in the background, and the GUI also asks for a non-forced check when state loads and every five minutes while tracking is enabled.
+
+| Method | Path | Request → Response |
+|---|---|---|
+| GET | `/api/url-tracker` | No network side effects → `{ enabled, settings, cache, nodes, report, lastCheckAt, running }`. `settings` is `{ enabled, contractAddress, rpcUrl, chainId, refreshHours, trustDelayMinutes }`; `cache` maps a node id to a `UrlTrackerCacheEntry` `{ ethereumAddress?, contractAddress?, urls, updatedAt?, checkedAt?, appliedUrl?, error? }`; `nodes` lists each configured node as `{ id, name, type, enabled, url, ref, tracked, ethereumAddress?, contractAddress?, rpcUrl?, chainId?, cache }` — advertised/resolved facts plus its cached record or `null`, with `tracked` true when an Ethereum address is advertised or cached; `report` is the latest check report (`null` before the first), `lastCheckAt` its ISO time and `running` whether a check is in progress. |
+| POST | `/api/url-tracker/check` | `{ force? }` → the check report `{ checked, updated, applied, pending, errors, skipped }`. `checked` is enabled nodes with an Ethereum address examined; `updated` cache records changed this run; `applied` nodes relocated this run; `pending` records still inside the trust delay after the run; `errors` nodes with a read or config error; `skipped` enabled nodes without an Ethereum address. `force: true` ignores the refresh interval but still honors the trust delay; automatic checks send `force: false`. A check with tracking disabled answers an all-zero report without network calls. |
+
+The client uses the first valid http(s) URL in a node's list and keeps a node on its current URL while that URL still appears in the list; a changed URL is only applied after it has been on-chain for the trust delay, and a failed read keeps the last cached state rather than moving the node. Locked records remain readable. The GUI's **Check now** sends `force: true` and summarises the report; the **Nodes** card shows each tracked node's cache and pending trust. See [CLIENT.md](CLIENT.md) and [ETHEREUM.md](ETHEREUM.md).
+
 ### Payments and receipts (proxied to a node)
 
 | Method | Path | Request → Response |
@@ -594,8 +638,22 @@ The client node serves its GUI and a local API on `127.0.0.1:7700`. The API requ
 | POST | `/api/content-link` | Register a hosted URL for a content |
 | POST | `/api/upload` | Raw file upload to disk (daemon) |
 | POST | `/api/nodes/:id/content-urls`, GET `/api/nodes/:id/content-urls`, POST `/api/nodes/:id/content-urls/fetch` | Offer URLs where the client hosts content copies to a provider; list them; trigger a pull |
+| POST | `/api/nodes/:id/content-queue` | `{ urls }` → add URLs to that provider's download queue with this client account (per-URL `added`/`skipped`; an empty list is an error) |
 | GET | `/api/nodes/:id/tier/:cid`, POST `/api/nodes/:id/tier/:cid` | A content's tier on a provider; buy/extend it |
 | GET | `/api/nodes/:id/storage-jobs` | Provider storage jobs relevant to this client (offers, assignments) |
+
+### Subscriptions tools and auto-uploader
+
+The Recent URLs view of the Subscriptions tools modal is assembled in the browser from `POST /api/subscriptions/feed`; it has no route of its own. The auto-uploader routes proxy to the chosen algorithm node; creating a job signs its delegation with the provider account's key first (the provider account must be key-based, not anonymous).
+
+| Method | Path | Request → Response |
+|---|---|---|
+| POST | `/api/auto-upload/validate` | `{ algorithmNodeId, code?, input? }` → `AutoUploadTransformResult` `{ ok, output?, error? }` — compile and optionally test the URL transformer on the algorithm node |
+| GET | `/api/auto-upload/jobs?algorithmNodeId=` | → `{ jobs }` — this account's auto-uploader jobs on that algorithm node |
+| POST | `/api/auto-upload/jobs` | `{ algorithmNodeId, providerNodeId, creators, platforms?, intervalHours?, count?, skipNativeCid?, transformer?, authorized, enabled? }` → `{ job, charged }` — signs the delegation and creates the job; `authorized` must be true |
+| PATCH | `/api/auto-upload/jobs/:id` | `{ algorithmNodeId, ...AutoUploadJobPatch }` → `{ job }` |
+| DELETE | `/api/auto-upload/jobs/:id?algorithmNodeId=` | → `{ ok: true }` |
+| POST | `/api/auto-upload/jobs/:id/run` | `{ algorithmNodeId }` → `{ job }` — run the job now |
 
 ### Seen-content filters (bloom)
 

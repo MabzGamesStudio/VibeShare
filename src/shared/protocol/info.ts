@@ -51,6 +51,19 @@ export interface EncryptionInfo {
   keyIds?: string[];
 }
 
+/** Public URL-tracking facts a node advertises in its signed info. */
+export interface UrlTrackerInfo {
+  enabled: boolean;
+  /** Ethereum address (checksummed) whose contract entry belongs to this node. */
+  ethereumAddress: string;
+  /** URL tracker contract the node uses. */
+  contractAddress: string;
+  /** Optional public RPC endpoint (clients may use their own). */
+  rpcUrl?: string;
+  /** EVM chain id the contract is deployed on. */
+  chainId: number;
+}
+
 export interface NodeInfoBase {
   /** The current protocol version, for readers that predate `protocol` (was `1` in v1). */
   v: number;
@@ -84,6 +97,8 @@ export interface NodeInfoBase {
    * credits may send them to another account. 0 turns the gate off.
    */
   transfers?: { minSenderBalance: number };
+  /** Ethereum URL tracking, when the node has it enabled. */
+  urlTracker?: UrlTrackerInfo;
 }
 
 export interface ProviderPricing {
@@ -119,6 +134,8 @@ export interface AlgorithmPricing {
   lookup: number;
   /** Credits to submit content for review. */
   submission: number;
+  /** Credits to create an automatic subscriber-content uploader job (charged once). */
+  autoUpload?: number;
 }
 
 /** One price for keeping a user's seen-content bloom filter on this node. */

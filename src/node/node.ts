@@ -45,6 +45,7 @@ import { balanceHeaders, Ledger } from './ledger.js';
 import { Moderation } from './moderation.js';
 import { Payments, assertNoPaymentSecrets, type PaymentConfig } from './payments.js';
 import { serveStatic } from '../shared/node/assets.js';
+import { DEFAULT_URL_TRACKER_NODE_CONFIG, normalizeContractAddress, normalizeEthereumAddress, type UrlTrackerNodeConfig } from '../shared/ethereum.js';
 
 export interface BaseConfig {
   name: string;
@@ -74,6 +75,12 @@ export interface BaseConfig {
    * pre-shared keys it can use. Nodes only talk to peers with a scheme in common.
    */
   encryption: EncryptionConfig;
+  /**
+   * Optional Ethereum URL tracking: the node advertises its Ethereum address and URL
+   * tracker contract in signed info. The operator publishes/changes the URLs with a
+   * wallet in the admin console; the node itself holds no private key.
+   */
+  urlTracker: UrlTrackerNodeConfig;
 }
 
 /** The default minimum a sender must hold before they can send credits. */
@@ -306,6 +313,41 @@ export abstract class BaseNode<C extends BaseConfig> {
   /** Checked before a config patch from the admin API is saved. */
   protected validateConfig(_config: C): void {}
 
+  /**
+   * Common URL tracker validation for both node kinds. Disabled nodes may keep empty
+   * fields; enabling requires an address, a contract, an RPC endpoint and a chain id.
+   */
+  protected validateUrlTrackerConfig(config: C): void {
+    const tracker = (config as unknown as { urlTracker?: UrlTrackerNodeConfig }).urlTracker;
+    if (!tracker || typeof tracker !== 'object') throw badRequest('urlTracker must be an object');
+    if (typeof tracker.enabled !== 'boolean') throw badRequest('urlTracker.enabled must be true or false');
+    if (!Number.isInteger(Number(tracker.chainId)) || Number(tracker.chainId) <= 0) {
+      throw badRequest('urlTracker.chainId must be a positive integer');
+    }
+    const address = normalizeEthereumAddress(tracker.ethereumAddress);
+    const contract = normalizeContractAddress(tracker.contractAddress);
+    const rpc = String(tracker.rpcUrl ?? '').trim();
+    if (tracker.ethereumAddress && !address) throw badRequest('urlTracker.ethereumAddress is not an Ethereum address or public key');
+    if (tracker.contractAddress && !contract) throw badRequest('urlTracker.contractAddress is not an Ethereum address');
+    if (rpc) {
+      try {
+        const parsed = new URL(rpc);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('not http');
+      } catch {
+        throw badRequest('urlTracker.rpcUrl must be an http(s) URL');
+      }
+    }
+    if (tracker.enabled) {
+      if (!address) throw badRequest('urlTracker.ethereumAddress is required when URL tracking is enabled');
+      if (!contract) throw badRequest('urlTracker.contractAddress is required when URL tracking is enabled');
+      if (!rpc) throw badRequest('urlTracker.rpcUrl is required when URL tracking is enabled');
+    }
+    tracker.ethereumAddress = address ?? '';
+    tracker.contractAddress = contract ?? '';
+    tracker.rpcUrl = rpc;
+    tracker.chainId = Number(tracker.chainId);
+  }
+
   info(): NodeInfo {
     const config = this.config;
     const encryption = this.encryptionPolicy();
@@ -326,6 +368,17 @@ export abstract class BaseNode<C extends BaseConfig> {
       peers: config.peers.filter((peer) => parseNodeRef(peer)),
       tracing: this.traces.info(),
       transfers: { minSenderBalance: this.minSenderBalance() },
+      ...(config.urlTracker?.enabled
+        ? {
+            urlTracker: {
+              enabled: true,
+              ethereumAddress: normalizeEthereumAddress(config.urlTracker.ethereumAddress) ?? config.urlTracker.ethereumAddress,
+              contractAddress: normalizeContractAddress(config.urlTracker.contractAddress) ?? config.urlTracker.contractAddress,
+              ...(config.urlTracker.rpcUrl ? { rpcUrl: config.urlTracker.rpcUrl } : {}),
+              chainId: config.urlTracker.chainId,
+            },
+          }
+        : {}),
       encryption: encryptionInfo(encryption, this.encryptionKeys),
     };
     // The v2 additive fields (protocol range, capability map) come from the complete
@@ -469,6 +522,7 @@ export abstract class BaseNode<C extends BaseConfig> {
       const patch = await readJson(ctx.req);
       // ?replace=1 takes the body as the whole config (missing keys fall back to defaults).
       const next = ctx.query.get('replace') === '1' ? deepMerge(this.defaults, patch) : deepMerge(this.configFile.data, patch);
+      this.validateUrlTrackerConfig(next);
       this.validateConfig(next);
       const encryption = normalizeEncryptionConfig(next.encryption);
       // deepMerge merges maps, but a pre-shared key the operator removed must stay

@@ -60,6 +60,16 @@ function Credential({ label, value, secret, onSave }: { label: string; value: st
 
 function ApiCard({ adapter, settings, save }: { adapter: ApiAdapter; settings: Record<string, unknown>; save: (patch: Record<string, unknown>) => void }) {
   const api = adapter.api!;
+  // Robots settlement is local until the settings reload after a save: the acknowledgement
+  // and the bypass are separate switches, but the bypass is only meaningful (and only
+  // accepted by the node) while the acknowledgement is checked.
+  const [robotsAcknowledged, setRobotsAcknowledged] = useState(settings.robotsAcknowledged === true);
+  const [ignoreRobots, setIgnoreRobots] = useState(settings.robotsAcknowledged === true && settings.ignoreRobots === true);
+  useEffect(() => {
+    const acknowledged = settings.robotsAcknowledged === true;
+    setRobotsAcknowledged(acknowledged);
+    setIgnoreRobots(acknowledged && settings.ignoreRobots === true);
+  }, [settings.robotsAcknowledged, settings.ignoreRobots]);
   const crawlBudget = Math.floor(api.dailyLimit * (1 - api.searchShare));
   const used = api.usedToday.crawl + api.usedToday.search;
   const state = adapter.blocked
@@ -71,6 +81,26 @@ function ApiCard({ adapter, settings, save }: { adapter: ApiAdapter; settings: R
         : !adapter.enabled
           ? { text: 'Off', tone: 'var(--text-faint)' }
           : { text: 'Active', tone: 'var(--ok)' };
+  const toggleRobotsAcknowledged = (checked: boolean) => {
+    setRobotsAcknowledged(checked);
+    if (checked) {
+      save({ robotsAcknowledged: true });
+      return;
+    }
+    // Removing the acknowledgement must also remove the bypass it allowed; the node
+    // rejects ignoreRobots without robotsAcknowledged.
+    setIgnoreRobots(false);
+    save({ robotsAcknowledged: false, ignoreRobots: false });
+  };
+
+  const toggleIgnoreRobots = (checked: boolean) => {
+    if (checked && !robotsAcknowledged) return;
+    setIgnoreRobots(checked);
+    // Turning the bypass on saves both flags together, so the pair can never be sent as
+    // ignore-without-acknowledgement.
+    save(checked ? { robotsAcknowledged: true, ignoreRobots: true } : { ignoreRobots: false });
+  };
+
   return (
     <details className="card api-card">
       <summary className="row between">
@@ -136,6 +166,25 @@ function ApiCard({ adapter, settings, save }: { adapter: ApiAdapter; settings: R
               ))}
             </select>
           </label>
+        </div>
+        <div className="api-robots">
+          <label className="field switch-row">
+            <input type="checkbox" checked={robotsAcknowledged} onChange={(e) => toggleRobotsAcknowledged(e.target.checked)} />
+            <span>I confirm I am only accessing my own data or data covered by fair use.</span>
+          </label>
+          <label className={`field switch-row ${robotsAcknowledged ? '' : 'disabled'}`}>
+            <input
+              type="checkbox"
+              checked={ignoreRobots}
+              disabled={!robotsAcknowledged}
+              onChange={(e) => toggleIgnoreRobots(e.target.checked)}
+            />
+            <span>Ignore robots.txt recommendations for requests made with this API key</span>
+          </label>
+          <span className="hint">
+            Enabling this bypasses robots.txt for feed/page fetching with this adapter's key. Use it only for archiving your own channel or
+            other fair-use access.
+          </span>
         </div>
         <div className="small muted">
           Today: {api.usedToday.crawl.toLocaleString()} used crawling (up to {crawlBudget.toLocaleString()}), {api.usedToday.search.toLocaleString()} answering

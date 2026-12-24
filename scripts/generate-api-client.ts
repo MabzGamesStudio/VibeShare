@@ -79,6 +79,18 @@ const TYPE_SOURCES: Record<string, string> = {
   Preferences: './protocol.js',
   BloomStorageState: './protocol.js',
   AccountFilterState: './protocol.js',
+  // provider download queue and algorithm auto-uploader (protocol/downloads + automation)
+  ProviderDownloadQueueAddResponse: './protocol.js',
+  AutoUploadJobInput: './protocol.js',
+  AutoUploadJob: './protocol.js',
+  AutoUploadJobPatch: './protocol.js',
+  AutoUploadCreateResponse: './protocol.js',
+  AutoUploadJobsResponse: './protocol.js',
+  AutoUploadTransformRequest: './protocol.js',
+  AutoUploadTransformResult: './protocol.js',
+  // the client's Ethereum URL-tracker status and check report
+  UrlTrackerStatus: '../client/urlTracker.js',
+  UrlTrackerCheckReport: '../client/urlTracker.js',
   // the .vvsh stream format
   VvshFile: './vvsh.js',
   VvshConvertQuote: './vvsh.js',
@@ -94,6 +106,8 @@ const TYPE_SOURCES: Record<string, string> = {
 const API_TYPES: Record<string, RouteTypes> = {
   'GET /api/version': { request: 'void', response: '{ version: number }' },
   'GET /api/state': { request: 'void', response: 'ClientState' },
+  'GET /api/url-tracker': { request: 'void', response: 'UrlTrackerStatus' },
+  'POST /api/url-tracker/check': { request: '{ force?: boolean }', response: 'UrlTrackerCheckReport' },
   'POST /api/credits/transfer': {
     request: '{ nodeId: string; to: string; amount: number }',
     response: '{ transfer: { from: string; to: string; toName?: string; amount: number; balance: number; minSenderBalance: number } }',
@@ -124,6 +138,19 @@ const API_TYPES: Record<string, RouteTypes> = {
     response: '{ results: unknown[] }',
   },
   'POST /api/nodes/:id/content-urls/fetch': { request: '{ cid?: string }', response: 'unknown' },
+  'POST /api/nodes/:id/content-queue': { request: '{ urls: string[] }', response: 'ProviderDownloadQueueAddResponse' },
+  'POST /api/auto-upload/validate': {
+    request: '{ algorithmNodeId: string } & AutoUploadTransformRequest',
+    response: 'AutoUploadTransformResult',
+  },
+  'GET /api/auto-upload/jobs': { request: 'void', response: 'AutoUploadJobsResponse' },
+  'POST /api/auto-upload/jobs': {
+    request: "{ algorithmNodeId: string; providerNodeId: string } & Omit<AutoUploadJobInput, 'id' | 'providerRef' | 'delegation'>",
+    response: 'AutoUploadCreateResponse',
+  },
+  'PATCH /api/auto-upload/jobs/:id': { request: '{ algorithmNodeId: string } & AutoUploadJobPatch', response: '{ job: AutoUploadJob }' },
+  'DELETE /api/auto-upload/jobs/:id': { request: 'void', response: '{ ok: true }' },
+  'POST /api/auto-upload/jobs/:id/run': { request: '{ algorithmNodeId: string }', response: '{ job: AutoUploadJob }' },
   'GET /api/dev/info': { request: 'void', response: '{ dev: boolean }' },
   'GET /api/nodes/:id/dev-host': { request: 'void', response: 'unknown' },
   'POST /api/nodes/:id/dev-host': { request: '{ cid?: string; data?: string }', response: 'unknown' },

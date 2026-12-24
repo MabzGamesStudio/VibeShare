@@ -37,6 +37,39 @@ export function quoteVvsh(
   return { credits: Math.max(0, Math.ceil(credits)), breakdown };
 }
 
+/** Standard video heights this node's automatic source-matched encoding can choose. */
+const STANDARD_VIDEO_HEIGHTS: { height: number; label: string; kbps: number }[] = [
+  { height: 2160, label: '4K', kbps: 20_000 },
+  { height: 1440, label: '1440p', kbps: 10_000 },
+  { height: 1080, label: '1080p', kbps: 5_000 },
+  { height: 720, label: '720p', kbps: 2_500 },
+  { height: 480, label: '480p', kbps: 1_200 },
+  { height: 360, label: '360p', kbps: 800 },
+  { height: 240, label: '240p', kbps: 400 },
+  { height: 144, label: '144p', kbps: 200 },
+];
+
+/**
+ * The automatic .vvsh config for a video URL: ONE encoding at the highest standard
+ * height that fits the source (a 768-high source gets 720p, a 4K source 2160p; below
+ * 144p the smallest standard encoding is used). Chunking and previews are the normal
+ * defaults. Explicit caller-supplied configs still win in the fetch flow.
+ */
+export function defaultVvshConfigForHeight(sourceHeight: number, base: VvshBuildConfig = DEFAULT_VVSH_BUILD): VvshBuildConfig {
+  const height = Number.isFinite(sourceHeight) && sourceHeight > 0 ? sourceHeight : 720;
+  const chosen = STANDARD_VIDEO_HEIGHTS.find((tier) => tier.height <= height) ?? STANDARD_VIDEO_HEIGHTS[STANDARD_VIDEO_HEIGHTS.length - 1];
+  const rendition: VvshRendition = {
+    id: `${chosen.height}p`,
+    label: chosen.label,
+    height: chosen.height,
+    kbps: chosen.kbps,
+  };
+  return {
+    ...base,
+    bitrates: [rendition],
+  };
+}
+
 /**
  * Calculates one video's .vvsh stream here: the encodings, the chunk tree and the
  * previews. `onObject` receives every record and payload to store under its hash; the

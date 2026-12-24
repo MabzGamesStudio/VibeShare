@@ -97,15 +97,30 @@ meta tag).
 ## 4. Server deployment extras
 
 - **Docker:** `docker compose up -d` runs a provider and an algorithm node
-  ([docker-compose.yml](../docker-compose.yml)).
+  ([docker-compose.yml](../docker-compose.yml)) with persistent named volumes at
+  `/data`. Pin an image tag in `.env` (see [deploy/docker.env.example](../deploy/docker.env.example));
+  upgrades are `docker compose pull provider algorithm && docker compose up -d --no-build`
+  (or `--build` from source). **Never use `docker compose down -v`** — that deletes the node
+  identity, ledger and content. Backup/restore and the full update checklist:
+  [DEPLOYMENT.md](DEPLOYMENT.md#3-docker-compose).
+- **Kubernetes:** manifests with PVCs, single-replica `Recreate` Deployments, probes and
+  non-root security contexts are in [deploy/kubernetes/vibeshare.yaml](../deploy/kubernetes/vibeshare.yaml);
+  read [deploy/kubernetes/README.md](../deploy/kubernetes/README.md) and the runbook in
+  [DEPLOYMENT.md](DEPLOYMENT.md#4-kubernetes) before applying.
 - **systemd:** unit files in [examples/systemd](../examples/systemd).
 - **Behind a reverse proxy** (Caddy, nginx, Traefik): set `publicUrl` and
   `trustProxy: true` — see [OPERATORS.md](OPERATORS.md).
 - **Tor:** nodes can publish a `.onion` address with `--onion` (no public
   address or open port needed) — see [OPERATORS.md](OPERATORS.md#tor).
 
+The deployment runbook ([DEPLOYMENT.md](DEPLOYMENT.md)) covers the persistent data
+layout, state-file inventory, safe image upgrades, backups/restores, PVC retention and
+the verification checklist. AI assistants and new operators: start with
+[AGENTS.md](../AGENTS.md).
+
 ## Next steps
 
 - Using the app → [CLIENT.md](CLIENT.md)
 - Running nodes for real → [NODES.md](NODES.md) and [OPERATORS.md](OPERATORS.md)
+- Deploying, upgrading and backing up nodes → [DEPLOYMENT.md](DEPLOYMENT.md)
 - What travels over the wire → [PROTOCOL.md](PROTOCOL.md)

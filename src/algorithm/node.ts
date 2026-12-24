@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { balanceHeaders, type Account } from '../node/ledger.js';
 import { type BaseConfig, BaseNode, DEFAULT_NODE_TOR, type NodeOptions } from '../node/node.js';
 import { defaultEncryptionConfig } from '../shared/encryption.js';
+import { DEFAULT_URL_TRACKER_NODE_CONFIG } from '../shared/ethereum.js';
 import { defaultCryptoPaymentConfigs } from '../node/payments.js';
 import { type Ctx, HttpError, badRequest } from '../shared/node/http.js';
 import { log } from '../shared/node/log.js';
@@ -37,6 +38,8 @@ import { registerAdminRoutes } from './routes/admin.js';
 import { registerRemovalRoutes } from './routes/removals.js';
 import { RemovalQueue } from './removals.js';
 import { registerSyndicationRoutes } from './routes/syndication.js';
+import { registerAutoUploadRoutes } from './routes/autoUpload.js';
+import { AutoUploadService } from './autoUpload.js';
 import * as creators from './routes/creators.js';
 import * as suggestions from './routes/suggestions.js';
 import * as content from './routes/content.js';
@@ -159,11 +162,12 @@ export function algorithmDefaults(): AlgorithmConfig {
     trustProxy: false,
     tor: { ...DEFAULT_NODE_TOR },
     transfers: { minSenderBalance: 1000 },
+    urlTracker: { ...DEFAULT_URL_TRACKER_NODE_CONFIG },
     encryption: defaultEncryptionConfig(),
     signup: { grant: 100, powBits: 0, anonymous: true, perIpPerHour: 30 },
     payments: [{ id: 'voucher', type: 'voucher' }, ...defaultCryptoPaymentConfigs()],
     peers: [],
-    pricing: { feed: 0, search: 0, lookup: 0, submission: 0 },
+    pricing: { feed: 0, search: 0, lookup: 0, submission: 0, autoUpload: 10 },
     rewards: { vote: 1, voteDailyCap: 50, acceptedSuggestion: 10, report: 2, reportDailyCap: 100, requireIdentity: false, autoAcceptAgreement: 3 },
     claims: claimDefaults(),
     ranking: {
@@ -222,6 +226,8 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
   censorship: JsonFile<CensorshipData>;
 
   readonly crawler: Crawler;
+  /** Persisted subscriber-content upload jobs and their scheduler. */
+  readonly autoUpload: AutoUploadService;
   lastPrune = 0;
   /** Preview images being fetched right now (a few at a time). */
   thumbFetching = 0;
@@ -262,6 +268,7 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
       this.traces,
       (id) => this.registry.creator(id)
     );
+    this.autoUpload = new AutoUploadService(this, this.path('auto-upload.json'));
   }
 
   /** Takes in what the crawler found, following the operator's policy. Returns how many entries are new. */
@@ -337,9 +344,11 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
     await super.start();
     this.crawler.start();
     startPeering(this);
+    this.autoUpload.start();
   }
 
   async stop(): Promise<void> {
+    await this.autoUpload.stop();
     stopPeering(this);
     this.crawler.stop();
     await super.stop();
@@ -373,6 +382,10 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
     if (!RATINGS.includes(config.policy.maxRating) || !RATINGS.includes(config.policy.defaultMaxRating)) {
       throw badRequest('Unknown rating in policy');
     }
+    const autoUpload = config.pricing?.autoUpload;
+    if (autoUpload !== undefined && (typeof autoUpload !== 'number' || !Number.isFinite(autoUpload) || autoUpload < 0)) {
+      throw badRequest('pricing.autoUpload must be a non-negative number of credits');
+    }
     for (const [key, value] of Object.entries(config.sources?.priorities ?? {})) {
       if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 10) throw badRequest(`Priority of ${key} must be 0–10`);
     }
@@ -397,7 +410,24 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
         throw badRequest(`crawler.subscriptionsJob.${key} is a number (0 or more)`);
       }
     }
-    for (const [id, adapter] of Object.entries(crawler.adapters) as [string, { dailyLimit?: unknown; searchShare?: unknown }][]) {
+    if (!crawler.adapters || typeof crawler.adapters !== 'object' || Array.isArray(crawler.adapters)) {
+      throw badRequest('crawler.adapters must be an object of adapter settings');
+    }
+    for (const [id, adapter] of Object.entries(crawler.adapters as unknown as Record<string, Record<string, unknown>>)) {
+      if (!adapter || typeof adapter !== 'object' || Array.isArray(adapter)) {
+        throw badRequest(`crawler.adapters.${id} must be an object`);
+      }
+      if (adapter.ignoreRobots !== undefined && typeof adapter.ignoreRobots !== 'boolean') {
+        throw badRequest(`crawler.adapters.${id}.ignoreRobots must be true or false`);
+      }
+      if (adapter.robotsAcknowledged !== undefined && typeof adapter.robotsAcknowledged !== 'boolean') {
+        throw badRequest(`crawler.adapters.${id}.robotsAcknowledged must be true or false`);
+      }
+      if (adapter.ignoreRobots === true && adapter.robotsAcknowledged !== true) {
+        throw badRequest(
+          `crawler.adapters.${id}: ignoreRobots requires robotsAcknowledged: true — confirm this adapter only accesses your own or fair-use data`
+        );
+      }
       if (adapter.dailyLimit !== undefined && !(Number(adapter.dailyLimit) >= 0)) throw badRequest(`${id}: daily limit must be 0 or more`);
       if (adapter.searchShare !== undefined && !(Number(adapter.searchShare) >= 0 && Number(adapter.searchShare) <= 1)) {
         throw badRequest(`${id}: the share kept for searches is between 0 and 1`);
@@ -717,6 +747,7 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
     this.contributions.flush();
     this.censorship.flush();
     this.crawler.flush();
+    this.autoUpload.flush();
   }
 
   protected registerRoutes(): void {
@@ -729,6 +760,7 @@ export class AlgorithmNode extends BaseNode<AlgorithmConfig> {
     registerAdminRoutes(this);
     registerRemovalRoutes(this);
     registerSyndicationRoutes(this);
+    registerAutoUploadRoutes(this);
   }
 }
 

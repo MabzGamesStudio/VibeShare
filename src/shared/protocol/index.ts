@@ -7,3 +7,5 @@ export * from './storage.js';
 export * from './content.js';
 export * from './peers.js';
 export * from './misc.js';
+export * from './downloads.js';
+export * from './automation.js';

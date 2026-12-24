@@ -2126,8 +2126,6 @@ img.poster-contain {
   object-fit: contain;
 }
 
-}
-
 .thumb-actions {
   position: absolute;
   top: 8px;
@@ -5566,5 +5564,731 @@ body.shorts-fullscreen .shorts-wrap {
 
   .qr-chunk-toggle .hint {
     margin-left: auto;
+  }
+}
+
+/* ------------------------------------------------------------ download queue */
+
+/* Provider admin: Content → Download queue. Rows are cards rather than a table so long
+   URLs and initiator ids can wrap on narrow screens without a horizontal scrollbar. */
+.queue-head {
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.queue-head > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+.queue-head h2 {
+  margin: 0;
+}
+
+.queue-head p {
+  margin-top: 6px;
+  max-width: 72ch;
+}
+
+.queue-head-status {
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.queue-running .spinner {
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
+}
+
+.queue-error-banner {
+  align-items: center;
+}
+
+.queue-add-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.queue-add-row textarea {
+  flex: 1 1 280px;
+  min-width: 0;
+  min-height: 62px;
+  font-size: 13px;
+}
+
+.queue-add-row button {
+  flex-shrink: 0;
+}
+
+.queue-empty {
+  text-align: center;
+  padding: 26px 18px;
+}
+
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.queue-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+}
+
+.queue-row.failed {
+  border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
+}
+
+.queue-order {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.queue-index {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 2px;
+}
+
+.queue-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.queue-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.queue-url {
+  min-width: 0;
+  flex: 1 1 220px;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13.5px;
+  line-height: 1.35;
+}
+
+.queue-url:hover {
+  text-decoration: underline;
+}
+
+.queue-name {
+  overflow-wrap: anywhere;
+}
+
+.queue-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  color: var(--text-dim);
+}
+
+.queue-progress-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.queue-progress-line .progress {
+  flex: 1;
+  min-width: 70px;
+  height: 7px;
+}
+
+.queue-pct {
+  min-width: 36px;
+  text-align: right;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.queue-detail {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--text-faint);
+}
+
+.queue-detail:empty {
+  display: none;
+}
+
+.queue-error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.queue-actions {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+}
+
+/* Client Nodes page: manual URL hand-off inside an enabled provider card. */
+.node-queue-submit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+  max-width: 640px;
+}
+
+.node-queue-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.node-queue-line input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.node-queue-line button {
+  flex-shrink: 0;
+}
+
+.node-queue-submit .banner {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 700px) {
+  .queue-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .queue-head-status {
+    justify-content: flex-start;
+  }
+
+  .queue-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .queue-actions {
+    grid-column: 2;
+    justify-content: flex-end;
+    margin-top: -6px;
+  }
+
+  .node-queue-line {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .node-queue-line button {
+    align-self: flex-start;
+  }
+}
+
+/* ------------------------------------------- subscriptions info modal / auto uploader */
+
+/* The description's info button sits at the right end of the description line. */
+.subscriptions-tools-heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.subscriptions-tools-description {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.subscriptions-tools-description p {
+  flex: 1;
+  min-width: 0;
+}
+
+.subscriptions-tools-info {
+  flex: none;
+  padding: 5px;
+  border-radius: 999px;
+  color: var(--text-dim);
+}
+
+.subscriptions-tools-info:hover {
+  color: var(--text);
+}
+
+.subscriptions-tools-tabs {
+  margin-bottom: 14px;
+}
+
+.subscriptions-tools-panel[hidden] {
+  display: none;
+}
+
+.subscriptions-tools-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.subscriptions-tools-auto > .subscriptions-tools-section:first-of-type {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.subscriptions-tools-section > h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.subscriptions-tools-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+  font-size: 13.5px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.subscriptions-tools-check input,
+.subscriptions-tools-inline-check input {
+  flex: none;
+  margin-top: 2px;
+}
+
+.subscriptions-tools-inline-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.subscriptions-tools-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+
+.subscriptions-tools-platforms {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.subscriptions-tools-platforms .chips {
+  max-height: 190px;
+  overflow: auto;
+  padding: 2px;
+}
+
+.subscriptions-tools-creators {
+  overflow-wrap: anywhere;
+}
+
+.subscriptions-tools-urls-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.subscriptions-tools-urls-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.subscriptions-tools-urls-copy {
+  flex: none;
+  padding-bottom: 2px;
+}
+
+.subscriptions-tools-urls {
+  min-height: 132px;
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.subscriptions-tools-transformer {
+  min-height: 190px;
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+}
+
+.subscriptions-tools-transform-actions {
+  align-items: center;
+  gap: 6px;
+}
+
+.subscriptions-tools-validation-ok {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.subscriptions-tools-output {
+  max-height: 160px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+  color: var(--text);
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.subscriptions-tools-cost {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+  font-size: 13.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.subscriptions-tools-job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.subscriptions-tools-job {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+}
+
+.subscriptions-tools-job-head {
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.subscriptions-tools-job-meta,
+.subscriptions-tools-job-times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.subscriptions-tools-job-times {
+  color: var(--text-faint);
+}
+
+@media (max-width: 700px) {
+  .subscriptions-tools-urls-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .subscriptions-tools-urls-copy {
+    align-self: flex-start;
+  }
+
+  .subscriptions-tools-platforms .chips {
+    max-height: 220px;
+  }
+
+  .subscriptions-tools-job-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+/* ------------------------------------------- queue drag handle + API robots UI */
+
+/* Only the grip (not the row or its link) starts a reorder drag, so URLs, names and
+   metadata remain normal selectable text. */
+.queue-row {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.queue-row.dragging {
+  opacity: 0.55;
+}
+
+.queue-row.drop-target {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.queue-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  margin-bottom: 2px;
+  border-radius: 6px;
+  color: var(--text-faint);
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.queue-grip:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.queue-grip:active {
+  cursor: grabbing;
+}
+
+.queue-grip svg {
+  pointer-events: none;
+}
+
+.queue-url {
+  -webkit-user-drag: none;
+}
+
+/* Per-API robots acknowledgement and bypass opt-in inside each ApiCard. */
+.api-robots {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+}
+
+.api-robots label.field.switch-row {
+  align-items: flex-start;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.api-robots label.field.switch-row.disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.api-robots input[type='checkbox'] {
+  flex-shrink: 0;
+  margin: 2px 0 0;
+}
+
+.api-robots .hint {
+  padding-left: 22px;
+}
+
+/* ------------------------------------------- Nodes tab: Ethereum URL tracker card */
+
+.url-tracker-card {
+  margin-top: 30px;
+}
+
+.url-tracker-card h2 {
+  margin: 0;
+}
+
+.url-tracker-enable {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.url-tracker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.url-tracker-wallet {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+}
+
+.url-tracker-wallet-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.url-tracker-address {
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.url-tracker-check {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.url-tracker-check .hint {
+  max-width: 620px;
+}
+
+.url-tracker-node-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.url-tracker-node {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+}
+
+.url-tracker-node-head {
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.url-tracker-node-url,
+.url-tracker-node-applied {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.url-tracker-node-url code,
+.url-tracker-node-applied code {
+  font-size: 12px;
+}
+
+.url-tracker-node-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 6px 14px;
+  margin: 0;
+}
+
+.url-tracker-node-facts > div {
+  min-width: 0;
+}
+
+.url-tracker-node-facts dt {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.url-tracker-node-facts dd {
+  margin: 1px 0 0;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.url-tracker-pending {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.url-tracker-pending .hint {
+  flex: 1;
+  min-width: 180px;
+}
+
+@media (max-width: 700px) {
+  .url-tracker-card {
+    margin-top: 24px;
+  }
+
+  .url-tracker-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .url-tracker-wallet {
+    align-items: flex-start;
+  }
+
+  .url-tracker-check {
+    align-items: flex-start;
+  }
+
+  .url-tracker-node-facts {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

@@ -8,6 +8,7 @@ import { type Ctx, badRequest, notFound, readJson } from '../../shared/node/http
 import { type ContentItem, type CreatorInfo, type GroupSuggestion, type GroupSuggestionRequest, type GroupSuggestionResponse, type Preferences, type TopicCreateRequest, type TopicCreateResponse, type TopicInfo, type TopicSuggestion, type TopicSuggestionRequest, type TopicSuggestionResponse } from '../../shared/protocol.js';
 import { type CreatorRecord, type TopicRecord } from '../registry.js';
 import { cleanIds, cleanLinks, creatorMatch, nativeSuggestions, pageOf, topicMatch } from '../support.js';
+import { refreshSubscriptions, subscriptionEntries, subscriptionTargets } from '../subscriptions.js';
 import { checkedIcon, servedAccounts } from '../routes/suggestions.js';
 
 /** A topic as clients see it: its name, description, icon and how much content it has. */
@@ -207,13 +208,7 @@ export function registerCreatorsRoutes(node: AlgorithmNode): void {
       const wanted = (body.creators ?? []).slice(0, 500).map(String);
       // A subscription may name a creator, a group (its members' content is what it means)
       // or a topic (the content filed under its id), so each id is read as all three.
-      const creators = new Set<string>();
-      const topicIds = new Set<string>();
-      for (const id of wanted) {
-        if (id.startsWith('tp1')) topicIds.add(id);
-        for (const member of node.registry.members(id)) creators.add(member);
-        creators.add(id);
-      }
+      const targets = subscriptionTargets(node, wanted);
       node.charge(ctx, node.config.pricing.feed, 'subscriptions');
       // The background subscriptions job looks for what is new on the subscribed
       // creators' own platforms: bounded batches, a few creators per tick, within one
@@ -221,18 +216,11 @@ export function registerCreatorsRoutes(node: AlgorithmNode): void {
       // whatever has landed within a short wait; the job keeps working after it and
       // the next request continues where it stopped (each creator is re-checked only
       // every crawler.creatorRefreshHours).
-      await node.crawler.requestSubscriptionsJob([...creators]).wait(1500);
+      await refreshSubscriptions(node, targets);
       // The subscriptions feed is simply the newest content of the creators you follow:
       // seen-content filters do not apply here — it lists what is recent, seen or not.
       const preferences = node.preferencesOf(body.preferences);
-      const items = node.registry
-        .visible(preferences, node.config.policy.maxRating)
-        .filter(
-          (entry) =>
-            (entry.creatorId !== undefined && creators.has(entry.creatorId)) ||
-            (entry.topicIds ?? []).some((topic) => topicIds.has(topic))
-        )
-        .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
+      const items = subscriptionEntries(node, targets, preferences);
       const first = nativeSuggestions(items, preferences.formats);
       const page = pageOf([...first, ...items.filter((entry) => !first.includes(entry))], body.cursor, node.limitOf(body.limit));
       return { ...page, items: page.items.map((entry) => node.clientView(entry, body.previews !== false, first.includes(entry))) };

@@ -1,6 +1,7 @@
 // Default client settings, preset pages and helpers shared by the desktop/CLI client
 // and the static web client. Browser-safe: no Node imports.
 import { DEFAULT_SHORT_BUTTONS, SHORT_BUTTONS, type BloomFilterSettings, type PageConfig, type PageFilters, type PagePreset, type SafeViewArea, type Settings } from './clientapi.js';
+import { DEFAULT_URL_TRACKER_SETTINGS, normalizeUrlTrackerSettings } from './ethereum.js';
 import { defaultTraceSettings, normalizeTraceSettings } from './tracing.js';
 import { BLOOM_EXPECTED_ITEMS, BLOOM_EXPECTED_MAX } from './bloom.js';
 import type { Preferences } from './protocol.js';
@@ -193,6 +194,7 @@ export function defaultSettings(): Settings {
     watchHistory: false,
     subscriptionOrder: 'subscribed',
     hostingTabs: ['github', 'gitlab'],
+    urlTracker: { ...DEFAULT_URL_TRACKER_SETTINGS, cache: {} },
     historyPageSize: 25,
     historyClearDays: 0,
     toastHistory: false,
@@ -248,6 +250,7 @@ export function normalizeSettings(saved: Partial<Settings> | undefined, base: Se
     previewBloom: { ...base.previewBloom, ...saved?.previewBloom },
     searchBloom: { ...base.searchBloom, ...saved?.searchBloom },
     accountBloom: { ...base.accountBloom, ...saved?.accountBloom },
+    urlTracker: { ...base.urlTracker, ...saved?.urlTracker, cache: { ...base.urlTracker.cache, ...(saved?.urlTracker?.cache ?? {}) } },
     encryption: normalizeEncryptionConfig(saved?.encryption, base.encryption),
   };
   // The old default home page (a 2D canvas) is gone: the video page is the home page now.
@@ -351,6 +354,7 @@ export function normalizeSettings(saved: Partial<Settings> | undefined, base: Se
   merged.debugLogs = merged.debugLogs === true;
   merged.showContentPreviews = merged.showContentPreviews !== false;
   merged.cdnMode = merged.cdnMode === 'any' ? 'any' : 'node';
+  merged.urlTracker = normalizeUrlTrackerSettings(merged.urlTracker);
   merged.revision = SETTINGS_REVISION;
   return merged;
 }
@@ -539,6 +543,11 @@ export function applySettingsPatch(current: Settings, patch: Partial<Settings>):
     previewBloom: { ...current.previewBloom, ...(patch.previewBloom ?? {}) },
     searchBloom: { ...current.searchBloom, ...(patch.searchBloom ?? {}) },
     accountBloom: { ...current.accountBloom, ...(patch.accountBloom ?? {}) },
+    urlTracker: {
+      ...current.urlTracker,
+      ...(patch.urlTracker ?? {}),
+      cache: { ...current.urlTracker.cache, ...(patch.urlTracker?.cache ?? {}) },
+    },
     encryption: normalizeEncryptionConfig(patch.encryption, current.encryption),
     pages: patch.pages ?? current.pages,
   });

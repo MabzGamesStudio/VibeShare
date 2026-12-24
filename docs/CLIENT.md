@@ -87,6 +87,51 @@ as a carousel along the top. Its first button opens **all subscriptions**: every
 creator on one page, searchable, with unsubscribe and a way to add new
 subscriptions (search for creators, or paste a creator id).
 
+The **ⓘ** button beside the Subscriptions heading opens **Subscriptions tools**, with
+two tabs:
+
+- **Recent URLs** gathers page URLs of the newest content from the creators you
+  follow into a comma-separated list. Choose how many URLs to collect (1–100,
+  default 10); the client follows the subscriptions feed to older pages, removes
+  duplicates, and skips items without an http(s) URL. Page URLs are preferred; a
+  direct media URL or a normal link is the fallback. *Don't redownload if content
+  already has a VibeShare native cid* is on by default: content already published
+  here is skipped and gathering continues toward the requested count. The result
+  says how many feed items were scanned and skipped, and whether the feed ended, a
+  cursor repeated or the 50-page safety cap was reached; **Copy URLs** copies the
+  whole list. Gathering uses the normal subscriptions feed, so algorithm nodes may
+  charge their normal feed fees.
+- **Auto uploader** schedules an algorithm node to watch the subscriptions from this
+  page (creators, groups and topics), find their newest content, and submit its
+  download URLs to a provider node on your behalf. Pick the algorithm node (it runs
+  the schedule and charges the job fee shown on the form — 10 credits by default,
+  one-time when a new job is created) and a provider node whose account is key-based (identity or pseudonym; an
+  anonymous provider account cannot sign the delegation). Choose the interval in
+  hours (1 by default; 1–720), pieces per run (10 by default; 1–100), all platforms
+  or specific platforms, and whether to skip content that already has a VibeShare
+  native cid (on by default). Tick the authorization acknowledgement to confirm you
+  may download the subscriber content. **Active jobs** lists the jobs for the chosen
+  algorithm node with *Run now* and *Stop* (Stop deletes the job). The form checks
+  for an existing job for the chosen provider on that algorithm node: saving updates
+  that job and does not charge the job fee again; saving when there is none creates
+  a new job and charges the fee once. The job fee is separate from what the provider
+  charges the provider account for each download, conversion and storage — those use
+  the provider's own prices, which the form shows. A job uses the subscriptions
+  listed on the page when it is saved; save the job again after changing your
+  subscriptions if it should watch the new list.
+
+  The optional **URL transformer** is a JavaScript function that turns a content
+  page URL into the URL the provider should download. It must define
+  `function transform(input)`; the input is
+  `{ url, platform, creatorId, creatorName, title, contentId, contentKey }` and the
+  return value is the URL to submit. The modal includes an example, **Check syntax**
+  and **Test** (the test sends only `{ url }`) and a URL to test with; an empty
+  transformer leaves the URLs unchanged. The transformer runs on the algorithm node
+  in a sandboxed context with a short timeout and must return an http(s) URL. The
+  client signs the job with the provider account's key, authorizing the algorithm
+  node to submit URLs to that provider and the provider to charge that account; the
+  delegation lasts one year.
+
 ## Watch
 
 ![Watch](images/watch.png)
@@ -190,6 +235,55 @@ pick the account mode, and share your whole list with someone else. A node
 reference such as
 `vs:provider:vk2…@https://cdn.example.org`
 pins the node's key — a hijacked domain cannot impersonate it.
+
+A provider node's card has an **Add URLs to this provider's download queue** box
+(comma-separated or one per line). The provider downloads those URLs in queue order,
+encodes videos into a `.vvsh` stream with one encoding matched to the source height,
+and stores the content. The reply reports how many URLs were added and which were
+skipped (invalid, unsupported, duplicate or already queued) and why. Download,
+storage and conversion charges follow that provider's normal prices. Queue rows
+from client accounts and auto-uploaders wait in the provider's review flow like
+other fetched content unless the operator has review off; operators manage the full
+queue (and add their own URLs) in the provider admin console's *Content → Download
+queue*; there the grip at the left of a row is the only drag handle, so URLs and
+labels stay selectable text.
+
+At the bottom of Nodes, the **Ethereum URL tracker** card is off by default. It
+lets the client read the URLs nodes publish in an Ethereum contract and move a
+node to a newly published URL after a trust delay; the node's reference and
+identity verification do not change. While it is off, no tracker RPC calls are
+made. Enable it, and optionally set a **Contract address** override (blank uses each node's advertised contract; an override
+applies to every node), an **RPC URL** (`http(s)`, used for reads; blank uses the
+node's advertised RPC when there is one) and the **Chain ID** (`1` for Ethereum
+mainnet, `11155111` for Sepolia; keep it consistent with the contract and RPC).
+While both overrides are blank and the chain id is still `1`, the client uses the
+chain each node advertises; setting an override or a different chain id pins the
+chain for every node. **Refresh interval** defaults to 24 hours (1–8760) and
+**Trust delay** to 60 minutes (0–525600; 0 trusts a change immediately). Checks
+need no wallet; the optional **Connect wallet** button uses an EIP-1193 wallet just to identify your
+account — the card only reads chain data and sends no transaction, and no ETH
+moves.
+
+While tracking is enabled, the client asks the daemon to check due records once
+when state loads and every five minutes, and the daemon runs the same due check
+on its own timer (every five minutes by default; the refresh interval decides
+when a node's record is actually re-read). **Check now** forces an immediate
+check and refresh, even before the refresh interval has elapsed (the trust delay
+still applies).
+
+**Tracked nodes** lists every node that advertises URL tracking or has a cached
+record, with its status (*Advertised*, *Cached* or *Pending trust*), Ethereum
+address, cached URL count, record update time, last check time, any applied URL
+and error. The client uses the first valid URL in a node's list and keeps using
+the node's current URL while that URL still appears in the list. A changed URL is
+not used until it has been on-chain for the trust delay: until then it is
+**Pending trust** and the current URL stays in use; a URL whose trust delay has
+passed is applied on the next check, even when no new network read is due. A
+failed check keeps the last cached state and shows the error; locked records
+remain readable. The client stores
+this cache per node in its own settings — parsed URLs, the contract's
+`updatedAt` in Unix seconds, last check time, applied URL and error — not on any
+node. Contract and deployment details are in [ETHEREUM.md](ETHEREUM.md).
 
 ## Accounts on nodes
 

@@ -1,0 +1,317 @@
+# VibeShare provider and algorithm nodes on Kubernetes.
+#
+# Apply with:
+#   kubectl apply -f deploy/kubernetes/vibeshare.yaml
+#
+# Before applying, read deploy/kubernetes/README.md and set the image tag/digest,
+# PUBLIC_URL values, PVC sizes and (if needed) storageClassName for your cluster.
+#
+# Each node runs as a single replica on a ReadWriteOnce PVC, mounted at /data. The
+# Deployments use the Recreate strategy so a rollout releases the old pod's volume
+# before the new pod mounts it. Never delete these PVCs: they hold the node identity,
+# encryption keys, ledger, admin token, config and hosted content.
+#
+# This file deliberately contains no admin token, storage credentials or other secrets.
+# The node generates its admin token under the data directory; use a Kubernetes Secret
+# only if you additionally choose to inject one explicitly (the manifests do not).
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vibeshare-provider-data
+  labels:
+    app.kubernetes.io/name: vibeshare
+    app.kubernetes.io/component: provider
+    app.kubernetes.io/part-of: vibeshare
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # Uncomment and set this when the cluster has no default StorageClass, or when you
+  # want snapshots/expansion from a specific class:
+  # storageClassName: standard
+  resources:
+    requests:
+      # Size for provider-hosted content plus its ledger, identity and conversions.
+      # Adjust before first use; many StorageClasses can expand later, never shrink.
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibeshare-provider
+  labels:
+    app.kubernetes.io/name: vibeshare
+    app.kubernetes.io/component: provider
+    app.kubernetes.io/part-of: vibeshare
+spec:
+  replicas: 1
+  # One RWO volume and one node identity: never run two provider pods at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vibeshare
+      app.kubernetes.io/component: provider
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vibeshare
+        app.kubernetes.io/component: provider
+        app.kubernetes.io/part-of: vibeshare
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        # The image runs as the Debian node user: uid/gid 1000.
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      # imagePullSecrets:
+      #   - name: ghcr-pull
+      containers:
+        - name: provider
+          # Pin a version or digest before production use, e.g.
+          # ghcr.io/mabzgamesstudio/vibeshare:0.1.0
+          image: ghcr.io/mabzgamesstudio/vibeshare:latest
+          args:
+            - provider
+            - --data
+            - /data/provider
+            - --host
+            - 0.0.0.0
+            - --port
+            - "7701"
+            - --public-url
+            - $(PUBLIC_URL)
+          env:
+            - name: VIBESHARE_HOME
+              value: /data
+            # MUST match the externally reachable HTTPS URL of the provider. The
+            # container args read this through Kubernetes $(VAR) expansion.
+            - name: PUBLIC_URL
+              value: https://provider.example.com
+            # The pod has a read-only root filesystem; /tmp is a writable emptyDir.
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: NODE_ENV
+              value: production
+          ports:
+            - name: http
+              containerPort: 7701
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          # /v1/info is public, unauthenticated and exempt from the encrypted-node
+          # protocol, so it works as both a readiness and a liveness signal.
+          startupProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          # Optional starting point; provider conversions can use significant CPU and
+          # memory, so size these against your workload before enabling limits.
+          # resources:
+          #   requests:
+          #     cpu: "250m"
+          #     memory: "256Mi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: vibeshare-provider-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vibeshare-provider
+  labels:
+    app.kubernetes.io/name: vibeshare
+    app.kubernetes.io/component: provider
+    app.kubernetes.io/part-of: vibeshare
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: vibeshare
+    app.kubernetes.io/component: provider
+  ports:
+    - name: http
+      port: 7701
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vibeshare-algorithm-data
+  labels:
+    app.kubernetes.io/name: vibeshare
+    app.kubernetes.io/component: algorithm
+    app.kubernetes.io/part-of: vibeshare
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # storageClassName: standard
+  resources:
+    requests:
+      # Algorithm registry, ledgers, thumbnails and config. Adjust before first use.
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibeshare-algorithm
+  labels:
+    app.kubernetes.io/name: vibeshare
+    app.kubernetes.io/component: algorithm
+    app.kubernetes.io/part-of: vibeshare
+spec:
+  replicas: 1
+  # One RWO volume and one node identity: never run two algorithm pods at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vibeshare
+      app.kubernetes.io/component: algorithm
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vibeshare
+        app.kubernetes.io/component: algorithm
+        app.kubernetes.io/part-of: vibeshare
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      # imagePullSecrets:
+      #   - name: ghcr-pull
+      containers:
+        - name: algorithm
+          # Pin a version or digest before production use.
+          image: ghcr.io/mabzgamesstudio/vibeshare:latest
+          args:
+            - algorithm
+            - --data
+            - /data/algorithm
+            - --host
+            - 0.0.0.0
+            - --port
+            - "7702"
+            - --public-url
+            - $(PUBLIC_URL)
+          env:
+            - name: VIBESHARE_HOME
+              value: /data
+            # MUST match the externally reachable HTTPS URL of the algorithm node.
+            - name: PUBLIC_URL
+              value: https://algorithm.example.com
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: NODE_ENV
+              value: production
+          ports:
+            - name: http
+              containerPort: 7702
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          # resources:
+          #   requests:
+          #     cpu: "100m"
+          #     memory: "128Mi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: vibeshare-algorithm-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vibeshare-algorithm
+  labels:
+    app.kubernetes.io/name: vibeshare
+    app.kubernetes.io/component: algorithm
+    app.kubernetes.io/part-of: vibeshare
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: vibeshare
+    app.kubernetes.io/component: algorithm
+  ports:
+    - name: http
+      port: 7702
+      targetPort: http
+      protocol: TCP

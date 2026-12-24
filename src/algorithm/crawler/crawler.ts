@@ -27,7 +27,7 @@ import {
   x,
 } from './adapters/apis/index.js';
 import { crawlPage, webDefaults, type WebConfig } from './adapters/web.js';
-import { FetchFailed, PoliteFetcher, RobotsDisallowed, SiteBlocked } from './fetcher.js';
+import { FetchFailed, PoliteFetcher, RobotsDisallowed, SiteBlocked, type PoliteGetOptions } from './fetcher.js';
 import { identifyLink } from './oembed.js';
 import { creatorQueries, runPool, type CreatorLookup, type CreatorQuery, type CreatorRefreshSummary } from './creators.js';
 import { BudgetUsed, type Adapter, type CrawlContext, type Discovered } from './types.js';
@@ -37,6 +37,17 @@ import { sourceKeyOf, sourceOfHost } from '../sources.js';
 const DEFAULT_CREATOR_REFRESH_HOURS = 6;
 /** The subscriptions job's own throttle: visiting Subscriptions may look up a creator hourly. */
 const DEFAULT_SUBSCRIPTIONS_REFRESH_HOURS = 1;
+
+/**
+ * Per-adapter robots.txt bypass settings. These are optional on every adapter config;
+ * an adapter skips robots checks only when the operator acknowledged the bypass.
+ */
+export interface RobotsBypassConfig {
+  /** Skip robots.txt checks for this adapter's fetches. Defaults to false. */
+  ignoreRobots?: boolean;
+  /** Operator acknowledges accessing only their own data or fair-use data. Defaults to false. */
+  robotsAcknowledged?: boolean;
+}
 
 export interface CrawlerConfig {
   /** Discover content continuously in the background. */
@@ -100,36 +111,38 @@ export interface CrawlerConfig {
    * join the built-ins after they load, and win on id collisions.
    */
   modules: string[];
-  adapters: {
-    youtube: YouTubeConfig;
-    peertube: PeerTubeConfig;
-    dailymotion: DailymotionConfig;
-    archive: ArchiveConfig;
-    wikimedia: WikimediaConfig;
-    openverse: OpenverseConfig;
-    flickr: FlickrConfig;
-    mastodon: MastodonConfig;
-    bluesky: BlueskyConfig;
-    lemmy: LemmyConfig;
-    web: WebConfig;
-    vimeo: typeof vimeo.defaults;
-    twitch: typeof twitch.defaults;
-    unsplash: typeof unsplash.defaults;
-    pexels: typeof pexels.defaults;
-    giphy: typeof giphy.defaults;
-    tenor: typeof tenor.defaults;
-    imgur: typeof imgur.defaults;
-    deviantart: typeof deviantart.defaults;
-    europeana: typeof europeana.defaults;
-    reddit: typeof reddit.defaults;
-    tumblr: typeof tumblr.defaults;
-    x: typeof x.defaults;
-    instagram: typeof instagram.defaults;
-    spotify: typeof spotify.defaults;
-    jamendo: typeof jamendo.defaults;
-    freesound: typeof freesound.defaults;
-  };
+  adapters: CrawlerAdapterConfigs & Record<keyof CrawlerAdapterConfigs, RobotsBypassConfig>;
 }
+
+type CrawlerAdapterConfigs = {
+  youtube: YouTubeConfig;
+  peertube: PeerTubeConfig;
+  dailymotion: DailymotionConfig;
+  archive: ArchiveConfig;
+  wikimedia: WikimediaConfig;
+  openverse: OpenverseConfig;
+  flickr: FlickrConfig;
+  mastodon: MastodonConfig;
+  bluesky: BlueskyConfig;
+  lemmy: LemmyConfig;
+  web: WebConfig;
+  vimeo: typeof vimeo.defaults;
+  twitch: typeof twitch.defaults;
+  unsplash: typeof unsplash.defaults;
+  pexels: typeof pexels.defaults;
+  giphy: typeof giphy.defaults;
+  tenor: typeof tenor.defaults;
+  imgur: typeof imgur.defaults;
+  deviantart: typeof deviantart.defaults;
+  europeana: typeof europeana.defaults;
+  reddit: typeof reddit.defaults;
+  tumblr: typeof tumblr.defaults;
+  x: typeof x.defaults;
+  instagram: typeof instagram.defaults;
+  spotify: typeof spotify.defaults;
+  jamendo: typeof jamendo.defaults;
+  freesound: typeof freesound.defaults;
+};
 
 type AdapterId = keyof CrawlerConfig['adapters'];
 
@@ -137,6 +150,8 @@ type AdapterId = keyof CrawlerConfig['adapters'];
 export const PLATFORM_ADAPTERS = [youtube, peertube, dailymotion, archive, wikimedia, openverse, flickr, mastodon, bluesky, lemmy, ...API_ADAPTERS] as unknown as Adapter[];
 
 type Purpose = 'crawl' | 'search';
+/** What a crawl context needs from an adapter: an id (and optional official API info). */
+type ContextAdapter = Pick<Adapter, 'id'> & { api?: Adapter['api'] };
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);
@@ -453,11 +468,30 @@ export class Crawler {
     return usage.crawl + units <= limit * (1 - share) && used + units <= limit;
   }
 
+  /**
+   * The shared fetcher, or an adapter-local facade for an acknowledged robots.txt bypass.
+   * The facade changes only `get` (forcing robots:false); every other fetcher method and
+   * the host rate limiting, private-address guard and redirect bound stay shared.
+   */
+  private adapterFetcher(id: string): PoliteFetcher {
+    const settings = this.adapterConfig(id);
+    if (!(settings.ignoreRobots === true && settings.robotsAcknowledged === true)) return this.fetcher;
+    const fetcher = this.fetcher;
+    return new Proxy(fetcher, {
+      get(target, property, receiver) {
+        if (property === 'get') {
+          return (url: string, options: PoliteGetOptions = {}) => target.get(url, { ...options, robots: false });
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+  }
+
   /** The tools an adapter works with; API calls count against its budget for `purpose`. */
-  private contextFor(adapter: Adapter | null, purpose: Purpose): CrawlContext {
+  private contextFor(adapter: ContextAdapter | null, purpose: Purpose): CrawlContext {
     const id = adapter?.id ?? 'none';
     return {
-      fetcher: this.fetcher,
+      fetcher: this.adapterFetcher(id),
       traces: this.traces,
       api: async (url, request = {}) => {
         const units = Math.max(1, request.units ?? 1);
@@ -610,7 +644,9 @@ export class Crawler {
         if (!next) return { adapter: lane, found: 0, added: 0 };
         this.remember(next.url);
         unit = next.url;
-        const result = await crawlPage(this.ctx, web, next.url, next.depth, next.seed);
+        // The web lane is its own adapter for robots policy (and the only generic crawl
+        // path); identify/oEmbed stays on this.ctx and follows normal robots rules.
+        const result = await crawlPage(this.contextFor({ id: 'web' }, 'crawl'), web, next.url, next.depth, next.seed);
         this.queueLinks(result.identify, (result.links ?? []).map((link) => ({ url: link.url, depth: link.depth ?? next.depth + 1, seed: next.seed })));
         found = result.items.length;
         added = this.take(result.items, lane);

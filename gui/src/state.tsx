@@ -12,6 +12,9 @@ interface Toast {
   kind: 'info' | 'error' | 'success';
 }
 
+/** How often the GUI asks the daemon to check due URL-tracker records while enabled. */
+const URL_TRACKER_CHECK_MS = 5 * 60 * 1000;
+
 interface AppContext {
   state: ClientState | null;
   error: string | null;
@@ -30,6 +33,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   /** When `/api/state` was last read — automatic re-reads are spaced at least this far. */
   const lastRefresh = useRef(0);
+  /** One URL-tracker check at a time, whether started by the timer or a settings change. */
+  const urlTrackerCheckInFlight = useRef(false);
 
   const refresh = useCallback(async () => {
     lastRefresh.current = Date.now();
@@ -89,6 +94,38 @@ export function AppProvider({ children }: { children: ReactNode }) {
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [maybeRefresh]);
+
+  // Ethereum URL tracker: while the client setting is on, ask the daemon to check due
+  // records once after state loads and then every few minutes. The daemon has its own
+  // timer; this also covers the static web client and a long-lived GUI. Checks use
+  // force:false, skip while one is in flight, and always refresh state after success so
+  // updated node URLs and cache entries appear. The effect only depends on the enabled
+  // boolean (not the whole state), so that refresh cannot retrigger it in a loop.
+  const urlTrackerEnabled = state?.settings.urlTracker?.enabled === true;
+  useEffect(() => {
+    if (!urlTrackerEnabled) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    const check = async () => {
+      if (cancelled || urlTrackerCheckInFlight.current) return;
+      urlTrackerCheckInFlight.current = true;
+      try {
+        await api<unknown>('/api/url-tracker/check', { method: 'POST', body: { force: false } });
+        if (!cancelled) await refresh();
+      } catch {
+        // A background check must not disturb the page. The cache's last error and the
+        // next interval (or the daemon's own timer) will surface the problem.
+      } finally {
+        urlTrackerCheckInFlight.current = false;
+      }
+    };
+    void check();
+    timer = window.setInterval(() => void check(), URL_TRACKER_CHECK_MS);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [urlTrackerEnabled, refresh]);
 
   useEffect(() => {
     const theme = state?.settings.theme ?? 'system';

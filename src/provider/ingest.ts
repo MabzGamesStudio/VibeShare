@@ -141,20 +141,28 @@ export async function safeFetch(target: FetchTarget, options: SafeFetchOptions):
 }
 
 /** Reads a response body, refusing to buffer more than `limit` bytes. */
-export async function readResponseBytes(response: Response, limit: number): Promise<Buffer> {
+export async function readResponseBytes(
+  response: Response,
+  limit: number,
+  onProgress?: (received: number, total: number | undefined) => void
+): Promise<Buffer> {
   const declared = Number(response.headers.get('content-length') ?? NaN);
+  const total = Number.isFinite(declared) && declared > 0 ? declared : undefined;
   if (Number.isFinite(declared) && declared > limit) {
     await cancelBody(response);
     throw new HttpError(413, 'too_large', `This node fetches at most ${Math.floor(limit / (1024 * 1024))} MiB at a time`);
   }
   if (!response.body) {
+    onProgress?.(0, total);
     const data = Buffer.from(await response.arrayBuffer());
     if (data.length > limit) throw new HttpError(413, 'too_large', `This node fetches at most ${Math.floor(limit / (1024 * 1024))} MiB at a time`);
+    onProgress?.(data.length, total);
     return data;
   }
   const reader = response.body.getReader();
   const chunks: Buffer[] = [];
   let size = 0;
+  onProgress?.(0, total);
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -166,6 +174,7 @@ export async function readResponseBytes(response: Response, limit: number): Prom
         throw new HttpError(413, 'too_large', `This node fetches at most ${Math.floor(limit / (1024 * 1024))} MiB at a time`);
       }
       chunks.push(Buffer.from(value));
+      onProgress?.(size, total);
     }
   } finally {
     reader.releaseLock();

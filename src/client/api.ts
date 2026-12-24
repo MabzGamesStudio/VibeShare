@@ -9,11 +9,26 @@ import { isDevBuild } from '../shared/node/devbuild.js';
 import { base64url, fromBase64url } from '../shared/encoding.js';
 import { badRequest, notFound } from '../shared/errors.js';
 import type { RouteEntry } from '../shared/node/routes.js';
-import type { AccountView, Invoice, PaymentReceipt, Preferences } from '../shared/protocol.js';
+import type {
+  AccountView,
+  AutoUploadCreateResponse,
+  AutoUploadJob,
+  AutoUploadJobInput,
+  AutoUploadJobPatch,
+  AutoUploadJobsResponse,
+  AutoUploadTransformRequest,
+  AutoUploadTransformResult,
+  Invoice,
+  PaymentReceipt,
+  Preferences,
+  ProviderDownloadQueueAddResponse,
+} from '../shared/protocol.js';
 import type { CreatorKind } from '../shared/taxonomy.js';
 import type { VvshBuildConfig } from '../shared/vvsh-encode.js';
 import type { VvshConvertQuote, VvshFile } from '../shared/vvsh.js';
 import type { ClientCore } from './core.js';
+import { AUTO_UPLOAD_PATCH_FIELDS, signedAutoUploadJob } from './autoUpload.js';
+import type { UrlTrackerCheckReport, UrlTrackerStatus } from './urlTracker.js';
 import { SCOPES_OF_EVENT } from './bloom.js';
 import { formatSeed, parseSeedInfo } from './model.js';
 import { listReceipts, recordReceipt, removeReceipt } from './receipts.js';
@@ -51,6 +66,37 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
   const on = (method: ApiRoute['method'], path: string, handler: ApiRoute['handler']) => routes.push({ method, path, handler });
   const node = (request: ApiRequest) => nodes.require(request.params.id);
 
+  /** Resolve an explicitly named node and check it is the kind the operation needs. */
+  const nodeOfType = (id: unknown, type: NodeEntry['type'], label: string): NodeEntry => {
+    if (typeof id !== 'string' || !id.trim()) throw badRequest(`${label} is required`);
+    const entry = nodes.require(id.trim());
+    if (entry.type !== type) throw badRequest(`${label} must be a ${type} node`);
+    return entry;
+  };
+
+  /**
+   * The user's account id on an algorithm node for the auto-upload delegation. Key-based
+   * accounts know it from their key; an anonymous token account only learns it once the
+   * node has created its account, so ask the node (which creates it on first use).
+   */
+  const algorithmAccountId = async (entry: NodeEntry, client = nodes.client(entry)): Promise<string> => {
+    let id: string | undefined;
+    try {
+      id = await client.accountId();
+    } catch {
+      id = undefined;
+    }
+    if (!id) {
+      try {
+        const result = await client.json<{ account?: { id?: string } }>('/v1/account');
+        id = result.account?.id;
+      } catch {
+        // A node that cannot answer leaves whatever the node entry cached as the last resort.
+      }
+    }
+    return id || entry.accountId || '';
+  };
+
   /**
    * Fetches the node's signed receipt for an invoice and keeps it on this device:
    * the operator's payment request, the client's transfer proof and the credits.
@@ -73,6 +119,13 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
   on('GET', '/api/version', () => ({ version: API_VERSION }));
 
   on('GET', '/api/state', () => core.state());
+  // Ethereum URL tracking: safe status and a manual due check. The tracker itself never
+  // runs when the setting is off, so the check answers an all-zero report without network.
+  on('GET', '/api/url-tracker', () => core.urlTracker.status() satisfies UrlTrackerStatus);
+  on('POST', '/api/url-tracker/check', async (request) => {
+    const body = await request.json<{ force?: boolean }>();
+    return core.urlTracker.checkDue({ force: body.force === true }) satisfies Promise<UrlTrackerCheckReport>;
+  });
 
   // Nodes: add by pasting references, remove, reorder, enable/disable, account mode, price limit.
   on('POST', '/api/nodes', async (request) => {
@@ -165,6 +218,93 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
     const entry = node(request);
     const body = await request.json<{ cid?: string }>();
     return nodes.client(entry).json('/v1/content-urls/fetch', { body: { cid: body.cid } });
+  });
+  // Provider manual download queue: the Nodes provider section submits URLs for the
+  // provider to download (and encode video into .vvsh). Per-URL refusals come back in
+  // `skipped`; a missing account or malformed request is still an error.
+  on('POST', '/api/nodes/:id/content-queue', async (request) => {
+    const entry = nodeOfType(request.params.id, 'provider', 'Provider node');
+    const body = await request.json<{ urls?: unknown }>();
+    // The provider validates the list and reports per-URL refusals in `skipped`; keep the
+    // hand-off transparent so an empty or bad URL is answered the same way it is there.
+    if (!Array.isArray(body.urls)) throw badRequest('urls must be a list of http(s) URLs');
+    return nodes.client(entry).json<ProviderDownloadQueueAddResponse>('/v1/content/queue', { body: { urls: body.urls } });
+  });
+  // Auto-upload jobs: an algorithm node runs the schedule, a provider account pays for the
+  // downloads, and the user signs a delegation with that provider account's key. The
+  // signed job, validate call, job CRUD and run-now go to the algorithm node.
+  on('POST', '/api/auto-upload/validate', async (request) => {
+    const body = await request.json<{ algorithmNodeId?: string } & AutoUploadTransformRequest>();
+    const algorithm = nodeOfType(body.algorithmNodeId, 'algorithm', 'Algorithm node');
+    return nodes.client(algorithm).json<AutoUploadTransformResult>('/v1/auto-upload/validate', {
+      method: 'POST',
+      body: { code: body.code, input: body.input },
+      auth: true,
+    });
+  });
+  on('GET', '/api/auto-upload/jobs', (request) => {
+    const algorithm = nodeOfType(request.query.get('algorithmNodeId'), 'algorithm', 'Algorithm node');
+    return nodes.client(algorithm).json<AutoUploadJobsResponse>('/v1/auto-upload/jobs', { auth: true });
+  });
+  on('POST', '/api/auto-upload/jobs', async (request) => {
+    const body = await request.json<{ algorithmNodeId?: string; providerNodeId?: string } & Omit<AutoUploadJobInput, 'id' | 'providerRef' | 'delegation'>>();
+    const algorithm = nodeOfType(body.algorithmNodeId, 'algorithm', 'Algorithm node');
+    const provider = nodeOfType(body.providerNodeId, 'provider', 'Provider node');
+    if (provider.auth === 'anonymous') {
+      throw badRequest('The auto-uploader needs a key-based account on the provider node: choose identity or pseudonym auth for that node');
+    }
+    const providerClient = nodes.client(provider);
+    const key = await providerClient.key();
+    const algorithmClient = nodes.client(algorithm);
+    const algorithmAccount = await algorithmAccountId(algorithm, algorithmClient);
+    const job = signedAutoUploadJob(
+      {
+        providerId: provider.id,
+        providerRef: provider.ref,
+        providerAccount: key.id,
+        algorithmId: algorithm.id,
+        algorithmAccount,
+        creators: Array.isArray(body.creators) ? body.creators.map((creator) => String(creator)) : [],
+        platforms: body.platforms,
+        intervalHours: body.intervalHours,
+        count: body.count,
+        skipNativeCid: body.skipNativeCid,
+        transformer: body.transformer,
+        authorized: body.authorized === true,
+        enabled: body.enabled,
+      },
+      key
+    );
+    return algorithmClient.json<AutoUploadCreateResponse>('/v1/auto-upload/jobs', { method: 'POST', body: job, auth: true });
+  });
+  on('PATCH', '/api/auto-upload/jobs/:id', async (request) => {
+    const body = await request.json<{ algorithmNodeId?: string } & AutoUploadJobPatch>();
+    const algorithm = nodeOfType(body.algorithmNodeId, 'algorithm', 'Algorithm node');
+    // Provider, account and delegation fields are fixed after creation; forward only the
+    // fields the algorithm node allows a job update to change.
+    const patch: Record<string, unknown> = {};
+    for (const key of AUTO_UPLOAD_PATCH_FIELDS) if (key in body) patch[key] = body[key];
+    return nodes.client(algorithm).json<{ job: AutoUploadJob }>(`/v1/auto-upload/jobs/${encodeURIComponent(request.params.id)}`, {
+      method: 'PATCH',
+      body: patch,
+      auth: true,
+    });
+  });
+  on('DELETE', '/api/auto-upload/jobs/:id', (request) => {
+    const algorithm = nodeOfType(request.query.get('algorithmNodeId'), 'algorithm', 'Algorithm node');
+    return nodes.client(algorithm).json<{ ok: true }>(`/v1/auto-upload/jobs/${encodeURIComponent(request.params.id)}`, {
+      method: 'DELETE',
+      auth: true,
+    });
+  });
+  on('POST', '/api/auto-upload/jobs/:id/run', async (request) => {
+    const body = await request.json<{ algorithmNodeId?: string }>();
+    const algorithm = nodeOfType(body.algorithmNodeId, 'algorithm', 'Algorithm node');
+    return nodes.client(algorithm).json<{ job: AutoUploadJob }>(`/v1/auto-upload/jobs/${encodeURIComponent(request.params.id)}/run`, {
+      method: 'POST',
+      body: {},
+      auth: true,
+    });
   });
   // Developer builds only: a static data host on the provider, so a full or base URL can
   // be offered and fetched locally. Production builds do not carry these endpoints.

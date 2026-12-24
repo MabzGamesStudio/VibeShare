@@ -2,7 +2,7 @@ import type { AccountResponse, AuthMode, NodeEntry } from '../shared/clientapi.j
 import { RemoteError, type Transport } from '../shared/remote.js';
 import { log } from '../shared/node/log.js';
 import { EncryptionMismatchError, NodeClient, ProtocolMismatchError, type RequestResult } from '../shared/nodeclient.js';
-import { formatNodeRef, parseNodeRef, parseNodeRefs, type NodeType } from '../shared/noderef.js';
+import { formatNodeRef, normalizeNodeUrl, parseNodeRef, parseNodeRefs, type NodeType } from '../shared/noderef.js';
 import type { ProviderInfo, AlgorithmInfo, NodeInfo } from '../shared/protocol.js';
 import { selectEncryptionScheme } from '../shared/encryption.js';
 import type { ClientStoreLike } from './model.js';
@@ -296,6 +296,26 @@ export class NodeManager {
       node.maxPrice = value === null || value === undefined || Number.isNaN(Number(value)) ? undefined : Math.max(0, Number(value));
     }
     this.changed();
+    return node;
+  }
+
+  /**
+   * Moves a node to a new URL without changing its key identity: the reference is rebuilt
+   * (so shares and future requests use the new address) and the cached NodeClient is
+   * dropped. The node's auth, accounts and signed identity stay the same; the caller can
+   * refresh its signed info from the new URL.
+   */
+  relocate(id: string, url: string): NodeEntry {
+    const node = this.require(id);
+    const next = normalizeNodeUrl(url);
+    if (!next) throw new RemoteError(400, 'bad_request', 'Not a node URL');
+    if (next === normalizeNodeUrl(node.url)) return node;
+    node.url = next;
+    node.ref = formatNodeRef({ type: node.type, id: node.id, url: next });
+    // The cached client carries the old URL and old expected address behaviour.
+    this.clients.delete(id);
+    this.changed();
+    this.traces.trace('basic', 'nodes', 'node relocated', { message: node.name, data: { node: node.id, url: next } });
     return node;
   }
 

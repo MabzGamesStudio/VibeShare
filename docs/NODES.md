@@ -26,7 +26,7 @@ bar (some tabs carry hover menus with further pages):
 | Provider node | Search algorithm node |
 |---|---|
 | Overview (reference, stats, node info) | Overview |
-| Content (hover: *Add locally*, *Client suggestion*) | Review (hover: *Submissions*, *Suggestions*, *Content for creators*, *Creator icons*, *Account links*) |
+| Content (hover: *Add locally*, *Client suggestion*, *Review*, *Delete review*, *Download queue*) | Review (hover: *Submissions*, *Suggestions*, *Content for creators*, *Creator icons*, *Account links*) |
 | Storage (backends) | Catalog (hover: *Catalog*, *Creators*, *Groups*, *Topics*) |
 | Tiers | Claims (credit multipliers per source) |
 | Peers (peering + content sync) | Peers (peering + metadata exchange + content sync) |
@@ -35,11 +35,12 @@ bar (some tabs carry hover menus with further pages):
 | Tracing (the node's local trace log) | Payments |
 | Settings (hover: every settings group) | Tracing · Settings |
 
-*Settings* groups: **General**, **Encryption** (both kinds), **Logging and
-tracing**, then
-provider: *Prices and storage*, *Rewards*, *Content URLs*, *Storage service*;
-algorithm: *Ranking*, *Prices*, *Rewards*, *Policy and creators*, *Discovery*,
-*Peering*, *Seen-content filters*, *Comments*, *Console*. Everything lives in
+*Settings* groups: both kinds have **General**, **Ethereum URL tracker**,
+**Credits transfers**, **Encryption** and **Logging and tracing**; the provider
+adds *Video encoding*, *Prices and storage*, *Rewards*, *Content URLs*, *Storage
+service* and *Apify video downloader*; the algorithm node adds *Ranking*,
+*Prices*, *Rewards*, *Policy and creators*, *Discovery*, *Peering*,
+*Seen-content filters*, *Comments* and *Console*. Everything lives in
 `<data>/config.json` and can be edited as JSON in *Settings* as well; host and
 port changes need a restart.
 
@@ -79,6 +80,31 @@ port changes need a restart.
   turned on in *Settings → Logging and tracing*) with the *Tracing* tab: search,
   time span, level filters and one timeline per API request. Stored trace events
   are pruned after the configured expiration.
+- **Ethereum URL tracker** — *Settings → Ethereum URL tracker* lets either node
+  publish the URLs clients can use to reach it in a public `UrlTracker` contract.
+  Off by default. Configure the node's Ethereum address (a `0x` address, or a
+  compressed/uncompressed public key from which the address is derived; private
+  keys and seed phrases are refused), the deployed contract address, an http(s)
+  RPC URL and the chain id. The node keeps only these public values in
+  `config.json` and, while enabled, advertises
+  `urlTracker: { enabled, ethereumAddress, contractAddress, rpcUrl?, chainId }` in
+  its signed `/v1/info`. It never contacts the RPC itself, never stores a wallet
+  key and never signs Ethereum transactions. The wallet panel under the fields
+  connects an EIP-1193 wallet (MetaMask or compatible) whose account and chain
+  must match the configured address/chain; it reads the record through the RPC,
+  publishes comma-separated http(s) URLs with `setUrls` (*Read on-chain record*,
+  *Save URLs on-chain*, *Use this node's public URL*), and — after ticking the
+  irreversible-lock acknowledgement — calls `lockEdits()` (*Lock edit privileges
+  permanently*). The panel works even while advertising is switched off, as long
+  as the address, contract, RPC and chain fields are filled in; the enable switch
+  only controls the signed-info advertisement. Locking cannot be undone; if a key
+  is exposed, lock the old record and move to a new address. The contract holds
+  no ETH and no ETH is moved — only network gas is spent when the wallet sends a
+  transaction — and on-chain URLs are public forever. Clients apply the first valid URL in the list
+  and stay on a node's current URL while it remains listed; to move a node,
+  publish the new URL first, then remove the old one, and keep the old host
+  serving until clients refresh and pass their trust delay. Deployment and client
+  setup: [ETHEREUM.md](ETHEREUM.md) and [ethereum/README.md](../ethereum/README.md).
 - **Peering** with same-kind nodes (chunks for providers, metadata for algorithm
   nodes) — see below and [OPERATORS.md](OPERATORS.md).
 
@@ -95,6 +121,41 @@ it issues itself.
   about it (manifest metadata, sources, chunks and the backends holding them,
   downloads and credits). Client suggestions (missing source links, duplicate
   content ids, absent data) are reviewed here.
+- **Download queue** — *Content → Download queue* lists URLs the provider fetches
+  in order: operator-added URLs plus submissions from clients and auto-uploaders.
+  Rows show the detected type, status and progress (download, `.vvsh` encoding,
+  storing), who submitted them, the final cid (the `.vvsh` cid when one was built),
+  VVSH state and any error; only the latest completed row is kept. Operators can
+  add comma-separated URLs, reorder rows by dragging the grip at the left (only
+  the grip starts a drag — URLs and other row text stay normally selectable; the
+  up/down buttons remain the keyboard path), remove one (cancelling an in-flight
+  download), and follow the running/idle state while the page polls. Video URLs
+  get one automatic `.vvsh` encoding at the highest standard height that fits the
+  source. Operator rows are free and accepted directly; client and auto-upload
+  rows are charged to their account and wait for review when `review.enabled` is
+  on. The queue is persisted in `download-queue.json`; interrupted rows return to
+  `queued` after a restart, and completed rows are announced to the node's
+  configured algorithm peers (a built `.vvsh` first).
+- **Apify video downloader** — *Settings → Apify video downloader* can route URL
+  downloads through Apify. When enabled, the provider sends the original page URL
+  to the configured actor, reads the media URL from the run's default dataset and
+  then downloads that media through the normal safe-fetch/ingest path; the
+  original URL stays the content source and the resolved URL is never sent
+  through Apify again. *Auto-configure* (on by default) uses the recommended
+  `hgservices/video-downloader-converter` actor, its built-in input template
+  (`{{url}}`, optional `{{name}}`) and the `videoFileUrl` result field; switch it
+  off to set a custom actor ID, JSON input template and dotted result field. The
+  Apify API token is stored on this node in `config.json` (the admin field is
+  masked), sent only to the configured Apify API endpoint, never sent to clients
+  and redacted from errors. Enabling requires the token, an http(s) API base and
+  positive wait/poll numbers; custom mode also needs an actor ID, a JSON-object
+  input template and a dotted result field (auto-configure ignores those custom
+  fields, and a disabled hook is not validated). Runs are polled until finished
+  up to *Longest Apify run wait* (600 s default; `pollMs` 3000 by default; API
+  base default `https://api.apify.com/v2`). Failures (no usable result,
+  failed/aborted run, wait timeout) become a failed ingest (`502` on `/v1/content/fetch`) or a failed
+  queue row, and the original URL is not fetched directly. The hook applies to
+  `POST /v1/content/fetch` and the Download queue; it adds no wire fields.
 - **Storage backends** — local disk, S3-compatible (AWS, Cloudflare R2,
   Backblaze B2, Wasabi, MinIO, Storj, Filebase…), WebDAV (Nextcloud, rclone…),
   IPFS, read-only HTTP mirrors, other VibeShare providers (pull-through
@@ -175,11 +236,35 @@ never set are reported as *unknown*.
   API's daily search budget. The queue of creators still to look at is persisted,
   so a huge subscription list continues where the last run stopped (creators
   that failed come first) instead of restarting.
+- **Auto-upload jobs** — clients can schedule this node to watch their
+  subscriptions (creators, groups or topics), find the newest content on the
+  chosen platforms, optionally transform its URLs, and submit the results to a
+  provider node's download queue under a signed delegation. Jobs are created and
+  managed by the account that owns them (client *Subscriptions → info → Auto
+  uploader*); creating one charges `pricing.autoUpload` once (10 credits by
+  default; 0 makes it free) after the delegation, authorization (`authorized:
+  true`), provider reference and settings validate. A new job starts about a second
+  after it is saved; after each run it waits `intervalHours` (1 by default, 1–720), taking
+  up to `count` pieces per run (10 by default, 1–100); `skipNativeCid` is on by
+  default,
+  and an optional URL transformer runs in a sandboxed context. Jobs persist in
+  `auto-upload.json`; enabled jobs re-arm after a restart, interrupted runs retry
+  as a whole, and the signed delegation is stored privately and never returned by
+  the job API. The provider charges the provider account named in the delegation
+  for its normal download/conversion/storage work; the algorithm job fee is
+  separate. The account can run a job now or delete it (stop).
 - **Platform APIs** — the *API keys* tab holds credentials from the operator's
   own developer accounts (Vimeo, Twitch, YouTube, Flickr, Unsplash, Pexels,
   GIPHY, Tenor, Imgur, DeviantArt, Europeana, Reddit, Tumblr, X, Instagram,
   Spotify, Jamendo, Freesound). Each API gets a daily budget split between
-  crawling and client searches.
+  crawling and client searches. Each adapter's card also has two robots.txt
+  controls: an acknowledgement (*I confirm I am only accessing my own data or
+  data covered by fair use.*) and, once that is ticked, *Ignore robots.txt
+  recommendations for requests made with this API key*. The bypass applies only
+  to that adapter's own feed/page fetches — the shared host rate limits,
+  private-address guard and redirect bounds still apply — and removing the
+  acknowledgement clears the bypass. The node rejects `ignoreRobots: true`
+  without `robotsAcknowledged: true` (both live under `crawler.adapters.<id>`).
 - **Sources and priorities** — every source of content with its listed/pending
   counts; untick to stop crawling a source, set priorities 0–10 to weight feeds
   and search, and narrow the web crawler with site allow/deny lists.

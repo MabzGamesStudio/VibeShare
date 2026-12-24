@@ -19,12 +19,14 @@ On first start a node creates in its data directory:
 | `config.json` | Everything below. Edit it, or use *Settings* in the dashboard (changes apply at once; host and port need a restart). |
 | `ledger.json`, `ledger-audit.jsonl` | Accounts, balances, and an append-only log of every credit movement. |
 | `payments.json` | Invoices, used transactions, vouchers (stored hashed). |
-| provider: `content-index.json`, `uploads.json`, `storage-service.json`, `blobs/` | Content index, pending uploads, storage jobs, local chunks. |
-| algorithm: `registry.json`, `contributions.json`, `thumbnails/` | Listed/blocked content and creators, votes/suggestions/submissions, thumbnails. |
+| provider: `content-index.json`, `uploads.json`, `storage-service.json`, `content-urls.json`, `downloads.json`, `download-queue.json`, `blobs/` | Content index, pending uploads, storage jobs, content URLs, downloaded copies, ordered download queue, local chunks. |
+| algorithm: `registry.json`, `contributions.json`, `auto-upload.json`, `thumbnails/` | Listed/blocked content and creators, votes/suggestions/submissions, auto-upload jobs, thumbnails. |
 
 `--config <file>` reads the configuration from elsewhere; `--port`, `--host`, `--public-url` and `--name` override it for one run.
 
-**Network.** Put the node behind a reverse proxy with TLS (Caddy, nginx, Traefik) and set `publicUrl` to the address clients use; set `trustProxy: true` so per-IP limits see real addresses. Docker: `docker compose up -d` ([docker-compose.yml](../docker-compose.yml)). systemd: [examples/systemd](../examples/systemd).
+**Deploying and upgrading.** Containers keep **all** node state under `/data`: `VIBESHARE_HOME=/data` makes the provider's data directory `/data/provider` and the algorithm's `/data/algorithm`, and the Compose/Kubernetes commands pass those `--data` paths explicitly. Keep the same persistent volume or PVC mounted at `/data` across every image pull, rebuild and rollout; never delete or recreate it to upgrade. Back up the volume/PVC before upgrading; never use `docker compose down -v` or `kubectl delete -f deploy/kubernetes/vibeshare.yaml` (it contains the PVCs). The table above lists the principal files; the complete state-file inventory, Docker Compose/Kubernetes deploy and upgrade steps, backup/restore/snapshot procedures, capacity growth, verification checklist and audit/secret notes are in [DEPLOYMENT.md](DEPLOYMENT.md). For an AI/operator quick reference see [AGENTS.md](../AGENTS.md); deployment files are in [deploy/](../deploy).
+
+**Network.** Put the node behind a reverse proxy with TLS (Caddy, nginx, Traefik) and set `publicUrl` to the address clients use; set `trustProxy: true` so per-IP limits see real addresses. Docker Compose and Kubernetes manifests: [DEPLOYMENT.md](DEPLOYMENT.md) (quick start in [deploy/README.md](../deploy/README.md)). systemd: [examples/systemd](../examples/systemd).
 
 **Video conversion.** Provider-side VVSH conversion prefers the `ffmpeg` executable with `libvpx-vp9` and `libopus`; set `VIBESHARE_FFMPEG=/path/to/ffmpeg` when it is not on `PATH`. The Docker image installs it. Without a usable executable/codecs the provider logs a warning and uses its pinned Mediabunny/NodeAV fallback where that native codec is available. Every rendition is encoded at its configured resolution, frame rate and bitrate into standalone WebM chunks. Uploads are indexed pieces with one client retry; conversion then runs as a polled job, so no long conversion response depends on a reverse-proxy timeout.
 
@@ -59,6 +61,13 @@ On first start a node creates in its data directory:
     "onionPort": 80,
     "outbound": "onion",             // off | onion | all: which of the node's own requests use Tor
     "proxy": ""                      // Tor's SOCKS address; empty = 127.0.0.1:9050 (or 9150)
+  },
+  "urlTracker": {                    // optional Ethereum URL tracker; see docs/ETHEREUM.md
+    "enabled": false,
+    "ethereumAddress": "",           // address or public key that owns the on-chain URL record
+    "contractAddress": "",           // deployed UrlTracker contract (ethereum/UrlTracker.sol)
+    "rpcUrl": "",                    // http(s) JSON-RPC endpoint; required while enabled
+    "chainId": 1                     // chain where the contract is deployed (1 = Ethereum mainnet)
   }
 }
 ```
@@ -87,6 +96,58 @@ user must be able to read Tor's cookie file (on Debian: add it to the `debian-to
 service; `all` also every request to other nodes and, on algorithm nodes, the crawler (names are
 then resolved by Tor; note that many sites block Tor exits); `off` none. Payment checks and
 storage backends always connect directly.
+
+### Ethereum URL tracker
+
+Both provider and algorithm nodes can advertise their current public URL(s) through a small
+Ethereum registry contract. It is **off by default** and optional; enabling it does not create
+any new node state files or change the data layout. The contract source is
+[`ethereum/UrlTracker.sol`](../ethereum/UrlTracker.sol), deployment instructions are in
+[`ethereum/README.md`](../ethereum/README.md), and the feature overview is
+[`docs/ETHEREUM.md`](ETHEREUM.md).
+
+```jsonc
+"urlTracker": {
+  "enabled": false,                 // advertise urlTracker in signed /v1/info when true
+  "ethereumAddress": "",            // address or secp256k1 public key; normalized to checksummed address
+  "contractAddress": "",            // deployed UrlTracker contract address (0x…)
+  "rpcUrl": "",                     // http(s) JSON-RPC endpoint; required while enabled
+  "chainId": 1                      // chain id where the contract is deployed (1 = mainnet, 11155111 = Sepolia)
+}
+```
+
+- `enabled` is false by default. Enabling requires `ethereumAddress`, `contractAddress` and
+  `rpcUrl`; a disabled node may keep them empty. `chainId` is a positive integer (default 1).
+- `ethereumAddress` is the address (or compressed/uncompressed secp256k1 public key) whose
+  record clients read. Private keys and seed phrases are never accepted or stored. The wallet
+  you connect in the admin panel must control that address.
+- `contractAddress` is the single deployed `UrlTracker` contract; it can be shared by many
+  nodes, each with its own address record. `rpcUrl` must be `http(s)` and matches `chainId`.
+- While enabled, the node includes `urlTracker` in its **signed** `/v1/info`. It holds no
+  wallet key and never sends Ethereum transactions; the admin console's panel reads the
+  contract through the configured RPC and writes through the connected EIP-1193 wallet. The
+  node never holds or transfers ETH.
+- The record is a comma-separated URL list keyed by `ethereumAddress`; the operator sets it
+  from **Settings → Ethereum URL tracker** in the admin console. The panel can still read,
+  publish and lock the record when tracking is disabled but the address/contract/RPC fields
+  are complete; the node only advertises the record while `enabled` is true. `setUrls` stores
+  the list and updates `updatedAt` to the block timestamp; `lockEdits()` permanently disables
+  further edits for that address. **The lock is irreversible**; use a new address if you need
+  to change keys, and lock the old one if its key may be exposed.
+- Changing URLs is an on-chain transaction; no node redeploy, config change or contract
+  redeploy is needed while the address is unlocked. Only gas is paid. On-chain data is public
+  and permanent; never put secrets in the URLs. The contract does not prove control of URL
+  content — clients still verify the node's signed info and hashes.
+- Clients opt in separately under **Nodes → Ethereum URL tracker** (off by default; contract
+  override, RPC, chain id, refresh default 24 hours, trust delay default 60 minutes). A new
+  on-chain URL is trusted only after the delay (`updatedAt` age) has passed. The current
+  client applies only the first valid URL, leaves a node on its current URL if that URL is
+  in the list, and does not fail over; to move a node, publish the new URL first and remove
+  the old one from the list. See [ETHEREUM.md](ETHEREUM.md) and [CLIENT.md](CLIENT.md).
+- Contract deployment, wallet setup, lock/rotation and client caching are covered in
+  [ethereum/README.md](../ethereum/README.md). In containers, the only change is the
+  `urlTracker` block in the node's persisted `config.json`; volatile contract data lives on
+  Ethereum. See [DEPLOYMENT.md](DEPLOYMENT.md#10-ethereum-url-tracking-optional).
 
 ## Payment methods
 
@@ -171,6 +232,8 @@ The call waits for the download and, for a video, the automatic `.vvsh` conversi
 
 The response's `id` is the raw content id (with the source), `vvsh.id` is the generated stream (when any), and `announcements` report which configured algorithm peers listed or queued either one. For videos the `.vvsh` is announced first, so opening the URL source resolves to the chunked stream. Both wait for the operator's review unless `review.enabled` is false or a trusted algorithm peer accepts them; accepting the raw video also accepts its derived `.vvsh`.
 
+The provider's **Download queue** (*Content → Download queue*) uses the same fetch limits, pricing and review rules. Operator rows are free and accepted directly; rows submitted by a client account or a signed auto-uploader charge the client account or the provider key account named in the delegation, and wait for review when `review.enabled` is on. A queued video gets one automatic `.vvsh` encoding at the highest standard height that fits the source. The queue is persisted in `download-queue.json`; interrupted rows return to `queued` after a restart and are retried in order.
+
 ```jsonc
 "contentFetch": {
   "allowPrivateAddresses": false, // tests/intranets only; localhost, private and .local targets are refused by default
@@ -230,7 +293,7 @@ Jobs for tiered content are opened by the tier plan itself — every tier row in
 ### Policy, pricing and rewards
 
 ```jsonc
-"pricing": { "feed": 0, "search": 0, "lookup": 0, "submission": 0 },   // credits per request
+"pricing": { "feed": 0, "search": 0, "lookup": 0, "submission": 0, "autoUpload": 10 },   // credits per request; autoUpload = one-time auto-uploader job fee
 "rewards": {
   "vote": 1, "voteDailyCap": 50,      // first vote on each item, up to N rewarded votes a day
   "acceptedSuggestion": 10,            // to everyone who made an accepted suggestion
@@ -359,7 +422,11 @@ The *Sources* tab lists every source of content — VibeShare (content published
 - Turn on `powBits` and `perIpPerHour` if you hand out signup credits.
 - Use read-only backends (`write: false`) for storage you do not control.
 - Back up the data directory: the ledger is your users' money.
+- For Ethereum URL tracking: keep the wallet's seed phrase/private key off the node and out
+  of the node backup; the contract holds no ETH and needs no node-side key. Lock an address
+  immediately if its key is exposed, then move to a new wallet/address. Remember that URL
+  records are public and permanent on-chain.
 
 ## See also
 
-[QUICKSTART.md](QUICKSTART.md) · [NODES.md](NODES.md) · [CLIENT.md](CLIENT.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [EXTENDING.md](EXTENDING.md) · [INDEX.md](INDEX.md)
+[QUICKSTART.md](QUICKSTART.md) · [NODES.md](NODES.md) · [CLIENT.md](CLIENT.md) · [ETHEREUM.md](ETHEREUM.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [EXTENDING.md](EXTENDING.md) · [INDEX.md](INDEX.md)

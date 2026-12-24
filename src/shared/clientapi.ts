@@ -1,4 +1,5 @@
 // Types of the client daemon's local API (GUI ⇄ daemon). Browser-safe: no Node imports.
+import type { UrlTrackerClientSettings } from './ethereum.js';
 import type { NodeType } from './noderef.js';
 import type { Manifest } from './content.js';
 import type { CommentBlock, CommentOrder, CommentVotes } from './comments.js';
@@ -419,6 +420,8 @@ export interface Settings {
   subscriptionOrder: 'subscribed' | 'random' | 'az' | 'za' | 'recent';
   /** The hosting platform tabs shown in the provider jobs instructions (checked = shown). */
   hostingTabs: string[];
+  /** Optional Ethereum URL tracking: resolve node URLs from a public contract. Off by default. */
+  urlTracker: UrlTrackerClientSettings;
   /** How many history rows one page shows. */
   historyPageSize: number;
   /** Drop local watch and search history older than this many days (0 = keep forever). */

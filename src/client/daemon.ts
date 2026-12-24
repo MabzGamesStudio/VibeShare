@@ -56,11 +56,15 @@ export interface ClientOptions {
   quietStorageNotes?: boolean;
   /** Keeps expected request failures out of the console (used by the demo). */
   quietLogs?: boolean;
+  /** How often due Ethereum URL-tracker checks run while enabled (default 5 minutes). */
+  urlTrackerIntervalMs?: number;
   /** Force this key algorithm, re-deriving the saved seed (used by the demo to show vk2). */
   identityAlgorithm?: 'ed25519' | 'ml-dsa-87';
 }
 
 const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+/** How often the daemon asks the URL tracker to apply pending records and refresh due nodes. */
+const URL_TRACKER_TICK_MS = 5 * 60_000;
 
 /**
  * The client node: a local daemon that owns the user's keys, nodes, credits and
@@ -83,6 +87,7 @@ export class ClientNode {
   private router = new Router();
   private server: Server | null = null;
   private refreshTimer: NodeJS.Timeout | null = null;
+  private urlTrackerTimer: NodeJS.Timeout | null = null;
   private thumbs = new Map<string, { type: string; data: Buffer }>();
   /**
    * The `x-vs-trace` header of the request being dispatched: the guard is the only hook
@@ -231,6 +236,24 @@ export class ClientNode {
     if (next.storageService.enabled && !wasEnabled) this.worker.start();
     if (!next.storageService.enabled && wasEnabled) this.worker.stop();
     if (next.storageService.enabled) void this.worker.sync();
+    const trackerWasEnabled = previous.urlTracker?.enabled === true;
+    if (next.urlTracker.enabled && !trackerWasEnabled) {
+      this.startUrlTrackerTimer();
+      void this.core.urlTracker.checkDue();
+    }
+    if (!next.urlTracker.enabled && trackerWasEnabled) this.stopUrlTrackerTimer();
+  }
+
+  private startUrlTrackerTimer(): void {
+    this.stopUrlTrackerTimer();
+    this.urlTrackerTimer = setInterval(() => void this.core.urlTracker.checkDue(), this.options.urlTrackerIntervalMs ?? URL_TRACKER_TICK_MS);
+    this.urlTrackerTimer.unref();
+  }
+
+  private stopUrlTrackerTimer(): void {
+    if (!this.urlTrackerTimer) return;
+    clearInterval(this.urlTrackerTimer);
+    this.urlTrackerTimer = null;
   }
 
   // -------------------------------------------------------------------------
@@ -502,12 +525,17 @@ export class ClientNode {
       this.refreshTimer = setInterval(() => void this.nodes.refreshAll(), this.options.refreshIntervalMs);
       this.refreshTimer.unref();
     }
+    if (this.settings.urlTracker.enabled) {
+      this.startUrlTrackerTimer();
+      void this.core.urlTracker.checkDue();
+    }
     if (this.settings.storageService.enabled) this.worker.start();
     this.options.onSettings?.(this.settings);
   }
 
   async stop(): Promise<void> {
     if (this.refreshTimer) clearInterval(this.refreshTimer);
+    this.stopUrlTrackerTimer();
     this.core.stopBloomJob();
     this.worker.stop();
     if (this.server) await closeServer(this.server);
