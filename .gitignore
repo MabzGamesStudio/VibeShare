@@ -26,6 +26,8 @@ npm-debug.log*
 .env
 .env.local
 .vscode/
+compose.home.yaml
+site.env
 
 # Scratch files from debugging (never commit these)
 /*.txt
