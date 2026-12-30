@@ -4,7 +4,17 @@ import { Link } from 'react-router-dom';
 import type { FeedItem, PageConfig } from '../../../../src/shared/clientapi';
 import { usePreviewSeen } from '../../bloom';
 import { aspectOf, imageFor, previewsEnabled } from '../../media';
+import { useApp } from '../../state';
 import { formatDuration, watchPath } from '../../util';
+import {
+  WATCH_POSITION_EVENT,
+  WATCH_PROGRESS_VIDEO_FORMATS as VIDEO_FORMATS,
+  loadWatchPositions,
+  previewWatchProgressOf,
+  watchPositionsKey,
+  type SavedWatchPositionMap,
+  type WatchPositionSettings,
+} from '../../watchPosition';
 import { ShareButton } from '../Share';
 import { PostDownload } from '../Download';
 import { SaveCidButton } from '../SaveCid';
@@ -21,7 +31,66 @@ function previewOf(item: FeedItem): string | undefined {
   return undefined;
 }
 
-const VIDEO_FORMATS = new Set(['video', 'short-video', 'live']);
+/**
+ * Saved positions for the active profile. Re-reads when the profile, the saving setting,
+ * the lifetime or the stored map changes: players dispatch WATCH_POSITION_EVENT in this
+ * tab, while the storage event covers another tab changing this profile's map.
+ */
+function useWatchPreview(): { positions: SavedWatchPositionMap; settings: WatchPositionSettings | undefined } {
+  const { state } = useApp();
+  const settings = state?.settings;
+  const profileId = state?.activeProfile ?? '';
+  const enabled = settings?.saveVideoPositions !== false;
+  const lifetime = settings?.videoPositionLifetimeHours;
+  const contextKey = `${profileId}|${enabled ? 'on' : 'off'}|${lifetime ?? ''}`;
+  const [loaded, setLoaded] = useState<{ key: string; positions: SavedWatchPositionMap }>({ key: '', positions: {} });
+  useEffect(() => {
+    if (!settings || !enabled) {
+      setLoaded({ key: contextKey, positions: {} });
+      return;
+    }
+    const refresh = () => setLoaded({ key: contextKey, positions: loadWatchPositions(profileId, settings) });
+    refresh();
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === watchPositionsKey(profileId)) refresh();
+    };
+    window.addEventListener(WATCH_POSITION_EVENT, refresh);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(WATCH_POSITION_EVENT, refresh);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [contextKey, enabled, profileId, settings]);
+  // Never show a previous profile's/setting's progress for even one frame.
+  return { positions: enabled && loaded.key === contextKey ? loaded.positions : {}, settings };
+}
+
+/**
+ * The bottom-of-preview progress bar for a saved playback position. Rendered only for
+ * video previews and only when saving is on and the saved position and duration are
+ * known; the card's duration label stays in the overlay above it.
+ */
+function ThumbProgress({ item }: { item: FeedItem }) {
+  const { positions, settings } = useWatchPreview();
+  const progress = previewWatchProgressOf(item, positions[item.id], settings);
+  if (!progress) return null;
+  const percent = Math.round(progress.percent);
+  const label = `Saved at ${formatDuration(progress.position)} of ${formatDuration(progress.duration)} (${percent}%)`;
+  return (
+    <div
+      className="thumb-progress"
+      role="progressbar"
+      aria-label={`Saved playback position for ${item.title}`}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={percent}
+      aria-valuetext={label}
+      title={label}
+    >
+      <div style={{ width: `${progress.percent}%` }} />
+    </div>
+  );
+}
 
 /**
  * The picture of an item. In inline mode clicking a video starts playing it in place
@@ -51,6 +120,7 @@ export function ItemThumb({ item, share = true, inline = false }: { item: FeedIt
               </span>
             </>
           )}
+          <ThumbProgress item={item} />
         </button>
         {share && (
           <span className="thumb-actions">
@@ -96,6 +166,7 @@ export function ItemThumb({ item, share = true, inline = false }: { item: FeedIt
             <span className="thumb-label">{formatDuration(item.durationSeconds)}</span>
           </span>
         ) : null}
+        {VIDEO_FORMATS.has(item.format) ? <ThumbProgress item={item} /> : null}
       </Link>
       {share && (
         <span className="thumb-actions">
@@ -172,12 +243,14 @@ function TileMedia({ item, inline, src }: { item: FeedItem; inline: boolean; src
     return (
       <button type="button" className="thumb-link" onClick={() => setPlaying((on) => !on)} aria-label={playing ? `Pause ${item.title}` : `Play ${item.title}`}>
         {playing ? <MediaView item={item} active paused={false} muted controls loop={false} /> : <Poster item={item} src={src} />}
+        <ThumbProgress item={item} />
       </button>
     );
   }
   return (
     <Link to={watchPath(item.id)} aria-label={item.title}>
       <Poster item={item} src={src} />
+      {VIDEO_FORMATS.has(item.format) ? <ThumbProgress item={item} /> : null}
     </Link>
   );
 }

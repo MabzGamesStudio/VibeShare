@@ -321,6 +321,11 @@ export class ClientCore {
     return this.contents.myCreatorSuggestions(node);
   }
 
+  /** Waits for any active hidden-profile seal to be written (called before a daemon stop). */
+  async flushProfiles(): Promise<void> {
+    await this.profiles.flushSeals();
+  }
+
   updateSettings(patch: Partial<Settings>): Settings {
     return this.profiles.updateSettings(patch);
   }

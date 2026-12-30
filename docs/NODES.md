@@ -188,7 +188,27 @@ it issues itself.
   prefers **FFmpeg** with `libvpx-vp9` and `libopus` (`VIBESHARE_FFMPEG` when not
   on `PATH`); without it the provider uses its pinned Mediabunny/NodeAV fallback.
   Conversion is a polled job with chunked uploads, so long videos survive
-  reverse-proxy timeouts.
+  reverse-proxy timeouts. Objects uploaded for a stream (`PUT /v1/vvsh/objects/:hash`)
+  and objects produced by a `/v1/vvsh/convert` job are **staged for that account
+  outside content storage** (under the operating system's temporary directory), never
+  in the content index or storage backends: an abandoned upload, a failed conversion
+  job or a crash cannot leave permanent blobs or content without a CID. For these
+  streams, only `PUT /v1/vvsh/manifest` turns them into content: it walks the
+  manifest's tree, requires every object to be staged for the same account or
+  already committed (otherwise `409 incomplete` with the `missing` hashes, without
+  writing anything), promotes the staged objects into content storage with
+  reference counts, drops the staging copies and commits the content; re-committing
+  the same manifest is idempotent. A failed commit rolls back newly written objects;
+  a failed conversion removes its partial staged objects immediately. Uncommitted staged objects expire
+  after 24 hours and are swept on startup and during garbage collection; staged
+  bytes are not counted as content or storage and do not survive container
+  recreation. VVSH objects are reference-counted across every stream that uses
+  them: pending streams keep their own objects hidden until accepted, deleting one
+  stream keeps objects that another stream still shares, and legacy zero-reference
+  VVSH trees are reconciled during garbage collection. URL-fetch auto-conversion
+  (`/v1/content/fetch`) still commits its derived stream directly; a failed run's
+  partial objects wait for the normal GC grace period, while the raw content it
+  fetched already has its CID.
 
 ## Search algorithm node
 

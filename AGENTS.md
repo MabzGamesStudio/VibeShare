@@ -4,18 +4,21 @@ Read this before changing, running or deploying the repository. It is the short,
 durable orientation for an AI agent or a new operator. The full operator reference is
 [docs/OPERATORS.md](docs/OPERATORS.md), the code map is
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), deployment procedures are in
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), optional Ethereum URL tracking is in
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), building/releasing is in
+[docs/BUILDING.md](docs/BUILDING.md), optional Ethereum URL tracking is in
 [docs/ETHEREUM.md](docs/ETHEREUM.md) and [ethereum/README.md](ethereum/README.md), and
 every document is indexed in [docs/INDEX.md](docs/INDEX.md).
 
 ## 1. What this repository is
 
 VibeShare is a decentralized content network in TypeScript (ESM, Node.js 22+). One
-repository contains three node types plus the GUI/desktop/mobile clients:
+repository contains three node types plus the GUI/desktop clients. The client also runs
+in mobile browsers through the static web client; there is no native iOS/Xcode app or
+`.ipa` build.
 
 | Node | Code | Default port | Role | Container data directory |
 |---|---|---|---|---|
-| **Client** | `src/client/`, `gui/`, `desktop/`, `mobile/` | 7700 (local GUI/API only) | User's keys, credits, node list, library; verifies every manifest/chunk; streams, publishes, votes. | not a server deployment |
+| **Client** | `src/client/`, `gui/`, `desktop/` | 7700 (local GUI/API only) | User's keys, credits, node list, library; verifies every manifest/chunk; streams, publishes, votes. Also runs as the static web client in desktop and mobile browsers. | not a server deployment |
 | **Content provider** | `src/provider/` | 7701 | Stores content (local disk, S3, WebDAV, IPFS, mirrors, peers, client storage), serves chunks, issues credits, runs tiers and the storage service. | `/data/provider` |
 | **Search algorithm** | `src/algorithm/` | 7702 | Lists/blocks content ids, owns metadata, ranks, answers feeds/searches, runs the crawler, comments, creators/groups/topics. | `/data/algorithm` |
 | **Demo** | `src/demo/` | 7700–7702 | Provider + algorithm + client with sample content. | host app-data |
@@ -27,10 +30,13 @@ ids, crypto, HTTP/JSON store, encryption, VVSH). `src/shared/` is browser-safe e
 out of browser-safe modules.
 
 Source entry point: `src/cli.ts` → `dist/cli.js` → `vibeshare <client|provider|algorithm|demo|info>`.
-The GUI (React/Vite) is in `gui/`; the static web client is built from
-`gui/src/web/` and written to `distribution/web/`. `ethereum/` holds the optional
-URL-tracker Solidity contract and deployment guide; the shared ABI/helpers are in
-`src/shared/ethereum.ts`.
+The GUI (React/Vite) is in `gui/`: `index.html` is the client, `admin.html` is the node
+admin console. Both build to `gui/dist/`; the static web client is built from
+`gui/src/web/` and written to the checked-in `distribution/web/`. `ethereum/` holds the
+optional URL-tracker Solidity contract and deployment guide; the shared ABI/helpers are
+in `src/shared/ethereum.ts`. Output locations, how the admin page is built/served and why
+a container can keep an old "page built" stamp are explained in
+[docs/BUILDING.md](docs/BUILDING.md).
 
 ## 2. Commands an agent needs
 
@@ -44,18 +50,18 @@ npm --prefix gui ci
 # Type-check everything (root, tests, GUI)
 npm run typecheck
 
-# Full test suite (node:test via tsx); long
+# Full test suite (node:test via tsx; --test-force-exit and a 3-minute per-test timeout); long
 npm test
 
 # Targeted test(s)
 npx tsx --test tests/provider/compression.test.ts
 npx tsx --test tests/shared/noderef.test.ts tests/shared/units.test.ts
 
-# Build: dist/ (nodes/CLI), gui/dist/ (GUI), distribution/web/ (static web client)
+# Build: dist/ (nodes/CLI), gui/dist/ (client + admin GUI), distribution/web/ (static web client)
 npm run build
 npm run build:node      # only tsc -> dist/
-npm run build:gui       # only gui/
-npm run build:web       # static web client
+npm run build:gui       # only gui/ -> gui/dist/ (client + admin)
+npm run build:web       # static web client -> distribution/web/ (checked in)
 
 # Run from source (no build needed for the TS entry; GUI may need a build)
 npm run demo            # demo network; add -- --open for the browser
@@ -73,7 +79,15 @@ npm run generate:api
 
 - `npm run typecheck` includes the GUI; `npm run build` compiles the server, type-checks
   the GUI and bundles the GUI and static web client. Artifacts are `dist/`, `gui/dist/`,
-  `distribution/web/`.
+  `distribution/web/`. `gui/dist/` and `dist/` are git-ignored; `distribution/web/` is
+  committed and CI fails if it differs from a rebuild. A local build never updates a
+  running container or a published image. See [docs/BUILDING.md](docs/BUILDING.md).
+- `npm test` runs `tsx --test --test-force-exit --test-timeout=180000 'tests/**/*.test.ts'`;
+  CI also sets a 30-minute job timeout, so a hung test/file is reported and exits rather
+  than holding a worker for six hours. Fix the underlying open handle/test when one hangs.
+- Releases run on a pushed `v*` tag or by hand via the **Release** workflow's optional
+  `tag` input (default `v<package.json version>`); see [docs/BUILDING.md](docs/BUILDING.md)
+  and [`.github/workflows/release.yml`](.github/workflows/release.yml).
 - The working tree may contain concurrent human/agent changes. Inspect `git status` and
   `git diff` before editing; do not reset, discard or overwrite unrelated changes.
 - Do not create commits, branches, tags, releases, pushes, image builds or deploys unless
@@ -128,7 +142,9 @@ reset to queued and retried in order; enabled auto-upload jobs re-arm from their
 persisted `nextRunAt`, and a run interrupted mid-request is retried as a whole (not
 resumed URL-by-URL; the provider queue then handles the actual downloads). Work without
 a durable queue row (for example an individual in-progress encoding/request) starts over
-or is retried by the client.
+or is retried by the client. Provider VVSH staging for uncommitted `.vvsh` objects lives
+under the OS temp directory (outside `/data`), expires after 24 h, and is neither
+content nor backed up; it is lost across container recreation.
 
 **Ethereum URL tracking adds no node state files.** Its optional `urlTracker`
 (`enabled`, `ethereumAddress`, `contractAddress`, `rpcUrl`, `chainId`) lives in each
@@ -204,6 +220,11 @@ Admin console: `<public-url>/admin` (locally `http://127.0.0.1:<port>/admin`), l
 the admin token from the startup logs, `<data>/admin-token`, or
 `node dist/cli.js info --data <data>`. `/v1/info` is public and used for readiness
 probes; `/v1/admin/*` requires the token and is exempt from the encrypted-node guard.
+The console is built into `gui/dist/admin.html`; the Docker image copies `gui/dist` to
+`/app/gui/dist` and serves `/admin` from there. The header's `page built <timestamp>` is
+the Vite build time, not the deploy/start time. Rebuild and recreate the container (or
+roll out the new image) after an admin change; `npm run build` alone does not update a
+container. Diagnostics are in [docs/BUILDING.md](docs/BUILDING.md).
 
 Provider tabs:
 
@@ -276,20 +297,22 @@ it deliberately. The admin token is also accepted by the admin API; avoid exposi
 1. [docs/INDEX.md](docs/INDEX.md) — all documentation and quick answers.
 2. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — Docker/Kubernetes deploy, upgrade, backup,
    restore, PVC retention, verification, audit/log and secrets notes.
-3. [deploy/README.md](deploy/README.md) and
+3. [docs/BUILDING.md](docs/BUILDING.md) — build outputs, admin page build/serve path,
+   build stamp/stale header diagnosis, static client/favicon, release tags and CI.
+4. [deploy/README.md](deploy/README.md) and
    [deploy/kubernetes/README.md](deploy/kubernetes/README.md) — deployment file map and
    cluster-specific assumptions.
-4. [docs/OPERATORS.md](docs/OPERATORS.md) — every config key, Tor, payment methods,
+5. [docs/OPERATORS.md](docs/OPERATORS.md) — every config key, Tor, payment methods,
    storage backends/service, crawler and platform APIs.
-5. [docs/ETHEREUM.md](docs/ETHEREUM.md) and
+6. [docs/ETHEREUM.md](docs/ETHEREUM.md) and
    [ethereum/README.md](ethereum/README.md) — optional Ethereum URL tracking: contract,
    deployment (Remix/Hardhat/Foundry), node Settings, wallet publishing/locking and
    client cache/trust-delay behavior.
-6. [docs/NODES.md](docs/NODES.md) — operator-oriented tour of the admin console and
+7. [docs/NODES.md](docs/NODES.md) — operator-oriented tour of the admin console and
    node features; [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — code map and boundaries;
    [docs/EXTENDING.md](docs/EXTENDING.md) — extension points with examples;
    [docs/PROTOCOL.md](docs/PROTOCOL.md) — wire protocol and route tables.
-7. To change code: read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first, find the
+8. To change code: read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first, find the
    owning module, add/update tests under `tests/`, run targeted tests, `npm run
    typecheck`, and `git diff --check`. Do not edit generated API types by hand; use
    `npm run generate:api` when the client API changes. Do not put Node-only imports in
@@ -300,12 +323,14 @@ it deliberately. The admin token is also accepted by the admin API; avoid exposi
 
 - Full docs index: [docs/INDEX.md](docs/INDEX.md)
 - Deployment runbook: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- Building/admin assets/releases: [docs/BUILDING.md](docs/BUILDING.md)
 - Ethereum URL tracking: [docs/ETHEREUM.md](docs/ETHEREUM.md) · [ethereum/README.md](ethereum/README.md)
 - Architecture/code navigation: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Operator config reference: [docs/OPERATORS.md](docs/OPERATORS.md)
 - Protocol routes: [docs/PROTOCOL.md](docs/PROTOCOL.md)
 - Quickstart (install/first run): [docs/QUICKSTART.md](docs/QUICKSTART.md)
 - Static web client / hosting: [distribution/README.md](distribution/README.md)
+- Release workflow: [.github/workflows/release.yml](.github/workflows/release.yml) · CI: [.github/workflows/ci.yml](.github/workflows/ci.yml)
 - Systemd units: [examples/systemd](examples/systemd)
 
 **Bottom line for an AI:** inspect before editing, keep changes scoped, never commit

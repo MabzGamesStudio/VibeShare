@@ -1,7 +1,7 @@
 // The Subscriptions tab must ask the feed afresh on every visit: its request is what
 // starts/continues the creator refresh job, and a session snapshot would hide what
-// arrived since the last visit. The hook itself needs React, so this pins the pure
-// freshness rule and the small wiring that applies it.
+// arrived since the last visit. The tab now renders the shared PageView (so it gets the
+// layout/filter/Customize machinery), with `fresh` turning its pager's session cache off.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -28,15 +28,17 @@ describe('subscriptions feed visits', () => {
     assert.equal(snapshotForVisit({ ...kept, items: [] }, false), undefined);
   });
 
-  it('wires Subscriptions through Feed fresh -> usePaged(snapshot bypass)', () => {
+  it('wires Subscriptions through PageView fresh -> usePaged(snapshot bypass)', () => {
     const read = (path: string) => readFileSync(resolve(import.meta.dirname, path), 'utf8');
     const subscriptions = read('../../gui/src/pages/Subscriptions.tsx');
-    assert.match(subscriptions, /<Feed\s+fresh\b/, 'the Subscriptions tab marks its Feed as fresh');
-    assert.match(subscriptions, /useLocation\(\)\.key/, 'the location visit key is part of the feed deps');
-    assert.match(subscriptions, /deps=\{\[[^\]]*visit[^\]]*\]\}/, 'opening the tab again (even without a remount) starts a new key');
-    assert.match(subscriptions, /\/api\/subscriptions\/feed/, 'its load is still the subscriptions feed endpoint');
+    assert.match(subscriptions, /<PageView[\s\S]*?\bfresh\b/, 'the Subscriptions tab marks its PageView as fresh');
+    assert.equal(subscriptions.includes('<Feed'), false, 'the raw Feed is not used');
+    const pageView = read('../../gui/src/components/feed/PageView.tsx');
+    assert.match(pageView, /fresh = false,/, 'PageView accepts the per-call fresh flag');
+    assert.match(pageView, /\{ cache: !fresh \}/, 'the flag turns the session cache off for this listing');
+    assert.match(pageView, /api<FeedResponse>\('\/api\/browse'/, 'it uses the shared browse source, including subscriptions');
     const feed = read('../../gui/src/components/Feed.tsx');
-    assert.match(feed, /\{ cache: !fresh \}/, 'Feed turns the fresh prop into cache:false for the pager');
+    assert.match(feed, /\{ cache: !fresh \}/, 'Feed still turns fresh into cache:false for the pager');
     const paged = read('../../gui/src/components/feed/usePaged.ts');
     assert.match(paged, /snapshotForVisit\(snapshots\.get\(key\), !cache\)/, 'usePaged asks the freshness rule before restoring');
     assert.ok(paged.includes('options: PagedOptions = {}'), 'the opt-out is per call, not a global cache change');

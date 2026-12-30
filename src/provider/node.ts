@@ -66,6 +66,7 @@ import {
 import { basename } from 'node:path';
 import { convertVvsh, defaultVvshConfig, defaultVvshConfigForHeight, quoteVvsh, type VvshConvertPricing } from './vvsh.js';
 import { APIFY_DEFAULTS, fetchApifyMediaUrl, renderApifyInput, type ApifyConfig } from './apify.js';
+import { VvshStaging } from './vvsh-staging.js';
 import { defaultTiersConfig, TierManager, tierJob, withDefaultTiers, type TierState, type TiersConfig } from './tiers.js';
 import { vvshEncoderBackend, setTranscodeTracing } from './transcode.js';
 import {
@@ -453,6 +454,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     this.downloads = new JsonFile(this.path('downloads.json'), () => ({ items: {} }));
     this.suggestions = new JsonFile(this.path('suggestions.json'), () => ({ items: {} }));
     this.downloadQueue = new JsonFile<{ items: ProviderDownloadItem[] }>(this.path('download-queue.json'), () => ({ items: [] }));
+    this.vvshStaging = new VvshStaging({ key: this.options.dataDir ?? `memory:${this.identity.id}` });
     this.service = new StorageService(
       this.path('storage-service.json'),
       this.ledger,
@@ -692,6 +694,8 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     return pricing.perMiB;
   }
 
+  /** Uncommitted VVSH objects (uploads and conversion outputs) live outside content storage. */
+  private vvshStaging: VvshStaging;
   /** Running .vvsh conversions: the video arrives piece by piece, then the work runs. */
   private vvshConverts = new Map<
     string,
@@ -710,6 +714,8 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       /** Encoding progress on this node, 0–100 (what polling clients show). */
       progress: number;
       manifest?: Manifest;
+      /** Objects written to staging by this conversion (removed immediately on failure). */
+      staged: string[];
       error?: string;
       warnings: string[];
       at: number;
@@ -2420,6 +2426,93 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     }
   }
 
+  /** Reads one VVSH object from this account's staging area, or the committed store. */
+  private async vvshObjectRead(account: string, hash: string): Promise<Buffer | null> {
+    if (this.store.hasChunk(hash)) {
+      const stored = await this.store.getChunk(hash, { peers: false, remember: false }).catch(() => null);
+      if (stored) return stored;
+    }
+    return this.vvshStaging.read(account, hash);
+  }
+
+  /**
+   * Every object a VVSH manifest addresses (its tree records, encoded payloads, init
+   * parts and any ordinary manifest chunks), plus the missing ones. Staged objects of
+   * the authenticated account count as available; objects already in the content store
+   * count too. Nothing is written or deleted here.
+   */
+  private async vvshObjectsForManifest(manifest: Manifest, account: string): Promise<{ hashes: Set<string>; missing: string[] }> {
+    const hashes = new Set<string>();
+    const missing = new Set<string>();
+    for (const chunk of manifest.chunks) hashes.add(chunk.id);
+    if (manifest.vvsh) {
+      for (const rendition of manifest.vvsh.meta.bitrates) if (rendition.initHash) hashes.add(rendition.initHash);
+      const queue: { hash: string; leaf: boolean }[] = [{ hash: manifest.vvsh.root, leaf: false }];
+      const seen = new Set<string>();
+      while (queue.length) {
+        const entry = queue.pop()!;
+        if (seen.has(entry.hash)) continue;
+        seen.add(entry.hash);
+        hashes.add(entry.hash);
+        if (entry.leaf) continue;
+        const bytes = await this.vvshObjectRead(account, entry.hash);
+        const node = bytes ? parseVvshNode(bytes, entry.hash) : null;
+        if (!node) {
+          missing.add(entry.hash);
+          continue;
+        }
+        if (node.kind === 'branch') {
+          queue.push({ hash: node.left, leaf: false }, { hash: node.right, leaf: false });
+        } else {
+          for (const rendition of node.renditions) queue.push({ hash: rendition.hash, leaf: true });
+        }
+      }
+    }
+    for (const hash of hashes) {
+      if (this.store.hasChunk(hash)) continue;
+      if (!(await this.vvshStaging.has(account, hash))) missing.add(hash);
+    }
+    return { hashes, missing: [...missing] };
+  }
+
+  /**
+   * `PUT /v1/vvsh/manifest`: validates that every object the manifest needs is either
+   * staged for this account or already committed, promotes the staged ones, then adds
+   * content. A missing/invalid manifest leaves the content store (and other accounts'
+   * staging) untouched; newly written objects are rolled back if the commit fails.
+   */
+  private async commitVvshManifest(account: string, manifest: Manifest): Promise<{ cid: string; status: 'pending' | 'ready' }> {
+    const cid = contentIdOf(manifest);
+    const { hashes, missing } = await this.vvshObjectsForManifest(manifest, account);
+    if (missing.length) {
+      throw new HttpError(409, 'incomplete', `${missing.length} VVSH object(s) for this manifest are missing`, { missing });
+    }
+    const newlyStored: string[] = [];
+    try {
+      for (const hash of hashes) {
+        if (this.store.hasChunk(hash)) continue;
+        const bytes = await this.vvshStaging.read(account, hash);
+        if (!bytes) throw new HttpError(409, 'incomplete', `VVSH object ${hash} is missing`, { missing: [hash] });
+        await this.store.putChunk(hash, bytes);
+        newlyStored.push(hash);
+      }
+      // Pushed content waits for review like any other upload; operator/trusted paths
+      // clear it outside this route. addContent also reference-counts the whole VVSH tree.
+      await this.store.addContent(manifest, account, this.config.review.enabled ? 'pending' : undefined);
+      if (this.config.tiers.auto && !this.store.isPending(cid)) {
+        this.tiers.assign(cid, this.store.getContent(cid)?.size ?? 0, manifest.meta?.title ?? manifest.name);
+      }
+      this.autoAcceptReviewed(cid);
+      // The bytes are committed now; drop this account's staging copies (other staged
+      // objects not named by the manifest stay for a later commit / TTL cleanup).
+      for (const hash of hashes) await this.vvshStaging.remove(account, hash).catch(() => undefined);
+      return { cid, status: this.store.isPending(cid) ? 'pending' : 'ready' };
+    } catch (error) {
+      if (!this.store.getContent(cid)) await this.store.discardUnreferencedChunks(newlyStored).catch(() => 0);
+      throw error;
+    }
+  }
+
   protected registerRoutes(): void {
     const router = this.router;
     registerRemovalRoutes(this);
@@ -2998,11 +3091,13 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
     // branch, chunk node and encoded payload is stored on its own under its hash, so a user
     // starts at any branch hash and works down, paying per chunk as they go.
     router.put('/v1/vvsh/objects/:hash', async (ctx) => {
-      this.auth.require(ctx);
+      const account = this.auth.require(ctx);
       const data = await readBody(ctx.req, 16 * MiB);
       const hash = String(ctx.params.hash);
       if (chunkIdOf(data) !== hash) throw badRequest('The bytes do not match the object hash');
-      await this.store.putChunk(hash, data);
+      // Stage only: these bytes become content-store objects when this account commits a
+      // manifest naming them. An abandoned upload is deleted by TTL cleanup, never indexed.
+      await this.vvshStaging.put(account.id, hash, data);
       return { ok: true, hash };
     });
 
@@ -3102,6 +3197,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
         quote,
         status: 'uploading',
         progress: 0,
+        staged: [],
         warnings: [],
         at: Date.now(),
       });
@@ -3175,7 +3271,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
             }
             const source = Buffer.concat(job.pieces);
             job.pieces.length = 0;
-            const { manifest } = await convertVvsh(
+            const { manifest } = await this.vvshConverter(
               source,
               {
                 name: job.name,
@@ -3190,7 +3286,10 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
                 },
               },
               async (hash, data) => {
-                await this.store.putChunk(hash, Buffer.from(data));
+                // Conversion output is staged too; only the client's manifest commit can
+                // promote it into the content store.
+                await this.vvshStaging.put(account.id, hash, Buffer.from(data));
+                if (!job.staged.includes(hash)) job.staged.push(hash);
               }
             );
             job.manifest = manifest;
@@ -3200,6 +3299,10 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
           } catch (error) {
             job.error = error instanceof Error ? error.message : String(error);
             job.status = 'error';
+            // No manifest will be committed for a failed conversion: drop partial staged
+            // objects now rather than leaving them for TTL cleanup.
+            for (const hash of job.staged) await this.vvshStaging.remove(account.id, hash).catch(() => undefined);
+            job.staged.length = 0;
             // The catch keeps the failure on the job (polled by the client) — traced
             // here as well, because that state is the only report it gets.
             this.traces.trace('error', 'provider.node', 'conversion failed', {
@@ -3228,14 +3331,9 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       const manifest = validateManifest(body.manifest);
       if (!manifest.vvsh) throw badRequest('This manifest carries no vvsh stream');
       // Pushed content waits for review like any other upload — the operator accepts
-      // it in the Review tab, or a trusted algorithm node's listing clears it.
-      await this.store.addContent(manifest, account.id, this.config.review.enabled ? 'pending' : undefined);
-      const cid = contentIdOf(manifest);
-      if (this.config.tiers.auto && !this.store.isPending(cid)) {
-        this.tiers.assign(cid, this.store.getContent(cid)?.size ?? 0, manifest.meta?.title ?? manifest.name);
-      }
-      this.autoAcceptReviewed(cid);
-      return { cid, status: this.store.isPending(cid) ? 'pending' : 'ready' };
+      // it in the Review tab, or a trusted algorithm node's listing clears it. Only
+      // this account's staged objects (or already-committed objects) can satisfy it.
+      return this.commitVvshManifest(account.id, manifest);
     });
 
     router.get('/v1/catalog', (ctx) => {
@@ -4033,7 +4131,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
    * automatic one: the content becomes visible and servable and earns its storage job.
    */
   private async publishReviewed(cid: string): Promise<boolean> {
-    const record = this.store.acceptContent(cid);
+    const record = await this.store.acceptContent(cid);
     if (!record) return false;
     const manifest = await this.getManifest(cid);
     if (manifest) this.autoJob(cid, manifest);
@@ -4045,7 +4143,7 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
       if (derived.cid === cid) continue;
       const vvshManifest = this.store.getManifest(derived.cid);
       if (vvshManifest?.meta?.x?.sourceContentId !== cid) continue;
-      if (!this.store.acceptContent(derived.cid)) continue;
+      if (!(await this.store.acceptContent(derived.cid))) continue;
       if (vvshManifest) this.autoJob(derived.cid, vvshManifest);
     }
     this.traces.trace('basic', 'provider.node', 'content accepted from review', {
@@ -4226,6 +4324,9 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
   }
 
   private async collectGarbage(): Promise<void> {
+    // Uncommitted VVSH objects (abandoned uploads, manifests that never arrived) are
+    // ephemeral and expire after their TTL; they never appear in content/storage stats.
+    await this.vvshStaging.cleanup().catch((error) => log.warn('VVSH staging cleanup:', error));
     const keep = this.service.pinnedChunks();
     for (const [cid, upload] of Object.entries(this.uploads.data.uploads)) {
       if (Date.now() - upload.createdAt > UPLOAD_TTL_MS) {
@@ -4250,6 +4351,13 @@ export class ProviderNode extends BaseNode<ProviderConfig> {
   }
 
   async start(): Promise<void> {
+    // Remove expired staged VVSH objects from earlier runs before accepting new uploads.
+    try {
+      const removed = await this.vvshStaging.cleanup();
+      if (removed) log.info(`Removed ${removed} stale staged VVSH object(s)`);
+    } catch (error) {
+      log.warn('VVSH staging cleanup:', error);
+    }
     await super.start();
     this.resumeDownloadQueue();
     this.startSync();

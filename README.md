@@ -31,7 +31,7 @@ Paste it into the client to use the node; delete it or drag it down when it is s
 
 ## Install and run
 
-VibeShare runs on **macOS, Linux, Windows and iOS**, plus a no-install web client. Download the desktop app or command-line build, or install in one line:
+VibeShare runs on **macOS, Linux and Windows**, plus a no-install web client for desktop and mobile browsers. Download the desktop app or command-line build, or install in one line:
 
 ```bash
 # macOS and Linux
@@ -50,22 +50,22 @@ vibeshare provider --public-url https://cdn.example.org
 vibeshare algorithm --public-url https://feed.example.org
 ```
 
-All downloads (per-OS packages, Docker, 32-bit Linux servers, iOS, the web client), first-run detail and building from source: **[docs/QUICKSTART.md](docs/QUICKSTART.md)**.
+All downloads (per-OS packages, Docker, 32-bit Linux servers, the web client), first-run detail and building from source: **[docs/QUICKSTART.md](docs/QUICKSTART.md)**.
 
 Running provider and algorithm nodes in production — Docker Compose, Kubernetes, persistent volumes, upgrades, backups and restores — is covered in **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**. AI assistants and new operators should start with **[AGENTS.md](AGENTS.md)**.
 
 ## What's inside
 
-- **[docs/CLIENT.md](docs/CLIENT.md)** — the client app: pages (Videos, Shorts, Images and your own), watching and sharing, publishing, earning credits, settings, profiles, privacy features, the web client and iOS build.
+- **[docs/CLIENT.md](docs/CLIENT.md)** — the client app: pages (Videos, Shorts, Images and your own), watching and sharing, publishing, earning credits, settings, profiles, privacy features, and the web client for desktop and mobile browsers.
 - **[docs/NODES.md](docs/NODES.md)** — running provider and algorithm nodes: the admin console, storage backends, tiers, the storage service, peering, payments, crawling.
 - **[docs/OPERATORS.md](docs/OPERATORS.md)** — every configuration key, Tor, and the security checklist.
 - **[docs/ETHEREUM.md](docs/ETHEREUM.md)** — optional Ethereum URL tracking: the small registry contract, how nodes advertise it, wallet-based publishing/locking and how clients cache URLs and wait out the trust delay. Deployment guide: [ethereum/README.md](ethereum/README.md).
+- **[docs/BUILDING.md](docs/BUILDING.md)** — what each build output is (`dist/`, `gui/dist/`, `distribution/web/`, `desktop/`, `release/`), how the admin page is built and served, why a running container can show an old build stamp, favicon fallbacks, and release/CI behavior.
 - **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** — the deployment runbook: what persists under `/data`, Docker Compose and Kubernetes (PVCs, volumes, probes), safe image upgrades, backups/restores, capacity growth and verification.
 - **[AGENTS.md](AGENTS.md)** — the concise AI/operator guide: repository map, commands, data directories, ports/types, deployment files, admin UI tabs and upgrade safety rules.
 - **[docs/ENCRYPTION.md](docs/ENCRYPTION.md)** — identity keys (ML-DSA-87), request/data verification, token lifetimes and refresh, encryption schemes, YouTube API data lifetime.
 - **[docs/PROTOCOL.md](docs/PROTOCOL.md)** — the wire protocol: identifiers, node info, accounts, credits, and every route as tables.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — the codebase: module map, import graph, where each kind of change goes.
-- **[docs/IOS_VVSH.md](docs/IOS_VVSH.md)** — iOS and chunked VVSH streaming: what iOS can decode, the Capacitor/native-player options, and a recommendation.
 - **[docs/EXTENDING.md](docs/EXTENDING.md)** — ranking modules, storage backends, payment methods, crawler adapters, hosting platforms, with worked examples.
 - **[docs/INDEX.md](docs/INDEX.md)** — the map of all documentation.
 
@@ -79,11 +79,11 @@ Running provider and algorithm nodes in production — Docker Compose, Kubernete
 
 ## Repository layout
 
-`src/shared/` (wire types and commons) · `src/node/` (the server-node base: identity, ledger, accounts, payments, moderation — recently renamed from `src/commerce/`) · `src/provider/` · `src/algorithm/` · `src/client/` · `src/demo/` · `src/cli.ts` · `gui/` (React app + admin console) · `distribution/` (static web client) · `desktop/` · `mobile/` · `ethereum/` (optional URL tracker contract) · `deploy/` (Docker/Kubernetes files) · `scripts/` · `examples/` · `tests/`. Full map: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+`src/shared/` (wire types and commons) · `src/node/` (the server-node base: identity, ledger, accounts, payments, moderation — recently renamed from `src/commerce/`) · `src/provider/` · `src/algorithm/` · `src/client/` · `src/demo/` · `src/cli.ts` · `gui/` (React app + admin console) · `distribution/` (static web client) · `desktop/` · `ethereum/` (optional URL tracker contract) · `deploy/` (Docker/Kubernetes files) · `scripts/` · `examples/` · `tests/`. Full map: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); build outputs are explained in [docs/BUILDING.md](docs/BUILDING.md).
 
 ## Development
 
-`npm test` and `npm run typecheck` cover the nodes, tests and GUI; `npm run demo` runs the demo from source; `npm run build` compiles to `dist/` and `gui/dist/`. The full command table and the guide for navigating the code are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); the AI/operator quick guide is [AGENTS.md](AGENTS.md).
+`npm test` and `npm run typecheck` cover the nodes, tests and GUI; `npm run demo` runs the demo from source; `npm run build` compiles to `dist/` and `gui/dist/` and updates the checked-in static client in `distribution/web/` (see [docs/BUILDING.md](docs/BUILDING.md)). The full command table and the guide for navigating the code are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); the AI/operator quick guide is [AGENTS.md](AGENTS.md).
 
 ## Status and limits
 
@@ -96,7 +96,7 @@ This is a first version. Things to know:
 - The JSON-file storage of nodes suits small and medium nodes; very large catalogs would want a database.
 - Desktop apps and binaries are unsigned until signing certificates are configured in the release workflow.
 - The crawler's platform adapters follow each platform's public API or feed format; platforms change their APIs from time to time and each platform's developer terms are the operator's to follow.
-- The web client cannot run the storage service (it only runs while a page is open); the iOS app plays native content once its file is downloaded.
+- The web client cannot run the storage service (it only runs while a page is open). On phones, use the client in a mobile browser; there is no native iOS app or iOS build.
 
 ## License
 

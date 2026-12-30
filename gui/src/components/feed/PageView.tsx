@@ -41,7 +41,28 @@ function Welcome() {
   );
 }
 
-export function PageView({ page, embedded }: { page: PageConfig; embedded?: boolean }) {
+export function PageView({
+  page,
+  embedded,
+  fresh = false,
+  description,
+  headerTools,
+  afterHeader,
+  empty: emptyOverride,
+}: {
+  page: PageConfig;
+  embedded?: boolean;
+  /** Ask the feed afresh on every visit (Subscriptions: the request triggers the creator refresh). */
+  fresh?: boolean;
+  /** Extra line under the page title (for example the Subscriptions description). */
+  description?: ReactNode;
+  /** Extra header action before the refresh/Customize buttons (for example the Subscriptions info icon). */
+  headerTools?: ReactNode;
+  /** Content between the header and the feed (for example the Subscriptions carousel). */
+  afterHeader?: ReactNode;
+  /** Replace the built-in empty state. */
+  empty?: ReactNode;
+}) {
   const { state, algorithms, providers } = useApp();
   const [format, setFormat] = useState<Format | null>(null);
   const [seed, setSeed] = useState(() => Math.random().toString(36).slice(2));
@@ -94,7 +115,8 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
     (cursor) =>
       api<FeedResponse>('/api/browse', { body: { source: feedPage.source, query: feedPage.query, filters, sort: feedPage.filters.sort, cursor, seed } }),
     key,
-    settings?.loadPauseMs ?? 1500
+    settings?.loadPauseMs ?? 1500,
+    { cache: !fresh }
   );
   const sentinel = useSentinel(paged.loadMore, !paged.done && page.layout !== 'shorts', paged.items.length);
   // Coming back to a page returns to where the reader left it: the items are kept and
@@ -175,7 +197,8 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
   const quick = page.filters.formats.length === 0 && page.layout !== 'shorts';
 
   const empty: ReactNode =
-    page.source === 'subscriptions' && subscriptions.length === 0 ? (
+    emptyOverride ??
+    (page.source === 'subscriptions' && subscriptions.length === 0 ? (
       <Empty icon={<Users size={42} />} title="No subscriptions yet">
         <p>Open any content or creator page and press Subscribe.</p>
       </Empty>
@@ -186,10 +209,11 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
           <Settings2 size={16} /> Customize this page
         </button>
       </Empty>
-    );
+    ));
 
   const actions = (
     <div className="row">
+      {headerTools}
       {page.source === 'feed' && (
         <button className="ghost icon" title="New mix" aria-label="New mix" onClick={newMix}>
           <RefreshCw size={17} />
@@ -245,10 +269,12 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
               <h1 className="row" style={{ gap: 10 }}>
                 <PageIconView icon={page.icon} size={24} /> {page.title}
               </h1>
+              {description}
             </div>
             {actions}
           </div>
         )}
+        {afterHeader}
         <ShortsLayout
           paged={paged}
           page={page}
@@ -276,10 +302,12 @@ export function PageView({ page, embedded }: { page: PageConfig; embedded?: bool
             <h1 className="row" style={{ gap: 10 }}>
               <PageIconView icon={page.icon} size={24} /> {page.title}
             </h1>
+            {description}
           </div>
           {actions}
         </div>
       )}
+      {afterHeader}
       {page.id === 'home' && !providers.length && (
         <div className="banner info">
           <Sparkles size={18} />

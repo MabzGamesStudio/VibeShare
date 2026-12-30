@@ -28,6 +28,71 @@ export function webModules(): Plugin {
   };
 }
 
+// The static client lives under /WebPages/pages/vibeShare/, next to the Pages
+// repository's `favicons/` folder. It uses those shared icons when they exist and
+// falls back to the favicon bundled with this project. A node serving the GUI directly
+// at `/` has no such parent folder, so the inline script goes straight to
+// `./favicon.svg`. For a deployed subfolder the script probes the fixed list with HEAD
+// requests and moves to the next candidate on a non-OK response; it never retries the
+// same URL, so a missing icon cannot cause a request loop.
+export const FAVICON_CANDIDATES = [
+  '../../favicons/vibeShare/favicon.ico',
+  '../../favicons/Mabz/favicon.ico',
+  './favicon.svg',
+] as const;
+
+const FAVICON_SCRIPT = `    <script>
+      (function () {
+        var link = document.querySelector('link[rel~="icon"]');
+        if (!link) return;
+        var candidates = ${JSON.stringify(FAVICON_CANDIDATES)};
+        // A node serves the GUI at the origin root; use the bundled icon directly.
+        if (location.pathname === '/' || location.pathname === '/index.html') {
+          link.href = './favicon.svg';
+          return;
+        }
+        // The initial link is candidates[0]. Walk the fixed list once with HEAD; a
+        // non-OK or failed probe moves on, and every candidate is probed at most once.
+        function probe(index) {
+          if (index >= candidates.length) {
+            link.href = candidates[candidates.length - 1];
+            return;
+          }
+          fetch(candidates[index], { method: 'HEAD', cache: 'no-store' })
+            .then(function (response) {
+              if (response.ok) link.href = candidates[index];
+              else probe(index + 1);
+            })
+            .catch(function () { probe(index + 1); });
+        }
+        probe(0);
+      })();
+    </script>`;
+
+/**
+ * Rewrites only the client index.html favicon to the shared favicon chain. The admin
+ * page keeps its own `/favicon.svg` unchanged. Order "post" runs after Vite has
+ * rewritten asset URLs for the build base.
+ */
+export function clientFavicon(): Plugin {
+  return {
+    name: 'vibeshare-client-favicon',
+    transformIndexHtml: {
+      order: 'post',
+      handler(html, ctx) {
+        if (!/(^|[\\/])index\.html$/.test(ctx.filename)) return html;
+        if (html.includes('data-vibeshare-favicon')) return html;
+        const link = /<link\b[^>]*\brel=["']icon["'][^>]*>/i;
+        if (!link.test(html)) return html;
+        return html.replace(
+          link,
+          `    <link rel="icon" href="${FAVICON_CANDIDATES[0]}" data-vibeshare-favicon />\n${FAVICON_SCRIPT}`
+        );
+      },
+    },
+  };
+}
+
 /** config.json (default nodes, share address) and .nojekyll (GitHub Pages) next to the site. */
 function siteFiles(): Plugin {
   return {
@@ -98,7 +163,7 @@ const buildStamp =
   new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
 
 export default defineConfig({
-  plugins: [react(), webModules(), siteFiles()],
+  plugins: [react(), webModules(), clientFavicon(), siteFiles()],
   base: './',
   define: {
     __VIBESHARE_WEB__: 'true',

@@ -1,7 +1,8 @@
 import { MessageCircle } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { DEFAULT_SHORT_BUTTONS, type FeedItem, type PageConfig, type ShortButton } from '../../../../src/shared/clientapi';
-import { safeViewOf } from '../../../../src/shared/clientdefaults';
+import { safeScreenSpaceToSafeViewArea } from '../../safeScreenSpace';
+import { useSafeScreenSpace } from '../../useSafeScreenSpace';
 import { usePreviewSeen } from '../../bloom';
 import { Comments, useCommentsResize, useScrollLock } from '../Comments';
 import { PostDownload } from '../Download';
@@ -79,7 +80,7 @@ function ImagePost({ item, page, onOpenImage }: { item: FeedItem; page: PageConf
   // the other way around).
   const mode = page.options.shortsComments === 'cover' ? 'cover' : 'shrink';
   const share = Math.min(90, Math.max(10, Number(page.options.shortsCommentsSize) || 50));
-  const safe = safeViewOf(page.options);
+  const safe = safeScreenSpaceToSafeViewArea(useSafeScreenSpace());
   const panel = useCommentsResize(() => setComments(false));
   useScrollLock(comments);
   const stage = useRef<HTMLDivElement | null>(null);
@@ -111,7 +112,7 @@ function ImagePost({ item, page, onOpenImage }: { item: FeedItem; page: PageConf
     fit();
     window.addEventListener('resize', fit);
     return () => window.removeEventListener('resize', fit);
-  }, [comments]);
+  }, [comments, safe.startHeight, safe.endHeight]);
   return (
     <div
       ref={stage}
@@ -165,7 +166,7 @@ export function StreamLayout({ items, page, ipfsGateway }: { items: FeedItem[]; 
   const [open, setOpen] = useState<{ item: FeedItem; src?: string } | null>(null);
   // The tallest each picture gets, as a share of the screen height (10–100 percent).
   const height = Math.min(100, Math.max(10, Number(page.options.imageHeight) || 72));
-  const safe = safeViewOf(page.options);
+  const safe = safeScreenSpaceToSafeViewArea(useSafeScreenSpace());
   return (
     <div
       className={`stream stream-${page.options.size} ${items.some((item) => item.format === 'image' || item.format === 'image-list') ? 'stream-images' : ''}`}

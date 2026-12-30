@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import { webModules } from './vite.web.config';
+import { clientFavicon, webModules } from './vite.web.config';
 
 // The client daemon serves the built GUI. During development, run the daemon
 // (`npm run client` in the repository root) and `npm run dev` here, then open the
@@ -14,7 +14,7 @@ const buildStamp = process.env.VIBESHARE_BUILD_STAMP?.trim() || new Date().toISO
 
 export default defineConfig({
   // The GUI always runs in a browser: shared modules get the browser crypto here too.
-  plugins: [react(), webModules()],
+  plugins: [react(), webModules(), clientFavicon()],
   base: '/',
   define: { __VIBESHARE_WEB__: 'false', __VS_BUILD__: JSON.stringify(buildStamp) },
   build: {

@@ -3,10 +3,38 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <!-- Rewritten for client builds by clientFavicon(): shared icons, then ./favicon.svg. Admin keeps its own. -->
+        <link rel="icon" href="../../favicons/vibeShare/favicon.ico" data-vibeshare-favicon />
+    <script>
+      (function () {
+        var link = document.querySelector('link[rel~="icon"]');
+        if (!link) return;
+        var candidates = ["../../favicons/vibeShare/favicon.ico","../../favicons/Mabz/favicon.ico","./favicon.svg"];
+        // A node serves the GUI at the origin root; use the bundled icon directly.
+        if (location.pathname === '/' || location.pathname === '/index.html') {
+          link.href = './favicon.svg';
+          return;
+        }
+        // The initial link is candidates[0]. Walk the fixed list once with HEAD; a
+        // non-OK or failed probe moves on, and every candidate is probed at most once.
+        function probe(index) {
+          if (index >= candidates.length) {
+            link.href = candidates[candidates.length - 1];
+            return;
+          }
+          fetch(candidates[index], { method: 'HEAD', cache: 'no-store' })
+            .then(function (response) {
+              if (response.ok) link.href = candidates[index];
+              else probe(index + 1);
+            })
+            .catch(function () { probe(index + 1); });
+        }
+        probe(0);
+      })();
+    </script>
     <title>VibeShare</title>
-    <script type="module" crossorigin src="./assets/main-Cnzm6UlS.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/main-DFwL9Scl.css">
+    <script type="module" crossorigin src="./assets/main-DB76vKB8.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/main-DqBlXjN1.css">
   </head>
   <body>
     <div id="root"></div>

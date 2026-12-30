@@ -20,7 +20,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit --incremental --tsBuildInfoFile node_modules/.cache/vibeshare/tsconfig.typecheck.tsbuildinfo && tsc -p tests/tsconfig.json --noEmit && npm --prefix gui run typecheck",
     "check:packages": "tsc -p packages/protocol/tsconfig.json --noEmit && tsc -p packages/sources/tsconfig.json --noEmit",
     "generate:api": "tsx scripts/generate-api-client.ts",
-    "test": "tsx --test 'tests/**/*.test.ts'",
+    "test": "tsx --test --test-force-exit --test-timeout=180000 'tests/**/*.test.ts'",
     "start": "npm run build && node dist/cli.js client --open",
     "client": "tsx src/cli.ts client",
     "provider": "tsx src/cli.ts provider",

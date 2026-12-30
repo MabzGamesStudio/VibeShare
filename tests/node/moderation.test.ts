@@ -31,11 +31,14 @@ describe('operator moderation: bans, suspensions, rate limits', () => {
     try {
       const identity = generateIdentity();
       const client = clientFor(node.url(), 'identity', identity);
+      // Leave enough headroom that the first (rejected) request cannot outlive the ban
+      // on a slow runner; then wait until the ban is definitely over before the retry.
+      const until = Date.now() + 1_500;
       await admin(node.url(), '/v1/admin/moderation', {
-        body: { subject: 'account', target: identity.id, action: 'tempban', until: new Date(Date.now() + 250).toISOString() },
+        body: { subject: 'account', target: identity.id, action: 'tempban', until: new Date(until).toISOString() },
       });
       await assert.rejects(client.json('/v1/account'), /Suspended/);
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, until - Date.now()) + 150));
       const back = await client.json<{ account: { id: string } }>('/v1/account');
       assert.equal(back.account.id, identity.id);
     } finally {

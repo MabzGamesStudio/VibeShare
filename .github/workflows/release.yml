@@ -3,19 +3,68 @@ name: Release
 # Push a tag like v0.1.0 to build and publish every download:
 #   standalone binaries (all node types) for Linux, macOS and Windows,
 #   the desktop client app for each OS, and the Docker image.
+#
+# The workflow can also be run by hand from the Actions tab. Leave the optional
+# "tag" input empty to release v<package.json version>, or enter a tag (for example
+# v0.1.0) to create/update that release. A new tag is created at the run's commit;
+# an existing tag keeps its own commit.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (for example v0.1.0). Leave empty for v<package.json version>.'
+        required: false
+        type: string
 
 permissions:
   contents: write
   packages: write
 
 jobs:
+  tag:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      # Input wins; a pushed tag uses its own name; a manual run without input uses
+      # the version in package.json. The result must also be a valid Docker tag.
+      - id: resolve
+        name: Resolve release tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ] && [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          fi
+          if [ -z "$tag" ]; then
+            tag="v$(node -p "require('./package.json').version")"
+          fi
+          tag="$(printf '%s' "$tag" | tr -d '[:space:]')"
+          if [ -z "$tag" ]; then
+            echo "::error::Could not resolve a release tag."
+            exit 1
+          fi
+          if [[ ! "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::Invalid release tag '$tag' (use letters, digits, '.', '_' or '-')."
+            exit 1
+          fi
+          echo "Release tag: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   binaries:
     name: Binaries (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
         include:
@@ -51,6 +100,7 @@ jobs:
   desktop:
     name: Desktop app (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -93,6 +143,8 @@ jobs:
   docker:
     name: Docker image
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [tag]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -106,8 +158,12 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/vibeshare
+          # On a tag push the semver line adds the bare semver tag (for example 0.1.0);
+          # the effective tag (v0.1.0 on a tag push or an explicit input) and latest are
+          # always published.
           tags: |
             type=semver,pattern={{version}}
+            type=raw,value=${{ needs.tag.outputs.tag }}
             type=raw,value=latest
       - uses: docker/build-push-action@v6
         with:
@@ -118,8 +174,12 @@ jobs:
 
   publish:
     name: GitHub release
-    needs: [binaries, desktop]
+    # Wait for every artifact and the Docker image so a release only appears when the
+    # complete download set is available. The tag name is explicit: a manual dispatch
+    # has no tag ref of its own, which is what previously broke action-gh-release.
+    needs: [tag, binaries, desktop, docker]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -127,5 +187,10 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          # The tag is explicit so a manual dispatch works without a tag ref. When the
+          # tag does not exist yet, target_commitish creates it at this run's commit;
+          # an existing tag keeps its own commit (GitHub does not move tags here).
+          tag_name: ${{ needs.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: artifacts/*
           generate_release_notes: true

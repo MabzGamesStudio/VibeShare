@@ -1,6 +1,18 @@
 // What a client keeps, independent of where it keeps it: files for the desktop and
 // command-line client, IndexedDB for the web client. Browser-safe.
-import type { HistoryItem, LibraryItem, NodeEntry, SavedState, SearchHistoryItem, Settings, Subscription, ToastMessage } from '../shared/clientapi.js';
+import type {
+  ExternalPublishRequest,
+  HistoryItem,
+  Job,
+  LibraryItem,
+  NodeEntry,
+  PublishRequest,
+  SavedState,
+  SearchHistoryItem,
+  Settings,
+  Subscription,
+  ToastMessage,
+} from '../shared/clientapi.js';
 import type { BloomFilterData } from '../shared/bloom.js';
 import { defaultSettings } from '../shared/clientdefaults.js';
 import type { Identity, IdentityAlgorithm } from '../shared/crypto.js';
@@ -24,6 +36,16 @@ export interface BloomData {
 /** No saved cids and no collections yet. */
 export function emptySavedState(): SavedState {
   return { collections: [], items: [] };
+}
+
+/** The private input a publish job can be retried from; never exposed by `/api/jobs`. */
+export type JobPayload =
+  | { kind: 'publish'; request: PublishRequest }
+  | { kind: 'external'; request: ExternalPublishRequest };
+
+/** A job as the client keeps it: the public Job view plus its retry payload. */
+export interface StoredJob extends Job {
+  payload?: JobPayload;
 }
 
 /** One profile of the client: its own nodes, settings, history and client id. */
@@ -55,6 +77,8 @@ export interface ProfileRecord {
   searchHistory: SearchHistoryItem[];
   /** The profile's saved toast messages (kept only while the user wants it). */
   toasts: ToastMessage[];
+  /** The profile's publish jobs, including their private retry payloads. */
+  jobs: StoredJob[];
   /** The profile's bloom filters of seen content. */
   blooms: BloomData;
 }
@@ -73,6 +97,7 @@ export interface ProfilePayload {
   searchHistory: SearchHistoryItem[];
   /** Saved toast messages (only kept while the user has that on). */
   toasts: ToastMessage[];
+  jobs: StoredJob[];
   blooms: BloomData;
 }
 
@@ -89,6 +114,8 @@ export interface ClientData {
   searchHistory: SearchHistoryItem[];
   /** The active profile's saved toast messages (kept only while the user wants it). */
   toasts: ToastMessage[];
+  /** The active profile's publish jobs, with their private retry payloads. */
+  jobs: StoredJob[];
   /** The active profile's bloom filters of seen content. */
   blooms: BloomData;
   /** Every profile of this client. Empty = the implicit single profile. */
@@ -107,6 +134,7 @@ export function emptyClientData(): ClientData {
     saved: emptySavedState(),
     searchHistory: [],
     toasts: [],
+    jobs: [],
     blooms: {},
     profiles: [],
     activeProfile: 'main',
@@ -131,6 +159,7 @@ export function prepareClientSave(data: ClientData): ClientData {
     saved: hiddenActive ? emptySavedState() : (data.saved ?? emptySavedState()),
     searchHistory: hiddenActive ? [] : (data.searchHistory ?? []),
     toasts: hiddenActive ? [] : (data.toasts ?? []),
+    jobs: hiddenActive ? [] : (data.jobs ?? []),
     blooms: hiddenActive ? {} : data.blooms,
     profiles: (data.profiles ?? []).map((profile) =>
       profile.hidden
@@ -146,6 +175,7 @@ export function prepareClientSave(data: ClientData): ClientData {
             saved: emptySavedState(),
             searchHistory: [],
             toasts: [],
+            jobs: [],
             blooms: {},
           }
         : profile

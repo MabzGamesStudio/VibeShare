@@ -16,18 +16,20 @@ const styles = read('gui/src/styles.css');
 const toolsCss = styles.slice(styles.indexOf('.subscriptions-tools-heading'));
 
 describe('Subscriptions tools modal entry point', () => {
-  it('puts the info button at the right end of the description and opens the wide modal', () => {
-    assert.match(page, /<div className="subscriptions-tools-heading">/);
-    assert.match(page, /<div className="subscriptions-tools-description">\s*<p>[\s\S]*?<\/p>\s*<button[\s\S]*?className="ghost icon subscriptions-tools-info"/);
+  it('puts the info button in the PageView header and opens the wide modal', () => {
+    // The fixed Subscriptions tab now renders through PageView; its description and
+    // trailing info icon are header props rather than a bespoke page-header block.
+    assert.match(page, /<PageView[\s\S]*?page=\{page\}[\s\S]*?description=\{<p>The newest content from the creators you follow[\s\S]*?<\/p>\}/);
+    assert.match(page, /headerTools=\{[\s\S]*?<button[\s\S]*?className="ghost icon subscriptions-tools-info"/);
     assert.ok(page.includes('Subscription tools: recent URLs and auto uploader'), 'the info button has an accessible label');
     assert.ok(page.includes('title="Subscription tools"'));
     assert.match(page, /onClick=\{\(\) => setToolsOpen\(true\)\}/);
     assert.match(page, /\{toolsOpen && <SubscriptionsDownloadModal onClose=\{\(\) => setToolsOpen\(false\)\} \/>\}/);
-    // The description and the trailing button layout: the paragraph takes the free space
-    // and the button is fixed-size, so it sits at the description line's right end.
-    assert.match(toolsCss, /\.subscriptions-tools-description\s*\{[\s\S]*?display:\s*flex;[\s\S]*?align-items:\s*center;/);
-    assert.match(toolsCss, /\.subscriptions-tools-description p\s*\{[\s\S]*?flex:\s*1;/);
+    // The info icon is fixed-size in the header action row and sits beside Customize.
     assert.match(toolsCss, /\.subscriptions-tools-info\s*\{[\s\S]*?flex:\s*none;/);
+    const pageView = read('gui/src/components/feed/PageView.tsx');
+    assert.match(pageView, /\{headerTools\}/, 'PageView renders the header tools beside the Customize button');
+    assert.match(pageView, /<Settings2 size=\{16\} \/> Customize/, 'the shared header keeps the Customize button');
   });
 
   it('offers Recent URLs and Auto uploader tabs with hidden panels and active state', () => {

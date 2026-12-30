@@ -341,7 +341,7 @@ describe('provider storage location and compression', async () => {
     const first = await provider.store.addContent(base, 'operator');
     const second = await provider.store.addContent({ ...base, name: 'shared-b.vvsh' }, 'operator');
     assert.notEqual(first.cid, second.cid);
-    assert.equal(provider.store.chunkRecord([...objects.keys()][0])?.refs, 0, 'VVSH objects are intentionally not chunk-ref counted');
+    assert.equal(provider.store.chunkRecord([...objects.keys()][0])?.refs, 2, 'VVSH objects are reference-counted from the manifest tree for both contents');
 
     const before = new Map<string, Buffer>();
     for (const hash of objects.keys()) before.set(hash, await readFile(localFile(location, hash)));

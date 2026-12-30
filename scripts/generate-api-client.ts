@@ -237,6 +237,9 @@ const API_TYPES: Record<string, RouteTypes> = {
   'POST /api/publish/external': { request: 'ExternalPublishRequest', response: 'unknown' },
   'GET /api/jobs': { request: 'void', response: '{ jobs: Job[] }' },
   'GET /api/jobs/:id': { request: 'void', response: 'Job' },
+  'PATCH /api/jobs/:id': { request: '{ retries?: number }', response: 'Job' },
+  'POST /api/jobs/:id/retry': { request: 'void', response: 'Job' },
+  'DELETE /api/jobs/:id': { request: 'void', response: '{ ok: true }' },
   'GET /api/library': { request: 'void', response: '{ published: LibraryItem[]; history: HistoryItem[] }' },
   'DELETE /api/library/:id': { request: 'void', response: '{ published: LibraryItem[] }' },
   'POST /api/removals': {

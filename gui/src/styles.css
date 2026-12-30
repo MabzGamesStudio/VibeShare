@@ -6292,3 +6292,206 @@ body.shorts-fullscreen .shorts-wrap {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ------------------------------------------------- preview watch-progress bar */
+
+/* Saved playback progress at the very bottom of a video preview. It sits inside the
+   preview link/button so clicking it still opens/plays the content, and its 4px height
+   leaves the duration label (bottom: 8px) and other overlay badges visible above it. */
+.thumb-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  z-index: 2;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.thumb-progress > div {
+  height: 100%;
+  border-radius: 0 999px 999px 0;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+}
+
+/* ------------------------------------------------- publish: Upload jobs */
+/* Publish → Upload jobs: daemon publish jobs and browser VVSH jobs in one newest-first
+   list. The cards reuse .card/.progress/.step/.banner; these classes only arrange the
+   title, source badges, timing/retry metadata and the per-job controls. */
+.upload-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.upload-jobs-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.upload-jobs-header h3 {
+  margin: 0 0 4px;
+}
+
+.upload-jobs-header p {
+  margin: 0;
+  max-width: 75ch;
+}
+
+.upload-jobs-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.upload-jobs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.upload-jobs-card {
+  gap: 10px;
+}
+
+.upload-jobs-head {
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.upload-jobs-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.upload-jobs-title h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.upload-jobs-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  color: var(--text-faint);
+  font-size: 12.5px;
+}
+
+.upload-jobs-meta strong {
+  color: var(--text-dim);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-jobs-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.upload-jobs-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.upload-jobs-controls {
+  align-items: center;
+  gap: 10px;
+}
+
+.upload-jobs-controls > .row {
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.upload-jobs-retries {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.upload-jobs-retries input {
+  width: 64px;
+}
+
+.upload-jobs-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 16px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  color: var(--text-dim);
+  text-align: center;
+}
+
+.upload-jobs-empty p {
+  margin: 0;
+  max-width: 65ch;
+}
+
+@media (max-width: 700px) {
+  .upload-jobs-controls {
+    align-items: flex-start;
+  }
+
+  .upload-jobs-controls > .row {
+    width: 100%;
+  }
+}
+
+/* ------------------------------------------- global safe screen space (Settings → Feed) */
+
+.safe-screen-space-card h2 {
+  margin: 0;
+}
+
+.safe-screen-space-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.safe-screen-space-edge {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 90px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.safe-screen-space-edge strong {
+  color: var(--text);
+  font-size: 15px;
+}
+
+.safe-screen-space-card .hint {
+  max-width: 760px;
+}
+
+@media (max-width: 700px) {
+  .safe-screen-space-edge {
+    flex: 1 1 calc(50% - 8px);
+    min-width: 0;
+  }
+}

@@ -139,8 +139,32 @@ export function presetPage(preset: PagePreset): PageConfig {
 
 export const PRESETS: PagePreset[] = ['videos', 'shorts', 'images'];
 
+/**
+ * The fixed Subscriptions tab's saved page configuration. It lives in settings.pages so
+ * the same Customize/PageView machinery can edit it, but it is hidden: sidebar false,
+ * filtered out of the left panel and the Settings → Pages list, and only rendered by the
+ * Subscriptions route. `source` is always subscriptions; normalizeSettings re-adds it for
+ * older settings and keeps an existing configuration (title, filters, layout, …).
+ */
+export const SUBSCRIPTIONS_PAGE_ID = 'subscriptions';
+
+export function subscriptionsPage(): PageConfig {
+  return {
+    id: SUBSCRIPTIONS_PAGE_ID,
+    title: 'Subscriptions',
+    icon: 'users',
+    layout: 'grid',
+    source: 'subscriptions',
+    filters: { ...NO_FILTERS, formats: [] },
+    thumbnail: true,
+    fields: ['title', 'creator', 'published'],
+    options: { autoplay: false, muted: true, columns: 0, size: 'large' },
+    sidebar: false,
+  };
+}
+
 export function defaultPages(): PageConfig[] {
-  return PRESETS.map(presetPage);
+  return [...PRESETS.map(presetPage), subscriptionsPage()];
 }
 
 /** Current settings format; older settings get the newer defaults once (normalizeSettings). */
@@ -264,6 +288,17 @@ export function normalizeSettings(saved: Partial<Settings> | undefined, base: Se
     .map((page) => normalizePage(page));
   for (const preset of PRESETS) {
     if (!pages.some((page) => page.id === preset)) pages.push(presetPage(preset));
+  }
+  // The fixed Subscriptions tab has a hidden page config in settings.pages. Older settings
+  // gain it once; an existing configuration is kept (its title, filters, layout, options),
+  // with the two invariants the tab needs: the subscriptions source and no left-nav entry.
+  // applySettingsPatch runs this on every save, so it stays present and out of the nav.
+  const subscriptions = pages.find((page) => page.id === SUBSCRIPTIONS_PAGE_ID);
+  if (subscriptions) {
+    subscriptions.source = 'subscriptions';
+    subscriptions.sidebar = false;
+  } else {
+    pages.push(subscriptionsPage());
   }
   merged.pages = pages;
   // The sharing address is kept as it is — including an empty one, which means "share

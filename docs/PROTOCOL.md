@@ -251,15 +251,15 @@ On-chain invoices ask for an exact amount: the price plus a small unique tail, s
 | `GET /v1/downloads/:cid` | — | The downloaded copy of a content (raw bytes, when this node fetched one) |
 | `GET /v1/content/:cid/tier` | — | `{ tier }` — the content's storage tier state and lifecycle (or the upgrade menu for unassigned content) |
 | `POST /v1/content/:cid/tier` | yes | `{ tier?, extendDays? }` — spend credits to assign a tier or extend the lifecycle; returns the new tier state |
-| `PUT /v1/vvsh/objects/:hash` | yes | Raw bytes of one `.vvsh` object (tree record or payload), stored under its hash |
-| `GET /v1/vvsh/objects/:hash` | optional | The bytes of one `.vvsh` object. Unauthenticated reads are free (direct URL opens); authenticated reads are charged per MiB (`x-vs-charged`, `x-vs-balance`) |
+| `PUT /v1/vvsh/objects/:hash` | yes | Raw bytes of one `.vvsh` object (tree record or payload), verified and **staged** for the authenticated account until a manifest commit; staged bytes are not content-store chunks and are not served by `GET /v1/vvsh/objects/:hash`. Uncommitted staging expires after 24 h |
+| `GET /v1/vvsh/objects/:hash` | optional | The bytes of one committed `.vvsh` object. Unauthenticated reads are free (direct URL opens); authenticated reads are charged per MiB (`x-vs-charged`, `x-vs-balance`). Staged objects are not readable here before their manifest is committed |
 | `GET /v1/vvsh/stream/:spec` | optional | A `.vvsh` stream as byte ranges (`Range` header; answers capped at 2 MiB per response). `spec` is base64url JSON naming the tree root, chunk map and renditions — only the chunks the asked-for bytes fall in are read and charged |
 | `POST /v1/vvsh/quote` | — | `{ bytes?, totalSeconds?, config? }` → `{ quote }` — price of a `.vvsh` conversion on this node |
-| `POST /v1/vvsh/convert` | yes | Start a conversion job (metadata + config, charged by the quote): `{ jobId, … }` |
+| `POST /v1/vvsh/convert` | yes | Start a conversion job (metadata + config, charged by the quote): `{ jobId, … }`. Its output objects are staged for this account until the manifest is committed |
 | `PUT /v1/vvsh/convert/:jobId/piece` | yes | Upload one piece of the source video (chunked, so long ones never land in one buffer) |
 | `POST /v1/vvsh/convert/:jobId/finish` | yes | No more pieces: the conversion runs |
 | `GET /v1/vvsh/convert/:jobId` | yes | The job's state: progress, warnings, the finished manifest |
-| `PUT /v1/vvsh/manifest` | yes | Commit the signed manifest of a converted stream: `{ cid }` |
+| `PUT /v1/vvsh/manifest` | yes | `{ manifest }` — commit a signed `.vvsh` manifest. Every object its tree needs must be staged for this account or already committed; otherwise `409 incomplete` with the `missing` hashes and nothing is written. Promotes the staged objects into content storage (reference-counted), drops the staging copies, adds the content (pending review as usual) and returns `{ cid, status: "pending" \| "ready" }`; a failed commit rolls back newly written objects. Re-committing the same manifest is idempotent |
 | `GET /v1/dev/host`, `PUT /v1/dev/host/:cid`, `GET /v1/dev/host/:cid`, `GET /v1/dev/host/base/:cid` | varies | **Developer builds only** (never registered in packaged releases): a static data host for testing the URL flows locally; `base/:cid` mirrors the `<base>/<cid>` shape clients offer |
 
 ### Download queue
@@ -595,7 +595,10 @@ The client uses the first valid http(s) URL in a node's list and keeps a node on
 | GET | `/api/creators/:id`, GET `/api/creators?q=&kind=` | Creator profiles; the search |
 | GET | `/api/groups/:id`, GET `/api/topics`, GET `/api/topics/:id` | Groups and topics |
 | GET | `/api/comments/:id` | The comment chain of a content |
-| GET | `/api/jobs`, GET `/api/jobs/:id` | Publish/conversion jobs and their progress |
+| GET | `/api/jobs`, GET `/api/jobs/:id` | → `{ jobs: Job[] }` (up to 100 current and historical jobs, newest first) and one job. File/link publish jobs persist in the client profile; `Job` adds `retries` (0–10, default 1), `attempts`, `updatedAt` and `finishedAt?`; the private retry payload is never returned |
+| PATCH | `/api/jobs/:id` | `{ retries }` → `Job` — change automatic retries for future attempts (0–10; refused while the job is running) |
+| POST | `/api/jobs/:id/retry` | → `Job` — rerun a failed job from its saved request (a file job needs its uploaded file still present); starts a new cycle and increments `attempts` |
+| DELETE | `/api/jobs/:id` | → `{ ok: true }` — forget a finished job and its retry payload; a file job's uploaded file is removed too (refused while running). Content it already published stays |
 | GET | `/api/library` | `{ published, history }` — what this client published and watched |
 | GET | `/api/subscriptions`, POST, DELETE `/api/subscriptions/:id` | The subscription list |
 | POST | `/api/subscriptions/feed` | The newest content of the subscribed creators |
@@ -604,6 +607,8 @@ The client uses the first valid http(s) URL in a node's list and keeps a node on
 | POST | `/api/cid-collections`, PATCH, DELETE `/api/cid-collections/:id` | Named collections of saved ids |
 | GET | `/api/toasts`, POST, DELETE `/api/toasts`, DELETE `/api/toasts/:id` | Toast messages (kept only while the user turns that on) |
 | POST | `/api/history`, DELETE `/api/history` | Remember / forget watched content |
+
+Publish jobs persist in the active profile (up to 100 current and historical jobs, newest first); a job that was running when the client stopped is shown as an `error` with an interrupted message and can be retried. A new job starts with one automatic retry; each cycle makes the initial attempt plus its `retries` automatic attempts, and `attempts` counts every attempt. A manual retry starts a new cycle with the job's current `retries`. Jobs are not part of a profile export. The client's **Upload jobs** tab combines these routes with the browser's VVSH job history; see [CLIENT.md](CLIENT.md).
 
 ### Contributing (votes, suggestions, comments, creators)
 

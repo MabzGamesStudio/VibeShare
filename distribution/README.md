@@ -15,7 +15,7 @@ There is no server behind it. The client's backend runs in the visitor's browser
 | | |
 |---|---|
 | `config.json` | What a first-time visitor starts with: the nodes to add and where shared links point. Copied into `web/` by the build. |
-| `web/` | The built site: `index.html`, `assets/`, `sw.js` (the service worker), `config.json`, `.nojekyll` and an optional `404.html` fallback page. Commit it after building; CI checks that it matches the sources. |
+| `web/` | The built site: `index.html`, `assets/`, `sw.js` (the service worker), `config.json`, `.nojekyll`, `favicon.svg` and an optional `404.html` fallback page. Commit it after building; CI checks that it matches the sources. |
 
 ## Point it at your nodes
 
@@ -50,6 +50,13 @@ The output folder can be overridden without editing the project. A folder on the
 npm run build:web -- ../../../folder1/folder2/folder3
 VIBESHARE_WEB_OUT=/some/default/path npm run build:web
 ```
+
+The built page looks for the shared favicons relative to the deployed folder — first
+`../../favicons/vibeShare/favicon.ico`, then `../../favicons/Mabz/favicon.ico`, then the
+bundled `./favicon.svg`. That lets the Pages publish use the repository's existing
+`favicons/` folder without copying the `.ico` files into VibeShare. See
+[BUILDING.md](../docs/BUILDING.md#5-static-web-client-and-favicon) for details; the admin
+console keeps its own favicon.
 
 To try it locally, serve the folder over http on localhost (service workers need https or localhost), for example `npx http-server distribution/web -p 8090`, and open http://localhost:8090. With `vibeshare demo` running, put the demo's two references (printed at start) in `config.json` first.
 

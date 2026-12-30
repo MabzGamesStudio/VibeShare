@@ -647,6 +647,13 @@ export interface JobStep {
   detail?: string;
 }
 
+/** How many automatic retries a new publish job starts with. */
+export const JOB_DEFAULT_RETRIES = 1;
+/** The most automatic retries a job may be configured for. */
+export const JOB_MAX_RETRIES = 10;
+/** How many jobs (current + history) the client keeps and `/api/jobs` returns. */
+export const JOB_HISTORY_LIMIT = 100;
+
 export interface Job {
   id: string;
   kind: 'publish' | 'external';
@@ -657,6 +664,14 @@ export interface Job {
   result?: { id: string };
   error?: string;
   startedAt: string;
+  /** Automatic retries after a failed attempt (0–10; default 1). */
+  retries: number;
+  /** Every attempt started for this job, initial, automatic and manual retries included. */
+  attempts: number;
+  /** When the job's visible state last changed. */
+  updatedAt: string;
+  /** When the job reached done/error (cleared when a retry starts). */
+  finishedAt?: string;
 }
 
 export interface PublishRequest {

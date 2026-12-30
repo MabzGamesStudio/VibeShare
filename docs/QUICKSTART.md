@@ -6,9 +6,10 @@ server nodes); this page only gets you running.
 
 ## 1. Get it
 
-Releases are built by GitHub Actions when a `v*` tag is pushed (see
-[`.github/workflows/release.yml`](../.github/workflows/release.yml)). Pick your
-OS:
+Releases are built by GitHub Actions when a `v*` tag is pushed, or from the Actions tab
+with **Release → Run workflow** (an optional tag; leave it empty for
+`v<package.json version>`; see
+[`.github/workflows/release.yml`](../.github/workflows/release.yml)). Pick your OS:
 
 | | macOS | Linux | Windows |
 |---|---|---|---|
@@ -16,8 +17,7 @@ OS:
 | **Command line** (every node type, GUI included) | `vibeshare-…-macos-arm64` / `-x64` | `vibeshare-…-linux-x64` / `-arm64` | `vibeshare-…-windows-x64.exe` |
 | **32-bit Linux server nodes** (provider + algorithm) | | `vibeshare-…-linux-ia32.tar.gz` / `linux-armv7l.tar.gz` | |
 | **Docker** (provider, algorithm) | `ghcr.io/mabzgamesstudio/vibeshare` | same | same |
-| **iPhone and iPad** | `VibeShare-unsigned.ipa` from the *iOS app* workflow (install with AltStore or Sideloadly), or TestFlight — see [mobile/README.md](../mobile/README.md) | | |
-| **Web client** (no install) | [mabzgamesstudio.github.io/WebPages/pages/vibeShare](https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/) — any browser | same | same |
+| **Web client** (no install) | [mabzgamesstudio.github.io/WebPages/pages/vibeShare](https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/) — any desktop or mobile browser (iPhone/iPad Safari included) | same | same |
 
 Or install the command-line build in one line:
 
@@ -80,9 +80,14 @@ first start. Full command and flag reference: `vibeshare --help`, or
 
 ```bash
 npm install && npm --prefix gui install
-npm run build                # compiles the nodes (dist/) and the GUI (gui/dist/)
+npm run build                # dist/, gui/dist/, and the checked-in distribution/web
 node dist/cli.js demo --open
 ```
+
+`npm run build` also rebuilds the static web client in `distribution/web/`; see
+[BUILDING.md](BUILDING.md) for what each output is and when to commit it. For a quick
+server-only compile use `npm run build:node`; for only the node-served GUI use
+`npm run build:gui`.
 
 Desktop app from source: `npm run build && cd desktop && npm install && npm start`
 (`npm run dist` builds installers for the current OS).
@@ -98,8 +103,9 @@ meta tag).
 
 - **Docker:** `docker compose up -d` runs a provider and an algorithm node
   ([docker-compose.yml](../docker-compose.yml)) with persistent named volumes at
-  `/data`. Pin an image tag in `.env` (see [deploy/docker.env.example](../deploy/docker.env.example));
-  upgrades are `docker compose pull provider algorithm && docker compose up -d --no-build`
+  `/data`. Set `VIBESHARE_IMAGE` in `.env` (see [deploy/docker.env.example](../deploy/docker.env.example);
+  the template currently pins `:latest` — pin an immutable release tag/digest once one is
+  published); upgrades are `docker compose pull provider algorithm && docker compose up -d --no-build`
   (or `--build` from source). **Never use `docker compose down -v`** — that deletes the node
   identity, ledger and content. Backup/restore and the full update checklist:
   [DEPLOYMENT.md](DEPLOYMENT.md#3-docker-compose).
@@ -115,12 +121,14 @@ meta tag).
 
 The deployment runbook ([DEPLOYMENT.md](DEPLOYMENT.md)) covers the persistent data
 layout, state-file inventory, safe image upgrades, backups/restores, PVC retention and
-the verification checklist. AI assistants and new operators: start with
-[AGENTS.md](../AGENTS.md).
+the verification checklist; [BUILDING.md](BUILDING.md) explains the build outputs, the
+admin page build/stamp, favicon fallbacks and release/CI behavior. AI assistants and new
+operators: start with [AGENTS.md](../AGENTS.md).
 
 ## Next steps
 
 - Using the app → [CLIENT.md](CLIENT.md)
 - Running nodes for real → [NODES.md](NODES.md) and [OPERATORS.md](OPERATORS.md)
 - Deploying, upgrading and backing up nodes → [DEPLOYMENT.md](DEPLOYMENT.md)
+- Building, admin assets and releases → [BUILDING.md](BUILDING.md)
 - What travels over the wire → [PROTOCOL.md](PROTOCOL.md)

@@ -11,6 +11,12 @@ import {
 /** Prefix of the localStorage key; the encoded profile id follows it. */
 export const WATCH_POSITION_KEY_PREFIX = 'vibeshare-watch-positions:';
 
+/** Window event fired after saved positions change, so preview cards refresh in place. */
+export const WATCH_POSITION_EVENT = 'vibeshare:watch-position';
+
+/** Formats whose preview cards can show a saved playback position. */
+export const WATCH_PROGRESS_VIDEO_FORMATS: ReadonlySet<string> = new Set(['video', 'short-video', 'live']);
+
 /** Positions this close to the start are not worth resuming from. */
 export const WATCH_POSITION_MIN_RESUME_SECONDS = 5;
 /** A position within this many seconds of the end counts as finished. */
@@ -61,6 +67,25 @@ function defaultWatchPositionStorage(): WatchPositionStorage | null {
   }
 }
 
+/**
+ * Tells same-window previews that a position changed. Browsers only fire `storage` in
+ * other tabs, so an explicit window event covers the tab that saved or cleared it. The
+ * module stays DOM-free: the window/event constructors are read through guarded globals.
+ */
+function notifyWatchPositions(): void {
+  try {
+    const target = (globalThis as unknown as { window?: { dispatchEvent?: (event: unknown) => boolean } }).window;
+    const globals = globalThis as unknown as {
+      CustomEvent?: new (type: string) => unknown;
+      Event?: new (type: string) => unknown;
+    };
+    const EventCtor = globals.CustomEvent ?? globals.Event;
+    if (target?.dispatchEvent && EventCtor) target.dispatchEvent(new EventCtor(WATCH_POSITION_EVENT));
+  } catch {
+    // A preview refresh must never make saving a position fail.
+  }
+}
+
 function validNow(now: number): number {
   return Number.isFinite(now) ? now : Date.now();
 }
@@ -84,6 +109,48 @@ export function isWatchPositionResumable(position: number, duration: number): bo
   if (!Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0) return false;
   if (position < WATCH_POSITION_MIN_RESUME_SECONDS || position >= duration) return false;
   return duration - position > Math.max(WATCH_POSITION_END_SECONDS, duration * WATCH_POSITION_END_FRACTION);
+}
+
+/** The parts of a saved entry a preview bar needs (updatedAt is irrelevant to its width). */
+export interface WatchProgressEntry {
+  position?: number;
+  duration?: number;
+}
+
+/** A preview's saved-playback progress: the times in seconds and the bar width, 0–100. */
+export interface WatchProgress {
+  position: number;
+  duration: number;
+  /** Width of the preview bar: `clamp(position / duration * 100)`. */
+  percent: number;
+}
+
+/**
+ * Width for a saved position, or null when either time is unknown. A non-positive or
+ * non-finite duration cannot yield a percentage; a finite position outside the video
+ * clamps to 0 or 100 rather than overflowing the preview bar.
+ */
+export function watchProgressOf(entry: WatchProgressEntry | null | undefined): WatchProgress | null {
+  const position = entry?.position;
+  const duration = entry?.duration;
+  if (typeof position !== 'number' || typeof duration !== 'number') return null;
+  if (!Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0) return null;
+  const percent = Math.max(0, Math.min(100, (position / duration) * 100));
+  return { position, duration, percent };
+}
+
+/**
+ * Whether (and how wide) a preview card should show saved progress: video formats only,
+ * while saving positions is on, and only when a saved position with a known total exists.
+ */
+export function previewWatchProgressOf(
+  item: { format?: string } | null | undefined,
+  entry: WatchProgressEntry | null | undefined,
+  settings: WatchPositionSettings | undefined
+): WatchProgress | null {
+  if (!item?.format || !WATCH_PROGRESS_VIDEO_FORMATS.has(item.format)) return null;
+  if (settings?.saveVideoPositions === false) return null;
+  return watchProgressOf(entry);
 }
 
 /** The localStorage key holding one profile's positions. */
@@ -227,6 +294,7 @@ export function writeWatchPosition(
   if (!settings) return null;
   if (!savingEnabled(settings)) {
     removeKey(storage, key);
+    notifyWatchPositions();
     return null;
   }
   const at = validNow(now);
@@ -235,12 +303,15 @@ export function writeWatchPosition(
     if (Object.prototype.hasOwnProperty.call(positions, contentId)) {
       delete positions[contentId];
       storeMap(storage, key, positions);
+      notifyWatchPositions();
     }
     return null;
   }
   const entry: SavedWatchPosition = { position, duration, updatedAt: at };
   positions[contentId] = entry;
-  return storeMap(storage, key, positions) ? entry : null;
+  const stored = storeMap(storage, key, positions);
+  if (stored) notifyWatchPositions();
+  return stored ? entry : null;
 }
 
 /** Forget one content's position (for example after it played to the end). */
@@ -267,10 +338,12 @@ export function clearWatchPosition(
     if (entry) map[id] = entry;
   }
   storeMap(storage, key, map);
+  notifyWatchPositions();
 }
 
 /** Forget every saved position of one profile. */
 export function clearWatchPositions(profileId: string, storage: WatchPositionStorage | null = defaultWatchPositionStorage()): void {
   if (!storage) return;
   removeKey(storage, watchPositionsKey(profileId));
+  notifyWatchPositions();
 }

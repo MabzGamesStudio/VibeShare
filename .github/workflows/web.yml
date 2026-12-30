@@ -7,7 +7,7 @@ name: Web client
 on:
   push:
     branches: [main]
-    paths: ['gui/**', 'src/**', 'distribution/**']
+    paths: ['gui/**', 'src/**', 'distribution/**', 'scripts/**', 'package.json', 'package-lock.json', '.github/workflows/web.yml']
   workflow_dispatch:
     inputs:
       repository:
@@ -23,6 +23,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -44,6 +45,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check the token
         env:

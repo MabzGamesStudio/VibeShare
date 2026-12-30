@@ -1,8 +1,9 @@
-import { CheckCircle2, Circle, CircleAlert, Film, ImagePlus, Link2, Loader2, Upload, UploadCloud } from 'lucide-react';
+import { CheckCircle2, Circle, CircleAlert, Film, History, ImagePlus, Link2, Loader2, Upload, UploadCloud } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { Job } from '../../../src/shared/clientapi';
 import { IMAGE_LIST_EXT, IMAGE_LIST_MIME, packImageList } from '../../../src/shared/image-list';
+import { UploadJobs } from '../components/UploadJobs';
 import { VvshCompose } from '../components/VvshCompose';
 import type { ProviderInfo } from '../../../src/shared/protocol';
 import type { Embed, ExternalSource } from '../../../src/shared/sources';
@@ -591,7 +592,7 @@ function LinkTab() {
 }
 
 export function PublishPage() {
-  const [tab, setTab] = useState<'file' | 'link' | 'vvsh'>('vvsh');
+  const [tab, setTab] = useState<'file' | 'link' | 'vvsh' | 'jobs'>('vvsh');
   return (
     <div className="page">
       <div className="page-header">
@@ -610,8 +611,19 @@ export function PublishPage() {
         <button className={`tab ${tab === 'file' ? 'on' : ''}`} onClick={() => setTab('file')}>
           <Upload size={15} /> Upload a file
         </button>
+        <button className={`tab ${tab === 'jobs' ? 'on' : ''}`} onClick={() => setTab('jobs')}>
+          <History size={15} /> Upload jobs
+        </button>
       </div>
-      {tab === 'vvsh' ? <VvshCompose /> : tab === 'file' ? <FileTab onVideo={() => setTab('vvsh')} /> : <LinkTab />}
+      {tab === 'vvsh' ? (
+        <VvshCompose />
+      ) : tab === 'file' ? (
+        <FileTab onVideo={() => setTab('vvsh')} />
+      ) : tab === 'link' ? (
+        <LinkTab />
+      ) : (
+        <UploadJobs onOpenVvsh={() => setTab('vvsh')} />
+      )}
     </div>
   );
 }

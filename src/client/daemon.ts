@@ -540,6 +540,9 @@ export class ClientNode {
     this.worker.stop();
     if (this.server) await closeServer(this.server);
     this.server = null;
+    // A hidden profile's sealed blob must catch up with the last job/settings change
+    // before the plaintext active fields are cleared for the save.
+    await this.core.flushProfiles();
     this.store.flush();
   }
 }

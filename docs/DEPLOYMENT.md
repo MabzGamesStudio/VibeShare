@@ -105,6 +105,13 @@ restart:
 - **In-flight requests and connections**, including incomplete upload chunks,
   downloads and peer transfers. Clients retry; completed chunks and pending-upload
   metadata are persisted.
+- **Provider VVSH staging** for uncommitted `.vvsh` objects from client stream uploads
+  (`/v1/vvsh/objects/:hash`) and `/v1/vvsh/convert` jobs lives in a per-node folder under
+  the OS temp directory, outside `/data`; uncommitted objects expire after 24 h and are
+  swept at startup/GC. They are not content, are not backed up and do not survive
+  container recreation. Committing the manifest promotes them into content storage.
+  URL-fetch auto-conversion (`/v1/content/fetch`) still commits directly; see
+  [NODES.md](NODES.md) for the conversion flow.
 - **The provider Download queue is durable**, but the progress inside one attempt is not:
   if a fetch was downloading or encoding VVSH at shutdown, `download-queue.json` puts the
   row back to `queued` on startup and the worker retries it in queue order. The retry may
@@ -322,7 +329,10 @@ Both pods run as uid/gid 1000 (`node`) with `fsGroup: 1000`, read-only root file
 ### 4.1 Prepare and apply
 
 1. **Pin the image:** change both `image:` values from `:latest` to an immutable release
-   tag or digest, for example `ghcr.io/mabzgamesstudio/vibeshare:0.1.0`.
+   tag or digest, for example `ghcr.io/mabzgamesstudio/vibeshare:0.1.0` (the bare semver
+   tag from a tagged release) or `...:v0.1.0` (the effective tag). `:latest` always exists
+   but is mutable; after it changes, Compose needs a recreate and Kubernetes needs a
+   rollout restart.
 2. **Set public URLs:** replace both `PUBLIC_URL` placeholder values
    (`https://provider.example.com`, `https://algorithm.example.com`) with the external
    HTTPS origins clients will use. The container args read `$(PUBLIC_URL)`. There is no
@@ -684,6 +694,10 @@ Use this after every image upgrade, volume move or restore.
       the **same node references** as before the change, and the admin token still
       works.
 - [ ] `/v1/info` returns 200 (readiness probe), and `/admin` loads with the token.
+      The admin header shows the expected `page built <timestamp>` for this image/build; if
+      it is old, the running container/image is old or the release was built from an older
+      commit. See [BUILDING.md](BUILDING.md#4-build-stamp-and-a-stale-admin-page) for the
+      image/tag/rollout check and the in-container stamp command.
 - [ ] Admin status works:
       ```sh
       ADMIN=$(docker compose exec -T provider cat /data/provider/admin-token)
@@ -740,13 +754,22 @@ Use this after every image upgrade, volume move or restore.
 ## 9. Image tags, rollback and compatibility
 
 - Release images are published to `ghcr.io/mabzgamesstudio/vibeshare` by the release
-  workflow with the release semver tag (for example `0.1.0`) and `:latest`. Pin the
-  semver tag or an image digest in `.env`/the Kubernetes manifest. Keep the previous tag
-  recorded for rollback.
+  workflow. Until a tagged release has been published, the registry may contain only
+  `:latest` (the default in `deploy/docker.env.example`); publish a tagged release before
+  pinning a version tag. On a pushed `v*` tag (for example `v0.2.0`) the image is tagged
+  with the effective tag `v0.2.0`, the bare semver tag `0.2.0`, and `:latest`. A manual
+  **Release → Run workflow** uses its optional `tag` input, or `v<package.json version>`
+  when empty, and tags the image with that effective tag and `:latest` (a manual run from
+  a branch has no semver tag from the ref). Pin an immutable tag or an image digest in
+  `.env`/the Kubernetes manifest. Keep the previous tag recorded for rollback. The
+  release's publish job waits for binaries, desktop packages and the Docker image.
+  Tag/commit selection and stale-build checks are in [BUILDING.md](BUILDING.md).
 - **Docker Compose:** set `VIBESHARE_IMAGE=ghcr.io/mabzgamesstudio/vibeshare:<tag>` in
   `.env`, then `docker compose pull provider algorithm && docker compose up -d
-  --no-build`. For a source build, check out the revision and run `docker compose build
-  --pull provider algorithm && docker compose up -d --no-build`.
+  --no-build`. If the tag itself did not change (for example `:latest` was moved and then
+  pulled), Compose may report the container is up to date; use `up -d --no-build
+  --force-recreate` to recreate it. For a source build, check out the revision and run
+  `docker compose build --pull provider algorithm && docker compose up -d --no-build`.
 - **Kubernetes:** update both `image:` lines in `vibeshare.yaml`, `kubectl apply -f …`,
   and watch the rollouts. With `Recreate`, expect a short downtime. `:latest` alone
   will not trigger a rollout when applied; use an immutable tag/digest or
@@ -901,6 +924,9 @@ and [`docs/ETHEREUM.md`](ETHEREUM.md).
   jobs resume in order after a restart; active storage/crawler jobs are persisted too.
 - Keep an Ethereum URL tracker's wallet/seed phrase separate from the node volume and
   backups; it holds public on-chain records and signs URL updates/`lockEdits()`.
+- After an admin/client change, rebuild and recreate the container (or roll out the new
+  image); the header "page built" time is the Vite build time, and a local `npm run build`
+  does not update a running container or a published image ([BUILDING.md](BUILDING.md)).
 - Scale out with additional independent nodes/volumes, never replicas on one volume.
 
 **Do not**
@@ -919,9 +945,13 @@ and [`docs/ETHEREUM.md`](ETHEREUM.md).
   backup; the node never needs it. Do not send ETH to the URL tracker contract, and do
   not lock an address before its final URL list is set.
 - Trust a backup you have not test-restored.
+- Expect a local `npm run build` to update a running container/published image, or a
+  tag whose commit predates the admin fix to produce a new build stamp. The release
+  image comes from the pushed commit; pull/recreate or update the image and roll out.
 
 For per-key configuration, storage backends, Tor, payments and crawler options see
-[OPERATORS.md](OPERATORS.md) and [NODES.md](NODES.md); for Ethereum URL tracking see
-[ETHEREUM.md](ETHEREUM.md) and [ethereum/README.md](../ethereum/README.md); for the
-code map see [ARCHITECTURE.md](ARCHITECTURE.md); for systemd units see
+[OPERATORS.md](OPERATORS.md) and [NODES.md](NODES.md); for build outputs, admin-page
+diagnostics, favicons and releases see [BUILDING.md](BUILDING.md); for Ethereum URL
+tracking see [ETHEREUM.md](ETHEREUM.md) and [ethereum/README.md](../ethereum/README.md);
+for the code map see [ARCHITECTURE.md](ARCHITECTURE.md); for systemd units see
 [examples/systemd](../examples/systemd).

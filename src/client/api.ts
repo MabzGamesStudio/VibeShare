@@ -564,12 +564,11 @@ export function clientRoutes(core: ClientCore): ApiRoute[] {
     return core.fetchContentLink(String(body.url), String(body.cid));
   });
   on('POST', '/api/publish/external', async (request) => core.publisher.publishExternal(await request.json<ExternalPublishRequest>(2 * MiB)));
-  on('GET', '/api/jobs', () => ({ jobs: [...core.publisher.jobs.values()].reverse() }));
-  on('GET', '/api/jobs/:id', (request) => {
-    const job = core.publisher.jobs.get(request.params.id);
-    if (!job) throw notFound('No such job');
-    return job;
-  });
+  on('GET', '/api/jobs', () => ({ jobs: core.publisher.listJobs() }));
+  on('GET', '/api/jobs/:id', (request) => core.publisher.getJob(request.params.id));
+  on('PATCH', '/api/jobs/:id', async (request) => core.publisher.patchJob(request.params.id, await request.json<{ retries?: unknown }>()));
+  on('POST', '/api/jobs/:id/retry', (request) => core.publisher.retryJob(request.params.id));
+  on('DELETE', '/api/jobs/:id', (request) => core.publisher.deleteJob(request.params.id));
 
   // Library and history
   on('GET', '/api/library', () => ({ published: core.store.data.data.library, history: core.store.data.data.history }));

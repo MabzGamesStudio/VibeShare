@@ -24,12 +24,15 @@ The left panel lists your pages. Three come preset — **Videos**, **Shorts** an
 your subscriptions; formats, topics, creator kinds, a lower age rating), its
 layout and what it shows with each item, in your order. *Customize* on any page
 (or *Settings → Pages*) edits it with a live preview; pages can be reordered,
-hidden from the panel, duplicated, reset or deleted. Pages that use a safe
-viewing area (Shorts and the Images layout) open it from the Display tab in a
-full-screen editor that starts at the whole screen: the box is divided into
+hidden from the panel, duplicated, reset or deleted. Shorts and image streams use
+the global **Safe screen space** (*Settings → Feed*): **Adjust safe screen space**
+opens a full-screen editor that starts at the whole screen, divided into
 Top/Right/Bottom/Left regions — pick one, then drag, scroll or use the arrow keys
-to move that edge — with Done, Cancel and Reset. The header can also be kept
-sticky or allowed to scroll away.
+to move that edge — with Done, Cancel and Reset. The four paddings are percentages
+of the screen stored only in this browser under the `safeScreenSpace` local-storage
+key (`{ top, right, bottom, left }`), and they apply to every page (there is no
+per-page safe control). The header can also be kept sticky or allowed to scroll
+away.
 
 - **Videos**: a grid of large thumbnails with title, creator and platform
   (VibeShare for content published here) — swap the platform for the like count,
@@ -86,6 +89,13 @@ creators you follow, from every algorithm node, with the subscriptions themselve
 as a carousel along the top. Its first button opens **all subscriptions**: every
 creator on one page, searchable, with unsubscribe and a way to add new
 subscriptions (search for creators, or paste a creator id).
+
+**Customize** in the Subscriptions header edits how that page shows the feed —
+title and icon, layout, content filters, thumbnail and fields — with the same live
+preview as other pages. The page is saved with your pages but hidden from the left
+panel and *Settings → Pages*, cannot be deleted, and always reads the subscriptions
+feed (the source cannot be changed). The description, **ⓘ** tools button,
+subscriptions carousel and no-subscriptions message stay around the feed.
 
 The **ⓘ** button beside the Subscriptions heading opens **Subscriptions tools**, with
 two tabs:
@@ -164,6 +174,16 @@ the player. *Settings → Media controls → Playback positions* turns this on o
 (on by default) and sets how long positions are kept — 168 hours (one week) by
 default, 1–8760 hours. Turning it off also clears the positions kept for the profile.
 
+When playback positions are on, video preview cards — on the Videos and Subscriptions
+pages and anywhere the same preview is used — show a thin progress bar along the
+bottom of the picture for a content that has a resumable saved position. The bar
+appears only when the saved position and the video's total duration are both known;
+it cannot appear on image or audio previews, and it is hidden while *Playback
+positions* is off. The duration label stays above it. Hovering the bar shows the
+saved time, the total and the percentage (for example `Saved at 1:05 of 4:20 (25%)`),
+and the bar updates as you watch, pause or clear a position — including from another
+tab.
+
 Chunked VVSH prefetches ahead in parallel batches (up to 12 chunk walks at once,
 using the Prefetch ahead setting — 60 seconds by default). The window is measured in
 media seconds and scales with playback speed (2× playback fills twice as much
@@ -191,7 +211,7 @@ on this device and fills the field in before anything is uploaded.
 
 **Share** on any item, the watch page or a short opens a popup: copy the link,
 send it to another app, or show a **QR code** (download as PNG or SVG). Links open
-the [web client](#the-web-client-and-ios) on that content —
+the [web client](#the-web-client-and-mobile-browsers) on that content —
 `https://mabzgamesstudio.github.io/WebPages/pages/vibeShare/?watch=<id>` by
 default; *Settings → Sharing* points them at another hosted copy. Every client
 route is a query parameter on the site root: `?watch=`, `?creator=`, `?group=`,
@@ -206,6 +226,25 @@ nodes for review. Files are signed with your key so people can subscribe to you 
 a creator. You can also list content that lives elsewhere (YouTube, Vimeo,
 Dailymotion, SoundCloud, Spotify, TikTok, Instagram, X, Bluesky, Mastodon,
 Twitch, archive.org, PeerTube, IPFS or any link).
+
+The **Upload jobs** tab combines the daemon's file/link publish jobs with this
+browser's VVSH jobs in one newest-first list. File/link jobs are kept with the
+profile (up to 100 current and historical jobs), keep running when you leave the page,
+and carry their saved request for a retry; a job that was running when the client
+stopped appears as *Interrupted* and can be retried, provided a file job's uploaded
+file is still present. VVSH jobs keep their video, encoded chunks and uploaded-object
+hashes in this browser's IndexedDB; a VVSH job whose page stopped mid-run shows as
+*Interrupted*, and retrying it reopens **Video stream** and resumes from that saved
+work without asking for the video again. Both kinds show progress,
+attempts and retries, steps or stage, timestamps and any error, with *Retry* for
+failed or interrupted jobs and *Delete history* once a job is not running. **Retries**
+(0–10, one by default) sets how many extra automatic attempts a run may make after
+a failure; a manual retry starts a new cycle and **Attempts** shows the attempts made.
+Deleting history forgets the job and its saved working data (and a file job's
+uploaded file) but never deletes content that was already published. VVSH jobs
+belong to this browser; daemon jobs belong to the profile and are not part of a
+profile export. The tab polls while a daemon job is running or a VVSH job is active
+here; **Refresh** rereads both lists.
 
 For a VVSH video, the frame at the midpoint of the video becomes the default
 thumbnail. *Select thumbnail from video* (next to *Paste image from clipboard*)
@@ -323,10 +362,10 @@ string.
 
 ## Settings and profiles
 
-**Settings** covers pages, content preferences (formats, topics, age rating,
-previews), languages, account mode for new nodes, Tor, encryption, creator profile, cache
-size, IPFS gateway, theme, the share address, saved playback positions, debug logs and
-tracing (Settings → Logging), and your identity backup.
+**Settings** covers pages, the global safe screen space, content preferences (formats,
+topics, age rating, previews), languages, account mode for new nodes, Tor, encryption,
+creator profile, cache size, IPFS gateway, theme, the share address, saved playback
+positions, debug logs and tracing (Settings → Logging), and your identity backup.
 
 **Profiles** keep several users (or personas) of one client apart — each with its
 own nodes, settings, history and client id — public, locked with a username and
@@ -380,7 +419,7 @@ the first switch on the new device.
   This software is vibe-coded and may have vulnerabilities; pay only small amounts
   you can afford to lose and keep anything substantial in a wallet you control.
 
-## The web client and iOS
+## The web client and mobile browsers
 
 [`distribution/`](../distribution) builds the client into a static website that
 shared links open. All client routes are query parameters on the site root
@@ -397,12 +436,11 @@ starts with and where shared links point; `npm run build:web` writes the site to
 `distribution/web/`. Nodes it talks to need HTTPS. Details:
 [distribution/README.md](../distribution/README.md).
 
-The **iOS app** ([`mobile/`](../mobile)) is this web client in a native shell
-(Capacitor), built by the *iOS app* workflow: an unsigned `.ipa` for sideloading,
-a simulator build, and — with App Store Connect secrets — signed TestFlight
-builds. Details: [mobile/README.md](../mobile/README.md). For chunked VVSH
-streaming options on iOS (WebM/ManagedMediaSource, native AVPlayer, loopback
-bridge), see [IOS_VVSH.md](IOS_VVSH.md).
+The same web client runs in desktop and mobile browsers, including Safari on iPhone and
+iPad; there is no native iOS/Xcode app or `.ipa` build. Open the static site above, or a
+node's GUI in the browser. The player's iOS/Safari handling (native video controls and
+ManagedMediaSource where available) remains part of the client; see the comments and
+tests under `gui/src/components/` for the current behavior.
 
 On a phone every text-entry control is rendered at 16px and automatic focusing
 is skipped, so iOS Safari does not zoom/scroll the page into a field and leave it
@@ -410,5 +448,5 @@ cut off after the keyboard closes.
 
 Known limits: live streaming is not implemented (streaming is on-demand,
 chunked, seekable); the web client cannot run the storage service (it only runs
-while a page is open); the iOS app plays native content once its file is
-downloaded and does not run the storage service.
+while a page is open); mobile browsers have the same limits as the web client and
+may suspend a page that is in the background.

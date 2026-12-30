@@ -15,7 +15,7 @@ import { topicIdOf } from '../../src/shared/taxonomy.js';
 import { admin, startAlgorithm, startClient, tempDir } from '../helpers.js';
 
 describe('page configurations', () => {
-  it('come with videos, shorts and images pages, the videos page being the home page', () => {
+  it('come with videos, shorts and images pages plus a hidden Subscriptions page, the videos page being the home page', () => {
     const settings = defaultSettings();
     assert.deepEqual(
       settings.pages.map((page) => [page.id, page.layout, page.filters.formats.join()]),
@@ -23,8 +23,12 @@ describe('page configurations', () => {
         ['videos', 'grid', 'video,live'],
         ['shorts', 'shorts', 'short-video'],
         ['images', 'stream', 'image'],
+        ['subscriptions', 'grid', ''],
       ]
     );
+    const subscriptions = settings.pages.find((page) => page.id === 'subscriptions')!;
+    assert.equal(subscriptions.sidebar, false, 'the Subscriptions tab page stays out of the left panel');
+    assert.equal(subscriptions.source, 'subscriptions');
     assert.deepEqual(presetPage('videos').fields, ['title', 'creator', 'published'], 'the video home page shows title, time and creator');
     assert.equal(settings.loadPauseMs, 1500, 'a pause before each page of results');
     assert.equal(settings.shareBaseUrl, 'https://mabzgamesstudio.github.io/WebPages/pages/vibeShare');
@@ -33,10 +37,10 @@ describe('page configurations', () => {
   it('keep every preset page when older settings are loaded', () => {
     const old = { ...defaultSettings(), pages: undefined, shareBaseUrl: undefined } as unknown as Partial<Settings>;
     const settings = normalizeSettings(old);
-    assert.deepEqual(settings.pages.map((page) => page.id), ['videos', 'shorts', 'images']);
+    assert.deepEqual(settings.pages.map((page) => page.id), ['videos', 'shorts', 'images', 'subscriptions']);
     assert.equal(settings.shareBaseUrl, DEFAULT_SHARE_BASE_URL);
     const custom = normalizeSettings({ pages: [{ id: 'p-music', title: 'Music', layout: 'list', fields: ['title'] } as PageConfig] });
-    assert.deepEqual(custom.pages.map((page) => page.id), ['p-music', 'videos', 'shorts', 'images']);
+    assert.deepEqual(custom.pages.map((page) => page.id), ['p-music', 'videos', 'shorts', 'images', 'subscriptions']);
     assert.equal(custom.pages[0].source, 'feed');
     assert.deepEqual(custom.pages[0].filters.formats, []);
   });
@@ -44,7 +48,7 @@ describe('page configurations', () => {
   it('replace the old default home page with the video home page', () => {
     const old = { ...presetPage('videos'), id: 'home', preset: 'home', layout: 'canvas', title: 'Home' } as unknown as PageConfig;
     const settings = normalizeSettings({ pages: [old] });
-    assert.deepEqual(settings.pages.map((page) => page.id), ['videos', 'shorts', 'images']);
+    assert.deepEqual(settings.pages.map((page) => page.id), ['videos', 'shorts', 'images', 'subscriptions']);
     assert.equal(settings.pages.find((page) => page.id === 'videos')!.layout, 'grid');
     assert.equal(applySettingsPatch(defaultSettings(), { loadPauseMs: 99_000 }).loadPauseMs, 10_000);
   });

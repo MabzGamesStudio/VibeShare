@@ -77,6 +77,7 @@ export class Profiles {
       saved: data.saved ?? emptySavedState(),
       searchHistory: data.searchHistory ?? [],
       toasts: data.toasts ?? [],
+      jobs: data.jobs ?? [],
       blooms: data.blooms ?? {},
     });
   }
@@ -99,6 +100,7 @@ export class Profiles {
       saved: data.saved ?? emptySavedState(),
       searchHistory: data.searchHistory ?? [],
       toasts: data.toasts ?? [],
+      jobs: data.jobs ?? [],
       blooms: data.blooms ?? {},
     };
     if (record.hidden) {
@@ -116,6 +118,7 @@ export class Profiles {
       record.saved = emptySavedState();
       record.searchHistory = [];
       record.toasts = [];
+      record.jobs = [];
       record.blooms = {};
       void this.core.store.hideIdentity?.();
     } else {
@@ -128,6 +131,7 @@ export class Profiles {
       record.saved = payload.saved;
       record.searchHistory = payload.searchHistory;
       record.toasts = payload.toasts ?? [];
+      record.jobs = payload.jobs ?? [];
       record.blooms = payload.blooms;
     }
   }
@@ -146,6 +150,7 @@ export class Profiles {
       saved: record.saved ?? emptySavedState(),
       searchHistory: record.searchHistory ?? [],
       toasts: record.toasts ?? [],
+      jobs: record.jobs ?? [],
       blooms: record.blooms ?? {},
     };
   }
@@ -164,6 +169,7 @@ export class Profiles {
     record.saved = payload.saved ?? emptySavedState();
     record.searchHistory = payload.searchHistory ?? [];
     record.toasts = payload.toasts ?? [];
+    record.jobs = payload.jobs ?? [];
     record.blooms = payload.blooms ?? {};
     data.nodes = payload.nodes;
     data.settings = normalizeSettings(payload.settings);
@@ -173,8 +179,10 @@ export class Profiles {
     data.saved = payload.saved ?? emptySavedState();
     data.searchHistory = payload.searchHistory ?? [];
     data.toasts = payload.toasts ?? [];
+    data.jobs = payload.jobs ?? [];
     data.blooms = payload.blooms ?? {};
     data.activeProfile = record.id;
+    this.core.publisher.normalizeActiveJobs();
     this.core.nodes.refreshEncryption();
     this.core.blooms.reloaded();
     this.core.store.replaceIdentity(decodeProfileSeed(payload.identitySeed), record.identityAlgorithm);
@@ -187,6 +195,8 @@ export class Profiles {
   /** Keys of hidden profiles opened in this session (kept in memory only). */
   private sealKeys = new Map<string, SealKey>();
   private sealTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The seal write currently in flight, so a stop can wait for the latest snapshot. */
+  private sealing: Promise<void> | null = null;
 
   /** Keeps the sealed blob of an active hidden profile current on every change. */
   scheduleSeal(): void {
@@ -195,8 +205,35 @@ export class Profiles {
     if (!record || !this.sealKeys.has(record.id) || this.sealTimer) return;
     this.sealTimer = setTimeout(() => {
       this.sealTimer = null;
-      void this.sealActive(record).catch((error) => log.debug(`Could not seal the hidden profile: ${errorText(error)}`));
+      this.sealing = this.sealActive(record)
+        .catch((error) => log.debug(`Could not seal the hidden profile: ${errorText(error)}`))
+        .finally(() => {
+          this.sealing = null;
+        });
     }, 25);
+  }
+
+  /**
+   * Writes the active hidden profile's current snapshot now (used before a stop/flush).
+   * A pending seal timer is cancelled first; an in-flight seal is awaited, then a fresh
+   * seal captures any change that happened after it started.
+   */
+  async flushSeals(): Promise<void> {
+    if (this.sealTimer) {
+      clearTimeout(this.sealTimer);
+      this.sealTimer = null;
+    }
+    if (this.sealing) await this.sealing;
+    const data = this.core.store.data.data;
+    const record = data.profiles?.find((profile) => profile.id === data.activeProfile && profile.hidden);
+    if (record && this.sealKeys.has(record.id)) {
+      this.sealing = this.sealActive(record)
+        .catch((error) => log.debug(`Could not seal the hidden profile: ${errorText(error)}`))
+        .finally(() => {
+          this.sealing = null;
+        });
+      await this.sealing;
+    }
   }
 
   private async sealActive(record: ProfileRecord): Promise<void> {
@@ -219,6 +256,7 @@ export class Profiles {
         saved: data.saved ?? emptySavedState(),
         searchHistory: data.searchHistory ?? [],
         toasts: data.toasts ?? [],
+        jobs: data.jobs ?? [],
         blooms: data.blooms ?? {},
       },
       key
@@ -523,6 +561,7 @@ export class Profiles {
       saved,
       searchHistory,
       toasts,
+      jobs: [],
       blooms,
     };
     this.core.store.data.data.profiles.push(record);
@@ -562,6 +601,7 @@ export class Profiles {
       saved: emptySavedState(),
       searchHistory: [],
       toasts: [],
+      jobs: [],
       blooms: {},
     };
     if (hidden) {
@@ -586,6 +626,7 @@ export class Profiles {
         saved: emptySavedState(),
         searchHistory: [],
         toasts: [],
+        jobs: [],
         blooms: {},
       });
     } else {
@@ -705,6 +746,7 @@ export class Profiles {
           saved: emptySavedState(),
           searchHistory: [],
           toasts: [],
+          jobs: [],
           blooms: {},
         };
         // The fresh start is an ordinary public profile (drop any hidden/locked state).

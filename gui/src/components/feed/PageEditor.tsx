@@ -1,6 +1,5 @@
-import { ArrowDown, ArrowUp, GalleryVertical, LayoutDashboard, LayoutGrid, List, Maximize2, RotateCcw, Smartphone, Trash2 } from 'lucide-react';
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react';
-import { createPortal } from 'react-dom';
+import { ArrowDown, ArrowUp, GalleryVertical, LayoutDashboard, LayoutGrid, List, RotateCcw, Smartphone, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { AgeRatingPicker } from '../AgeRatingPicker';
 import { UNKNOWN_AGE_RATING_TOPIC } from '../../../../src/shared/age-rating';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -19,15 +18,12 @@ import {
   type PageFilters,
   type PageLayout,
   type PageSource,
-  type SafeViewArea,
   type ShortButton,
 } from '../../../../src/shared/clientapi';
 import {
   DEFAULT_BLOCKED_TOPICS,
-  FULL_SAFE_VIEW,
-  clampSafeView,
+  SUBSCRIPTIONS_PAGE_ID,
   presetPage,
-  safeViewOf,
   stickyHeaderEnabled,
 } from '../../../../src/shared/clientdefaults';
 import type { CreatorInfo, TopicInfo } from '../../../../src/shared/protocol';
@@ -53,13 +49,6 @@ import { FormatIcon } from '../ContentCard';
 import { Chips, Modal, Spinner, Switch, toggle } from '../ui';
 import { Fields } from './Fields';
 import { PAGE_ICON_COMPONENTS } from './icons';
-import {
-  SAFE_VIEW_EDGE_STEP,
-  SAFE_VIEW_REGIONS,
-  applySafeViewDelta,
-  safeViewScrollDelta,
-  type SafeViewRegion,
-} from './safeViewArea';
 /** Resolves what the user typed to a creator, group or topic one of the nodes knows. */
 async function resolvePick(kind: 'creator' | 'topic', text: string): Promise<{ id: string; name: string } | null> {
   const query = text.trim();
@@ -252,257 +241,6 @@ function Preview({ page }: { page: PageConfig }) {
   );
 }
 
-const SAFE_VIEW_REGION_LABELS: Record<SafeViewRegion, string> = { top: 'Top', right: 'Right', bottom: 'Bottom', left: 'Left' };
-
-/**
- * The full-screen safe viewing area editor. The whole viewport is the screen: the box is
- * the safe area (starting at 0/100/0/100), the X divides it into the four edges, and the
- * shaded parts are outside it. Drag, scroll (wheel/trackpad) or use the arrow keys to
- * move the selected edge; each change goes straight into the page draft and auto-saves.
- */
-function SafeViewOverlay({
-  area,
-  noun,
-  onChange,
-  onDone,
-  onCancel,
-  onReset,
-}: {
-  area: SafeViewArea;
-  noun: string;
-  onChange: (area: SafeViewArea) => void;
-  onDone: () => void;
-  onCancel: () => void;
-  onReset: () => void;
-}) {
-  const [region, setRegion] = useState<SafeViewRegion | null>(null);
-  const stage = useRef<HTMLDivElement | null>(null);
-  const drag = useRef<{
-    region: SafeViewRegion;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    base: SafeViewArea;
-    target: HTMLElement;
-  } | null>(null);
-
-  useEffect(() => {
-    document.body.classList.add('safe-view-open');
-    return () => document.body.classList.remove('safe-view-open');
-  }, []);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onCancel]);
-
-  // Wheel over the overlay must never scroll the page behind it (React's wheel listener
-  // is passive, so the non-passive blocker is installed here).
-  useEffect(() => {
-    const element = stage.current;
-    if (!element) return;
-    const block = (event: WheelEvent) => event.preventDefault();
-    element.addEventListener('wheel', block, { passive: false });
-    return () => element.removeEventListener('wheel', block);
-  }, []);
-
-  useEffect(() => {
-    stage.current?.focus({ preventScroll: true });
-  }, []);
-
-  // A drag that ends outside the region (or loses the pointer) must not stay armed.
-  useEffect(() => {
-    const end = () => {
-      drag.current = null;
-    };
-    window.addEventListener('pointerup', end, true);
-    window.addEventListener('pointercancel', end, true);
-    window.addEventListener('blur', end);
-    return () => {
-      window.removeEventListener('pointerup', end, true);
-      window.removeEventListener('pointercancel', end, true);
-      window.removeEventListener('blur', end);
-    };
-  }, []);
-
-  const beginDrag = (selected: SafeViewRegion, event: ReactPointerEvent<HTMLButtonElement>) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.currentTarget.focus({ preventScroll: true });
-    setRegion(selected);
-    drag.current = {
-      region: selected,
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      base: area,
-      target: event.currentTarget,
-    };
-    // Capture so the drag keeps working when the pointer leaves the region or the box.
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // Pointer capture is an optimisation; the handlers still receive moves while over.
-    }
-  };
-
-  const moveDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    const current = drag.current;
-    if (!current || current.pointerId !== event.pointerId) return;
-    const rect = stage.current?.getBoundingClientRect();
-    if (!rect) return;
-    const dx = ((event.clientX - current.startX) / Math.max(1, rect.width)) * 100;
-    const dy = ((event.clientY - current.startY) / Math.max(1, rect.height)) * 100;
-    onChange(applySafeViewDelta(current.base, current.region, dx, dy));
-  };
-
-  const endDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    const current = drag.current;
-    if (!current || current.pointerId !== event.pointerId) return;
-    drag.current = null;
-    try {
-      if (current.target.hasPointerCapture(event.pointerId)) current.target.releasePointerCapture(event.pointerId);
-    } catch {
-      // The browser already released it (pointercancel).
-    }
-  };
-
-  const stepEdge = (selected: SafeViewRegion, event: ReactKeyboardEvent<HTMLElement>) => {
-    let dx = 0;
-    let dy = 0;
-    if (event.key === 'ArrowLeft') dx = -SAFE_VIEW_EDGE_STEP;
-    else if (event.key === 'ArrowRight') dx = SAFE_VIEW_EDGE_STEP;
-    else if (event.key === 'ArrowUp') dy = -SAFE_VIEW_EDGE_STEP;
-    else if (event.key === 'ArrowDown') dy = SAFE_VIEW_EDGE_STEP;
-    else return;
-    event.preventDefault();
-    event.stopPropagation();
-    setRegion(selected);
-    onChange(applySafeViewDelta(area, selected, dx, dy));
-  };
-
-  const onWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
-    const target = event.target as Element;
-    if (target.closest('.safe-view-toolbar, .safe-view-hint')) return;
-    const element = target.closest<HTMLElement>('[data-safe-region]');
-    const active = (element?.dataset.safeRegion as SafeViewRegion | undefined) ?? region;
-    if (!active) return;
-    if (element) setRegion(active);
-    const delta = safeViewScrollDelta(active, event.deltaX, event.deltaY);
-    if (!delta) return;
-    const horizontal = active === 'left' || active === 'right';
-    onChange(applySafeViewDelta(area, active, horizontal ? delta : 0, horizontal ? 0 : delta));
-  };
-
-  const width = area.endWidth - area.startWidth;
-  const height = area.endHeight - area.startHeight;
-  const compact = width < 18 || height < 18;
-
-  return createPortal(
-    <div
-      ref={stage}
-      className="safe-view-overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Safe viewing area"
-      tabIndex={-1}
-      onWheel={onWheel}
-    >
-      {/* The parts of the screen outside the safe box are shaded. */}
-      <div className="safe-view-shade safe-view-shade-top" style={{ height: `${area.startHeight}%` }} />
-      <div className="safe-view-shade safe-view-shade-bottom" style={{ height: `${100 - area.endHeight}%` }} />
-      <div
-        className="safe-view-shade safe-view-shade-left"
-        style={{ top: `${area.startHeight}%`, bottom: `${100 - area.endHeight}%`, width: `${area.startWidth}%` }}
-      />
-      <div
-        className="safe-view-shade safe-view-shade-right"
-        style={{ top: `${area.startHeight}%`, bottom: `${100 - area.endHeight}%`, width: `${100 - area.endWidth}%` }}
-      />
-
-      <div
-        className={`safe-view-box${compact ? ' safe-view-compact' : ''}`}
-        style={{ left: `${area.startWidth}%`, top: `${area.startHeight}%`, width: `${width}%`, height: `${height}%` }}
-      >
-        <svg className="safe-view-x" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          <line x1="0" y1="0" x2="100" y2="100" />
-          <line x1="100" y1="0" x2="0" y2="100" />
-        </svg>
-        {SAFE_VIEW_REGIONS.map((side) => (
-          <button
-            key={side}
-            type="button"
-            className={`safe-view-region safe-view-region-${side}${region === side ? ' selected' : ''}`}
-            data-safe-region={side}
-            aria-label={`${SAFE_VIEW_REGION_LABELS[side]} region. Drag, scroll or use the arrow keys to move this edge.`}
-            aria-pressed={region === side}
-            onClick={() => setRegion(side)}
-            onFocus={() => setRegion(side)}
-            onKeyDown={(event) => stepEdge(side, event)}
-            onPointerDown={(event) => beginDrag(side, event)}
-            onPointerMove={moveDrag}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-          >
-            <span className="safe-view-region-label">{SAFE_VIEW_REGION_LABELS[side]}</span>
-          </button>
-        ))}
-        {SAFE_VIEW_REGIONS.map((side) => (
-          <button
-            key={`handle-${side}`}
-            type="button"
-            tabIndex={-1}
-            className={`safe-view-handle safe-view-handle-${side}${region === side ? ' selected' : ''}`}
-            data-safe-region={side}
-            aria-label={`Move the ${SAFE_VIEW_REGION_LABELS[side].toLowerCase()} edge`}
-            onFocus={() => setRegion(side)}
-            onKeyDown={(event) => stepEdge(side, event)}
-            onPointerDown={(event) => beginDrag(side, event)}
-            onPointerMove={moveDrag}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-          />
-        ))}
-      </div>
-
-      <div className="safe-view-toolbar">
-        <div className="safe-view-heading">
-          <strong>Safe viewing area</strong>
-          <span>Keep {noun} inside the box; the shaded screen stays clear.</span>
-        </div>
-        <div className="safe-view-actions">
-          <button type="button" className="safe-view-button" onClick={onReset}>
-            Reset
-          </button>
-          <button type="button" className="safe-view-button" onClick={onCancel}>
-            Cancel
-          </button>
-          <button type="button" className="safe-view-button primary" onClick={onDone}>
-            Done
-          </button>
-        </div>
-      </div>
-
-      <div className="safe-view-hint">
-        <span className="safe-view-hint-text">
-          {region
-            ? `${SAFE_VIEW_REGION_LABELS[region]} selected — drag, scroll or use the arrow keys to move that edge.`
-            : 'Pick a side of the box, then drag, scroll or use the arrow keys to move that edge.'}
-        </span>
-        <span className="safe-view-values">
-          Left {area.startWidth}% · Top {area.startHeight}% · Right {area.endWidth}% · Bottom {area.endHeight}%
-        </span>
-      </div>
-    </div>,
-    document.body
-  );
-}
-
 /** Edits a page: what it shows and how — every change is saved immediately and automatically. */
 export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig; isNew?: boolean; onClose: () => void }) {
   const { state, updateSettings, toast } = useApp();
@@ -519,14 +257,10 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
   const [dropped, setDropped] = useState<{ topic: string[]; creator: string[] }>({ topic: [], creator: [] });
   const [tab, setTab] = useState<'appearance' | 'content' | 'display'>('appearance');
   const [busy, setBusy] = useState(false);
-  // The safe viewing area opens in its own full-screen editor; while it is open the
-  // Display-tab modal is unmounted (PageEditor itself stays mounted).
-  const [safeEditor, setSafeEditor] = useState(false);
   const [suggested, setSuggested] = useState<{ topics: { id: string; name: string }[]; creators: { id: string; name: string }[] }>({ topics: [], creators: [] });
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
-  const previousSafe = useRef<SafeViewArea | null>(null);
   const dirty = useRef(false);
   const created = useRef(false);
   const timer = useRef<number | undefined>(undefined);
@@ -707,6 +441,7 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
       if (routeKeyOf(`${location.pathname}${location.search}${location.hash}`) === routeKeyOf(pagePath(page.id))) navigate('/');
     })();
   };
+  const reservedPage = page.id === SUBSCRIPTIONS_PAGE_ID;
   const layout = draft.layout;
   const usesColumns = layout === 'grid' || layout === 'masonry';
   const plays = layout === 'shorts' || layout === 'stream';
@@ -714,37 +449,6 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
     layout === 'stream' &&
     draft.filters.formats.length > 0 &&
     draft.filters.formats.every((format) => format === 'image' || format === 'image-list');
-  const safeNoun = layout === 'shorts' ? 'the shorts' : pictures ? 'the pictures' : 'the content';
-  const safe = safeViewOf(draft.options);
-  const setSafeArea = (area: SafeViewArea) => {
-    const next = clampSafeView(area);
-    setOptions({
-      safeStartWidth: next.startWidth,
-      safeEndWidth: next.endWidth,
-      safeStartHeight: next.startHeight,
-      safeEndHeight: next.endHeight,
-    });
-  };
-  // The full-screen editor starts at the whole screen; Cancel puts the values saved
-  // before it opened back.
-  const openSafeEditor = () => {
-    previousSafe.current = safe;
-    setTab('display');
-    setSafeArea(FULL_SAFE_VIEW);
-    setSafeEditor(true);
-  };
-  const doneSafeEditor = () => {
-    previousSafe.current = null;
-    setTab('display');
-    setSafeEditor(false);
-  };
-  const cancelSafeEditor = () => {
-    setSafeArea(previousSafe.current ?? FULL_SAFE_VIEW);
-    previousSafe.current = null;
-    setTab('display');
-    setSafeEditor(false);
-  };
-  const resetSafeEditor = () => setSafeArea(FULL_SAFE_VIEW);
   const formatLevel: SuggestLevel = draft.filters.formatLevel ?? 'only';
   const topicLevel: SuggestLevel = draft.filters.topicLevel ?? (draft.filters.onlyTopics ? 'only' : 'strongly');
   const creatorLevel: SuggestLevel = draft.filters.creatorLevel ?? (draft.filters.onlyCreators ? 'only' : 'ignore');
@@ -766,19 +470,6 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
     else setFilters({ platforms: [...new Set([...keep(f.platforms), id])], blockedPlatforms: keep(f.blockedPlatforms) });
   };
 
-  if (safeEditor) {
-    return (
-      <SafeViewOverlay
-        area={safe}
-        noun={safeNoun}
-        onChange={setSafeArea}
-        onDone={doneSafeEditor}
-        onCancel={cancelSafeEditor}
-        onReset={resetSafeEditor}
-      />
-    );
-  }
-
   return (
     <Modal title={isNew ? 'New page' : `Customize “${page.title}”`} onClose={onClose} wide>
       <div className="tabs" style={{ marginBottom: 14 }}>
@@ -799,10 +490,12 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
               Title
               <input type="text" value={draft.title} maxLength={40} onChange={(e) => set({ title: e.target.value })} />
             </label>
-            <div className="field switch-row">
-              <span>Show in left panel</span>
-              <Switch checked={draft.sidebar} onChange={(sidebar) => set({ sidebar })} />
-            </div>
+            {!reservedPage && (
+              <div className="field switch-row">
+                <span>Show in left panel</span>
+                <Switch checked={draft.sidebar} onChange={(sidebar) => set({ sidebar })} />
+              </div>
+            )}
             <div className="field">
               <span>Icon</span>
               <div className="icon-grid">
@@ -839,13 +532,14 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
             <div className="form-grid">
               <label className="field">
                 Content
-                <select value={draft.source} onChange={(e) => set({ source: e.target.value as PageSource })}>
+                <select value={draft.source} disabled={reservedPage} onChange={(e) => set({ source: e.target.value as PageSource })}>
                   {Object.entries(SOURCE_LABELS).map(([id, label]) => (
                     <option key={id} value={id}>
                       {label}
                     </option>
                   ))}
                 </select>
+                {reservedPage && <span className="hint">The Subscriptions page always shows your subscriptions feed; its source is fixed.</span>}
               </label>
               {draft.source === 'search' && (
                 <>
@@ -1082,30 +776,13 @@ export function PageEditor({ page, isNew = false, onClose }: { page: PageConfig;
           </div>
         </section>
       )}
-      {tab === 'display' && plays && (
-        <section className="editor-section safe-view-section">
-          <h3>Safe viewing area</h3>
-          <p className="hint">
-            Keep {safeNoun} inside a box on the screen; everything outside it stays clear. The full-screen editor starts at
-            the whole screen — move its edges, then press Done to keep them.
-          </p>
-          <div className="row">
-            <button type="button" onClick={openSafeEditor}>
-              <Maximize2 size={16} /> Set safe viewing area
-            </button>
-            <span className="hint">
-              Now: left {safe.startWidth}% · top {safe.startHeight}% · right {safe.endWidth}% · bottom {safe.endHeight}%
-            </span>
-          </div>
-        </section>
-      )}
       <div className="row" style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
         {page.preset && (
           <button className="small" onClick={handleReset}>
             <RotateCcw size={14} /> Reset all settings to preset
           </button>
         )}
-        {!isNew && !page.preset && (
+        {!isNew && !page.preset && !reservedPage && (
           <button className="small danger" onClick={remove}>
             <Trash2 size={14} /> Delete page
           </button>

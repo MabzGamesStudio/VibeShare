@@ -2,7 +2,8 @@ import { ChevronDown, ChevronUp, Info, MessageCircle, Pause, ThumbsDown, ThumbsU
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { DEFAULT_SHORT_BUTTONS, SHORT_BUTTON_LABELS, type FeedItem, type PageConfig, type ShortButton } from '../../../../src/shared/clientapi';
-import { safeViewOf } from '../../../../src/shared/clientdefaults';
+import { safeScreenSpaceToSafeViewArea } from '../../safeScreenSpace';
+import { useSafeScreenSpace } from '../../useSafeScreenSpace';
 import { api, errorMessage } from '../../api';
 import { markPreviewed, useTrackingPreviews } from '../../bloom';
 import { useApp } from '../../state';
@@ -172,7 +173,7 @@ export function ShortsLayout({ paged, page, ipfsGateway, empty, fullscreen = fal
   const container = useRef<HTMLDivElement | null>(null);
   const [height, setHeight] = useState<number | undefined>();
   const [active, setActive] = useState(0);
-  const safe = safeViewOf(page.options);
+  const safe = safeScreenSpaceToSafeViewArea(useSafeScreenSpace());
   // Shorts always start with their sound on; the speaker button mutes them again.
   const [muted, setMuted] = useState(false);
   const [paused, setPaused] = useState(false);

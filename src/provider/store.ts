@@ -59,6 +59,11 @@ export interface ContentRecord {
    * was recorded and has not been rewritten yet.
    */
   compression?: CompressionMode;
+  /**
+   * True after `releaseContentBytes` freed local copies and dropped this content's
+   * object claims; a later successful file commit re-acquires them. Internal bookkeeping.
+   */
+  refsReleased?: boolean;
 }
 
 interface IndexData {
@@ -411,13 +416,37 @@ export class ContentStore {
   async addContent(manifest: Manifest, uploader: string, review?: ContentRecord['review']): Promise<ContentRecord> {
     const cid = contentIdOf(manifest);
     const existing = this.index.data.contents[cid];
-    if (existing) return existing;
+    if (existing) {
+      // A content whose local bytes were released can be re-committed (for example after
+      // its VVSH objects are uploaded again). Re-acquire its claims once the files are back.
+      if (existing.refsReleased) {
+        const objects = await this.contentObjects(manifest);
+        let restored = false;
+        for (const id of objects.hashes) {
+          const chunk = this.index.data.chunks[id];
+          if (!chunk || Object.keys(chunk.locations).length === 0) continue;
+          chunk.refs++;
+          if (existing.review === 'pending') chunk.pendingRefs = (chunk.pendingRefs ?? 0) + 1;
+          restored = true;
+        }
+        if (restored) {
+          existing.refsReleased = false;
+          this.index.changed();
+        }
+      }
+      return existing;
+    }
     for (const chunk of manifest.chunks) {
       if (!this.hasChunk(chunk.id)) throw new Error(`Chunk ${chunk.id} is missing`);
     }
-    const unique = new Set(manifest.chunks.map((chunk) => chunk.id));
-    for (const id of unique) {
+    // Ordinary chunks plus every object reachable from a VVSH tree. VVSH manifests carry
+    // `chunks: []`, so the tree walk is what gives those objects their reference counts.
+    const objects = await this.contentObjects(manifest);
+    for (const id of objects.hashes) {
       const chunk = this.index.data.chunks[id];
+      // A deliberately incomplete legacy VVSH tree is still allowed in (the manifest
+      // route rejects missing objects before this point); only existing records get claims.
+      if (!chunk) continue;
       chunk.refs++;
       // Pending content's own chunks stay hidden until acceptance; the counter keeps a
       // chunk shared with accepted content servable (refs covers every claim).
@@ -519,14 +548,22 @@ export class ContentStore {
   }
 
   /** Publishes content that was waiting for review: visible, servable and job-able. */
-  acceptContent(cid: string): ContentRecord | undefined {
+  async acceptContent(cid: string): Promise<ContentRecord | undefined> {
     const record = this.index.data.contents[cid];
     if (!record) return undefined;
     if (record.review === 'pending') {
       record.review = 'accepted';
-      for (const chunk of this.getManifest(cid)?.chunks ?? []) {
-        const entry = this.index.data.chunks[chunk.id];
-        if (entry) entry.pendingRefs = Math.max(0, (entry.pendingRefs ?? 0) - 1);
+      // Pending claims cover the whole manifest, including VVSH tree/payload objects.
+      // If the content was released while pending, release already dropped those claims.
+      if (!record.refsReleased) {
+        const manifest = this.getManifest(cid);
+        if (manifest) {
+          const objects = await this.contentObjects(manifest);
+          for (const id of objects.hashes) {
+            const entry = this.index.data.chunks[id];
+            if (entry) entry.pendingRefs = Math.max(0, (entry.pendingRefs ?? 0) - 1);
+          }
+        }
       }
       this.index.changed();
       this.options.traces?.trace('basic', 'provider.store', 'content accepted', {
@@ -756,19 +793,29 @@ export class ContentStore {
   async deleteContent(cid: string): Promise<boolean> {
     const manifest = this.getManifest(cid);
     if (!manifest) return false;
-    const pending = this.index.data.contents[cid]?.review === 'pending';
+    // Reconcile legacy VVSH reference counts first: without it, deleting one content
+    // could drop a shared object that an older VVSH manifest still references.
+    await this.reconcileVvshReferences();
+    const record = this.index.data.contents[cid];
+    const pending = record?.review === 'pending';
+    const released = record?.refsReleased === true;
+    const objects = await this.contentObjects(manifest);
     delete this.index.data.contents[cid];
     delete this.index.data.manifests[cid];
     this.index.data.order = this.index.data.order.filter((id) => id !== cid);
     const backends = this.options.backends();
-    const ids = new Set(manifest.chunks.map((chunk) => chunk.id));
-    for (const id of ids) {
-      const record = this.index.data.chunks[id];
-      if (!record) continue;
-      record.refs--;
-      if (pending) record.pendingRefs = Math.max(0, (record.pendingRefs ?? 0) - 1);
-      if (record.refs > 0) continue;
-      for (const [backendId, locator] of Object.entries(record.locations)) {
+    for (const id of objects.hashes) {
+      const chunk = this.index.data.chunks[id];
+      if (!chunk) continue;
+      if (!released) {
+        chunk.refs = Math.max(0, chunk.refs - 1);
+        if (pending) chunk.pendingRefs = Math.max(0, (chunk.pendingRefs ?? 0) - 1);
+      }
+      if (chunk.refs > 0 || (chunk.pendingRefs ?? 0) > 0) continue;
+      // A released content already deleted its local copies; only prune its now-empty
+      // records. Never delete bytes another (non-released) claim still keeps.
+      if (released && Object.keys(chunk.locations).length > 0) continue;
+      for (const [backendId, locator] of Object.entries(chunk.locations)) {
         const backend = backends.find((b) => b.id === backendId);
         await backend?.delete(id, locator || undefined).catch(() => undefined);
       }
@@ -777,32 +824,114 @@ export class ContentStore {
     }
     for (const backend of backends.filter((b) => b.writable)) await backend.delete(`m-${cid}`).catch(() => undefined);
     this.index.changed();
-    this.options.traces?.trace('basic', 'provider.store', 'content deleted', { data: { cid: cid.slice(0, 16), chunks: ids.size } });
+    this.options.traces?.trace('basic', 'provider.store', 'content deleted', { data: { cid: cid.slice(0, 16), chunks: objects.hashes.size } });
     return true;
   }
 
   /**
    * Frees the local bytes of one content while keeping its manifest and index — the
    * storage tiers call this when backups elsewhere hold the data. Downloads then come
-   * from external URL backups, client holders or peers.
+   * from external URL backups, client holders or peers. Its object claims are dropped
+   * once (including the whole VVSH tree), so GC can later prune empty records; a later
+   * re-commit re-acquires them.
    */
   async releaseContentBytes(cid: string): Promise<boolean> {
     const manifest = this.getManifest(cid);
     if (!manifest) return false;
+    const record = this.index.data.contents[cid];
+    const alreadyReleased = record?.refsReleased === true;
+    if (!alreadyReleased) await this.reconcileVvshReferences();
+    const pending = record?.review === 'pending';
+    const objects = await this.contentObjects(manifest);
     const backends = this.options.backends();
-    const ids = new Set(manifest.chunks.map((chunk) => chunk.id));
-    for (const id of ids) {
-      const record = this.index.data.chunks[id];
-      if (!record) continue;
-      for (const [backendId, locator] of Object.entries(record.locations)) {
+    for (const id of objects.hashes) {
+      const chunk = this.index.data.chunks[id];
+      if (!chunk) continue;
+      for (const [backendId, locator] of Object.entries(chunk.locations)) {
         await backends.find((b) => b.id === backendId)?.delete(id, locator || undefined).catch(() => undefined);
       }
-      record.locations = {};
+      chunk.locations = {};
       this.cache.delete(id);
+      if (!alreadyReleased) {
+        chunk.refs = Math.max(0, chunk.refs - 1);
+        if (pending) chunk.pendingRefs = Math.max(0, (chunk.pendingRefs ?? 0) - 1);
+      }
     }
+    if (record) record.refsReleased = true;
     this.index.changed();
-    this.options.traces?.trace('basic', 'provider.store', 'content bytes released', { data: { cid: cid.slice(0, 16), chunks: ids.size } });
+    this.options.traces?.trace('basic', 'provider.store', 'content bytes released', { data: { cid: cid.slice(0, 16), chunks: objects.hashes.size } });
     return true;
+  }
+
+  /**
+   * Recomputes VVSH object reference counts from the manifests that actually claim
+   * them. Older indexes stored VVSH objects with refs 0 (because VVSH manifests list no
+   * `chunks`), so GC would have deleted valid stream objects after the grace period.
+   * Runs lazily before GC/delete/release; only VVSH object records are adjusted, and
+   * their counts include claims from ordinary chunks sharing the same hash.
+   */
+  private async reconcileVvshReferences(): Promise<boolean> {
+    const perContent = new Map<string, Set<string>>();
+    const vvshHashes = new Set<string>();
+    for (const record of Object.values(this.index.data.contents)) {
+      const manifest = this.getManifest(record.cid);
+      if (!manifest) continue;
+      const objects = await this.contentObjects(manifest);
+      perContent.set(record.cid, objects.hashes);
+      if (manifest.vvsh) for (const hash of objects.hashes) vvshHashes.add(hash);
+    }
+    if (!vvshHashes.size) return false;
+    const claims = new Map<string, { refs: number; pending: number }>();
+    for (const record of Object.values(this.index.data.contents)) {
+      if (record.refsReleased) continue;
+      const hashes = perContent.get(record.cid);
+      if (!hashes) continue;
+      for (const hash of hashes) {
+        if (!vvshHashes.has(hash)) continue;
+        const claim = claims.get(hash) ?? { refs: 0, pending: 0 };
+        claim.refs++;
+        if (record.review === 'pending') claim.pending++;
+        claims.set(hash, claim);
+      }
+    }
+    let changed = false;
+    for (const hash of vvshHashes) {
+      const chunk = this.index.data.chunks[hash];
+      if (!chunk) continue;
+      const target = claims.get(hash) ?? { refs: 0, pending: 0 };
+      if (chunk.refs !== target.refs) {
+        chunk.refs = target.refs;
+        changed = true;
+      }
+      if ((chunk.pendingRefs ?? 0) !== target.pending) {
+        chunk.pendingRefs = target.pending;
+        changed = true;
+      }
+    }
+    if (changed) this.index.changed();
+    return changed;
+  }
+
+  /**
+   * Drops newly promoted objects after a failed manifest commit. Only objects that no
+   * content claim survived for (refs 0) are removed; a shared/pre-existing object is
+   * always left alone.
+   */
+  async discardUnreferencedChunks(ids: Iterable<string>): Promise<number> {
+    const backends = this.options.backends();
+    let removed = 0;
+    for (const id of new Set(ids)) {
+      const chunk = this.index.data.chunks[id];
+      if (!chunk || chunk.refs > 0 || (chunk.pendingRefs ?? 0) > 0) continue;
+      for (const [backendId, locator] of Object.entries(chunk.locations)) {
+        await backends.find((b) => b.id === backendId)?.delete(id, locator || undefined).catch(() => undefined);
+      }
+      delete this.index.data.chunks[id];
+      this.cache.delete(id);
+      removed++;
+    }
+    if (removed) this.index.changed();
+    return removed;
   }
 
   /** Every record including pending-review ones, for internal dedupe/linkage scans. */
@@ -826,10 +955,13 @@ export class ContentStore {
 
   /** Deletes chunks no content uses (abandoned uploads) that are older than `minAgeMs`, except `keep`. */
   async collectGarbage(keep: Set<string>, minAgeMs: number): Promise<number> {
+    // Migrate legacy VVSH objects (refs 0) before deciding what is unused, and protect
+    // pending-review claims even if an index predates the refs accounting.
+    await this.reconcileVvshReferences();
     const backends = this.options.backends();
     let removed = 0;
     for (const [id, record] of Object.entries(this.index.data.chunks)) {
-      if (record.refs > 0 || keep.has(id) || Date.now() - (record.addedAt ?? 0) < minAgeMs) continue;
+      if (record.refs > 0 || (record.pendingRefs ?? 0) > 0 || keep.has(id) || Date.now() - (record.addedAt ?? 0) < minAgeMs) continue;
       for (const [backendId, locator] of Object.entries(record.locations)) {
         await backends.find((b) => b.id === backendId)?.delete(id, locator || undefined).catch(() => undefined);
       }

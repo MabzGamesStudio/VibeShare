@@ -1,8 +1,8 @@
-import { ArrowDown, ArrowUp, Copy, Eye, KeyRound, Lock, Pencil, Plus, RotateCcw, Share2, Shield, ShieldAlert, Trash2, UserRound } from 'lucide-react';
+import { ArrowDown, ArrowUp, Copy, Eye, KeyRound, Lock, Maximize2, Pencil, Plus, RotateCcw, Share2, Shield, ShieldAlert, Trash2, UserRound } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { PAGE_LAYOUT_LABELS, type AuthMode, type PageConfig, type ProfileSummary, type Settings, type ToastMessage, type TorSettings } from '../../../src/shared/clientapi';
-import { DEFAULT_SHARE_BASE_URL, newPageId, presetPage, shareLink, VIDEO_POSITION_DEFAULT_LIFETIME_HOURS, VIDEO_POSITION_MAX_LIFETIME_HOURS, VIDEO_POSITION_MIN_LIFETIME_HOURS } from '../../../src/shared/clientdefaults';
+import { DEFAULT_SHARE_BASE_URL, SUBSCRIPTIONS_PAGE_ID, newPageId, presetPage, shareLink, VIDEO_POSITION_DEFAULT_LIFETIME_HOURS, VIDEO_POSITION_MAX_LIFETIME_HOURS, VIDEO_POSITION_MIN_LIFETIME_HOURS } from '../../../src/shared/clientdefaults';
 import { LANGUAGES } from '../../../src/shared/language';
 import { AGE_RATING_SYSTEMS, ageRatingSystem } from '../../../src/shared/age-rating';
 import {
@@ -14,6 +14,7 @@ import {
 } from '../../../src/shared/taxonomy';
 import { api, errorMessage, IS_STATIC } from '../api';
 import { PageIconView } from '../components/feed/icons';
+import { SafeScreenSpaceEditor } from '../components/SafeScreenSpaceEditor';
 import { ProfileTransferCard } from '../components/ProfileTransferCard';
 import { AddPickRow, LevelSlider, PageEditor, PickButtons, type PickEntry } from '../components/feed/PageEditor';
 import { SeenFiltersSection } from '../components/SeenFilters';
@@ -29,6 +30,8 @@ import { isMobileViewport } from '../mobileViewport';
 import { chooseConsent, choosePlatform, loadConsent, platformChoices } from '../consent';
 import { clearLogs, logLines, setDebugLogs, subscribeLogs } from '../log';
 import { clearWatchPositions } from '../watchPosition';
+import { DEFAULT_SAFE_SCREEN_SPACE, writeSafeScreenSpace } from '../safeScreenSpace';
+import { useSafeScreenSpace } from '../useSafeScreenSpace';
 import { HistorySection } from './History';
 import { TracingSection } from './Tracing';
 import { AUTH_LABELS } from './Nodes';
@@ -75,24 +78,30 @@ function PagesCard() {
   const { state, updateSettings } = useApp();
   const [editing, setEditing] = useState<{ page: PageConfig; isNew: boolean } | null>(null);
   if (!state) return null;
-  const pages = state.settings.pages;
+  // The fixed Subscriptions tab has a hidden saved page (edited from its own Customize
+  // button); keep it out of this list, but preserve its configuration when the visible
+  // pages are reordered/duplicated/deleted.
+  const allPages = state.settings.pages;
+  const pages = allPages.filter((page) => page.id !== SUBSCRIPTIONS_PAGE_ID);
+  const hiddenPages = allPages.filter((page) => page.id === SUBSCRIPTIONS_PAGE_ID);
   const save = (next: PageConfig[]) => void updateSettings({ pages: next });
+  const saveVisible = (next: PageConfig[]) => save([...next, ...hiddenPages]);
   const move = (index: number, delta: number) => {
     const next = [...pages];
     const [page] = next.splice(index, 1);
     next.splice(index + delta, 0, page);
-    save(next);
+    saveVisible(next);
   };
-  const update = (id: string, patch: Partial<PageConfig>) => save(pages.map((page) => (page.id === id ? { ...page, ...patch } : page)));
+  const update = (id: string, patch: Partial<PageConfig>) => save(allPages.map((page) => (page.id === id ? { ...page, ...patch } : page)));
   const duplicate = (index: number) => {
     const copy: PageConfig = { ...structuredClone(pages[index]), id: newPageId(), preset: undefined, title: `${pages[index].title} (copy)`.slice(0, 40) };
-    save([...pages.slice(0, index + 1), copy, ...pages.slice(index + 1)]);
+    saveVisible([...pages.slice(0, index + 1), copy, ...pages.slice(index + 1)]);
   };
   const reset = (page: PageConfig) => {
     if (page.preset && confirm(`Reset “${page.title}” to how it came?`)) update(page.id, { ...presetPage(page.preset), sidebar: page.sidebar });
   };
   const remove = (page: PageConfig) => {
-    if (confirm(`Delete the page “${page.title}”?`)) save(pages.filter((p) => p.id !== page.id));
+    if (confirm(`Delete the page “${page.title}”?`)) saveVisible(pages.filter((p) => p.id !== page.id));
   };
 
   return (
@@ -110,6 +119,10 @@ function PagesCard() {
         The pages of the left panel, in order. Each shows content from your algorithm nodes its own way: choose the formats, the layout
         and what is shown with each item. Home is the page the client opens with.
       </p>
+      <span className="hint">
+        The fixed Subscriptions tab has its own saved layout and filters, edited from its <strong>Customize</strong> button; it is not listed
+        here.
+      </span>
       <div className="page-list">
         {pages.map((page, index) => (
           <div key={page.id} className="page-row">
@@ -161,6 +174,54 @@ function PagesCard() {
         ))}
       </div>
       {editing && <PageEditor page={editing.page} isNew={editing.isNew} onClose={() => setEditing(null)} />}
+    </div>
+  );
+}
+
+function SafeScreenSpaceCard() {
+  const space = useSafeScreenSpace();
+  const [editing, setEditing] = useState(false);
+  const active = space.top !== 0 || space.right !== 0 || space.bottom !== 0 || space.left !== 0;
+  return (
+    <div className="card form-stack safe-screen-space-card" id="safe-screen-space">
+      <div className="row between">
+        <div className="row">
+          <Maximize2 size={20} />
+          <h2>Safe screen space</h2>
+        </div>
+        <span className={`badge ${active ? 'accent' : ''}`}>{active ? 'Custom' : 'Whole screen'}</span>
+      </div>
+      <p className="small muted">
+        Keep Shorts and image streams clear of phone and browser bars. These paddings apply to every page on this site, are saved in this
+        browser only and are not sent to nodes.
+      </p>
+      <div className="safe-screen-space-values" aria-label="Current safe screen space padding">
+        <span className="safe-screen-space-edge">
+          <span className="hint">Top</span> <strong>{space.top}%</strong>
+        </span>
+        <span className="safe-screen-space-edge">
+          <span className="hint">Right</span> <strong>{space.right}%</strong>
+        </span>
+        <span className="safe-screen-space-edge">
+          <span className="hint">Bottom</span> <strong>{space.bottom}%</strong>
+        </span>
+        <span className="safe-screen-space-edge">
+          <span className="hint">Left</span> <strong>{space.left}%</strong>
+        </span>
+      </div>
+      <div className="row">
+        <button type="button" className="primary" onClick={() => setEditing(true)}>
+          <Maximize2 size={16} /> Adjust safe screen space
+        </button>
+        <button type="button" onClick={() => writeSafeScreenSpace(DEFAULT_SAFE_SCREEN_SPACE)} disabled={!active}>
+          <RotateCcw size={14} /> Reset
+        </button>
+      </div>
+      <span className="hint">
+        The adjuster opens full screen: drag an edge, scroll over it, or use the arrow keys. The shaded area is the padding; Done keeps
+        it, Cancel restores the padding from when you opened it.
+      </span>
+      {editing && <SafeScreenSpaceEditor onClose={() => setEditing(false)} />}
     </div>
   );
 }
@@ -231,7 +292,7 @@ function TorCard() {
         </div>
         <p className="small muted">
           To use VibeShare over Tor in a browser, open this page in Tor Browser: everything, including nodes at .onion addresses, then goes
-          through Tor. In the iPhone and iPad app, Orbot (in its VPN mode) sends the app's traffic through Tor. The desktop app and{' '}
+          through Tor. On iPhone and iPad, Orbot's VPN mode sends the browser's traffic through Tor. The desktop app and{' '}
           <code>vibeshare client</code> can use Tor themselves.
         </p>
       </div>
@@ -1014,6 +1075,8 @@ function tabForTarget(target: string): string {
   const groups: Record<string, string> = {
     pages: 'feed',
     feed: 'feed',
+    'safe-screen-space': 'feed',
+    'safe-screen': 'feed',
     storage: 'media',
     media: 'media',
     playback: 'media',
@@ -1278,6 +1341,7 @@ export function SettingsPage() {
       {tab === 'feed' && (
         <>
           <PagesCard />
+          <SafeScreenSpaceCard />
 
       <div className="card form-stack">
         <h2>Content preferences</h2>

@@ -2,7 +2,7 @@ import { BookMarked, ChevronLeft, ChevronRight, Coins, Compass, History, Lock, M
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import type { NodeEntry, SearchHistoryItem } from '../../src/shared/clientapi';
-import { newPageId, presetPage } from '../../src/shared/clientdefaults';
+import { SUBSCRIPTIONS_PAGE_ID, newPageId, presetPage } from '../../src/shared/clientdefaults';
 import { api, traceAction, traceChange, userActionsTraced } from './api';
 import { PageIconView } from './components/feed/icons';
 import { PageEditor } from './components/feed/PageEditor';
@@ -375,7 +375,8 @@ export function App() {
     };
   }, []);
 
-  const pages = state?.settings.pages.filter((page) => page.sidebar) ?? [];
+  // The fixed Subscriptions tab owns a hidden page config; it never adds a second nav item.
+  const pages = state?.settings.pages.filter((page) => page.sidebar && page.id !== SUBSCRIPTIONS_PAGE_ID) ?? [];
 
   return (
     <ShareProvider>

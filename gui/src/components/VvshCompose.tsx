@@ -32,7 +32,22 @@ import {
   WIDTH_TO_HEIGHT,
   type EncodeRow,
 } from '../media/transcode';
-import { clearJob, getBlob, getStoredFile, loadJob, newJobId, putBlob, restoreJobRows, saveJob, type VvshJob } from '../media/vvshjobs';
+import {
+  clampVvshRetries,
+  clearJob,
+  DEFAULT_VVSH_RETRIES,
+  getBlob,
+  getStoredFile,
+  isVvshJobActive,
+  loadJob,
+  loadVvshJob,
+  markVvshJobActive,
+  newJobId,
+  putBlob,
+  restoreJobRows,
+  saveJob,
+  type VvshJob,
+} from '../media/vvshjobs';
 import { vvshProgressView } from './vvshProgress';
 import { Switch } from './ui';
 import { VideoFramePicker } from './VideoFramePicker';
@@ -156,6 +171,14 @@ export function VvshCompose() {
   const [previews, setPreviews] = useState('100');
   const [job, setJob] = useState<VvshJob | null>(null);
   const jobRef = useRef<VvshJob | null>(null);
+  /** A failed attempt waiting to retry automatically in this mounted workspace. */
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** True once this workspace starts (or auto-resumes) its current job, so form changes
+   *  during an automatic-retry wait cannot trigger a second, duplicate start. */
+  const autoStarted = useRef(false);
+  /** False after this workspace unmounts; an in-flight run still saves its progress, but
+   *  must not schedule a new automatic attempt into a dead component. */
+  const alive = useRef(true);
   /** Synchronous single-flight guard: React's working-state effect runs after this is set. */
   const running = useRef(false);
   const [passPct, setPassPct] = useState<number | null>(null);
@@ -192,9 +215,21 @@ export function VvshCompose() {
     return chosen;
   };
 
+  // Stop a pending automatic retry when this tab unmounts. The job itself stays saved as
+  // "working" in IndexedDB, so coming back to Video stream resumes it from where it was.
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (retryTimer.current !== null) clearTimeout(retryTimer.current);
+      retryTimer.current = null;
+    };
+  }, []);
+
   // A job left over from an earlier visit (the page closed mid-publish) is picked up here.
-  // The whole configuration comes back with it — the chunk length included — so a resumed
-  // job keeps encoding into the same timeline its finished chunks were cut for.
+  // The whole configuration comes back with it — chunk length, providers, metadata and
+  // thumbnail included — so a resumed or retried job keeps its timeline and targets and
+  // needs neither the video file nor any form fields picked again.
   useEffect(() => {
     let active = true;
     void (async () => {
@@ -208,6 +243,15 @@ export function VvshCompose() {
         if (saved.chunkSeconds > 0) setChunkSeconds(String(saved.chunkSeconds));
         if (saved.previewSplits > 0) setPreviews(String(saved.previewSplits));
         if (saved.totalSeconds > 0) setSeconds(saved.totalSeconds);
+        if (saved.providerIds !== undefined) setChosenProviders(saved.providerIds);
+        if (saved.algorithmIds !== undefined) setChosenAlgorithms(saved.algorithmIds);
+        if (saved.meta) setMeta({ ...emptyMeta(), ...saved.meta });
+        if (saved.links !== undefined) setLinks(saved.links);
+        if (saved.pairs) setPairs(saved.pairs);
+        if (typeof saved.sign === 'boolean') setSign(saved.sign);
+        if (saved.thumbnail) changeThumbnail(saved.thumbnail, true);
+        if (typeof saved.previewWidth === 'number') setPreviewWidth(String(saved.previewWidth));
+        if (typeof saved.previewQuality === 'number') setPreviewQuality(String(saved.previewQuality));
         // The picker is empty after a refresh, so bring the stored source back for
         // the frame picker too. Publishing still reads it itself if this has not
         // finished yet; this copy only drives the thumbnail UI.
@@ -488,16 +532,26 @@ export function VvshCompose() {
   /** Publishes in stages — encode each quality, upload object by object, commit — and
    *  every finished step is recorded, so it can be picked back up after any interruption. */
   const run = async (existing?: VvshJob | null) => {
-    const targets = providers.filter((n) => chosenProviders.includes(n.id));
+    // Only upload to nodes that are still enabled and accepting uploads; a saved history
+    // job may name a node that was disabled or removed since it started.
+    const targets = enabledProviders.filter((n) => chosenProviders.includes(n.id));
+    // Drop node ids that are no longer available (a saved history job can outlive a node).
+    const submitAlgorithms = chosenAlgorithms.filter((id) => enabledAlgorithms.some((node) => node.id === id));
+    const resuming = existing && existing.status !== 'done' ? existing : null;
     // Starting a run sets job.status to "working", which is also the auto-resume
     // effect's trigger. Claim the run synchronously so that effect (or a quick second
     // click) cannot encode and commit a second manifest with a different createdAt/CID.
     if (!targets.length || running.current) return;
+    // If another mounted VvshCompose is already running this exact job (for example after
+    // navigating away and back), let it finish instead of starting a duplicate upload.
+    if (resuming && isVvshJobActive(resuming.id)) return;
     running.current = true;
+    autoStarted.current = true;
+    let ownedActiveId: string | null = null;
+    let createdId: string | null = null;
     try {
       setResult(null);
       if (configProblem) throw new Error(configProblem);
-      const resuming = existing && existing.status !== 'done' ? existing : null;
       // After a reload the picker is empty — the video itself is kept in IndexedDB for
       // exactly this, so a resumed job does not need the file to be chosen again.
       const source: Blob | null = file ?? (resuming ? await getStoredFile(`${resuming.id}:source`) : null);
@@ -519,7 +573,10 @@ export function VvshCompose() {
         toast('The video opened, but its midpoint frame could not be captured. It will be published without a thumbnail unless you pick one.', 'info');
       }
       const id = resuming?.id ?? newJobId();
+      const attempt = (resuming?.attempts ?? 0) + 1;
+      const retryBudget = clampVvshRetries(resuming?.retries ?? DEFAULT_VVSH_RETRIES);
       const fresh: VvshJob = {
+        ...resuming,
         id,
         name: (meta.title.trim() || (file?.name ?? resuming?.name ?? 'video').replace(/\.vvsh$/i, '').replace(/\.[^.]+$/, '') || 'video') + '.vvsh',
         totalSeconds,
@@ -533,7 +590,26 @@ export function VvshCompose() {
         encoded: resuming?.encoded ?? [],
         uploaded: resuming?.uploaded ?? [],
         updatedAt: Date.now(),
+        // A history retry starts without the video picker; these are the choices that let
+        // the run target the same providers/listing nodes and publish the same metadata.
+        providerIds: [...chosenProviders],
+        algorithmIds: [...chosenAlgorithms],
+        meta: { ...meta },
+        sign,
+        thumbnail: publishThumbnail,
+        links,
+        pairs: { ...pairs },
+        previewWidth: previewWidthValue,
+        previewQuality: previewQualityValue,
+        retries: retryBudget,
+        attempts: attempt,
+        startedAt: resuming?.startedAt ?? Date.now(),
+        finishedAt: undefined,
+        error: undefined,
       };
+      ownedActiveId = id;
+      markVvshJobActive(id, true);
+      createdId = id;
       jobRef.current = fresh;
       setJob(fresh);
       await saveJob(fresh);
@@ -545,7 +621,7 @@ export function VvshCompose() {
         let cid = '';
         // The finished content id goes to the selected algorithm nodes — once, from the
         // first provider that takes it.
-        let submitTo = chosenAlgorithms;
+        let submitTo = submitAlgorithms;
         for (const node of targets) {
           const published = await uploadVideo('publish', node, source, fresh.name, totalSeconds, probed.previews, publishThumbnail, (pct) => void persist({ pct }), undefined, submitTo, stamp);
           submitTo = [];
@@ -623,7 +699,7 @@ export function VvshCompose() {
       let cid = '';
       // The finished content id goes to the selected algorithm nodes — once, from the
       // first provider that commits the stream.
-      let submitTo = chosenAlgorithms;
+      let submitTo = submitAlgorithms;
       for (const node of targets) {
         const committed = await api<{ cid: string; listed: number }>('/api/vvsh/manifest', {
           body: { nodeId: node.id, manifest, algorithms: submitTo, sign, thumbnail: publishThumbnail },
@@ -635,16 +711,39 @@ export function VvshCompose() {
       setResult(cid);
       toast('Published', 'success');
     } catch (e) {
-      await persist({ status: 'error', stage: 'Stopped', error: errorMessage(e) });
-      toast(errorMessage(e), 'error');
+      const message = errorMessage(e);
+      const current = jobRef.current;
+      const maxRetries = clampVvshRetries(current?.retries ?? DEFAULT_VVSH_RETRIES);
+      const attempts = current?.attempts ?? 0;
+      // Only retry a run that actually created its saved job: a configuration or source
+      // validation failure before that point cannot be fixed by trying again.
+      if (alive.current && createdId && current?.id === createdId && current.status === 'working' && attempts <= maxRetries) {
+        const nextAttempt = attempts + 1;
+        await persist({
+          status: 'working',
+          stage: `Retrying after failure (attempt ${nextAttempt} of ${maxRetries + 1})`,
+          pct: 0,
+          error: undefined,
+        });
+        toast(`Publishing failed: ${message}. Retrying automatically (attempt ${nextAttempt} of ${maxRetries + 1})…`, 'info');
+        if (retryTimer.current !== null) clearTimeout(retryTimer.current);
+        retryTimer.current = setTimeout(() => {
+          retryTimer.current = null;
+          void run(jobRef.current);
+        }, 1500);
+      } else {
+        await persist({ status: 'error', stage: 'Stopped', error: message });
+        toast(message, 'error');
+      }
     } finally {
+      if (ownedActiveId) markVvshJobActive(ownedActiveId, false);
       running.current = false;
     }
   };
 
   /** Upload the source for provider-side conversion and polled completion. */
   const runPassthrough = async () => {
-    const targets = providers.filter((n) => chosenProviders.includes(n.id));
+    const targets = enabledProviders.filter((n) => chosenProviders.includes(n.id));
     if (!targets.length) return;
     if (configProblem) {
       toast(configProblem, 'error');
@@ -693,14 +792,44 @@ export function VvshCompose() {
   };
 
   // A job still working when the page reopens continues on its own — the progress keeps
-  // moving after a refresh instead of waiting for another button press.
-  const autoStarted = useRef(false);
+  // moving after a refresh instead of waiting for another button press. An Upload jobs
+  // retry marks the history job as current with attempts reset and status "working", so
+  // this same path starts it without asking for the video again.
   useEffect(() => {
-    if (autoStarted.current || running.current || job?.status !== 'working' || !chosenProviders.length) return;
+    if (autoStarted.current || running.current || job?.status !== 'working') return;
+    if (job && isVvshJobActive(job.id)) return;
+    if (!enabledProviders.some((node) => chosenProviders.includes(node.id))) return;
     autoStarted.current = true;
     void run(job);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job?.status, chosenProviders.length]);
+  }, [job?.status, chosenProviders.length, enabledProviders.length]);
+
+  // If this job is already running in another VvshCompose instance (leaving Publish and
+  // coming back while the browser work continues), mirror its saved progress instead of
+  // starting a duplicate. The other run owns the upload; this view only follows it.
+  useEffect(() => {
+    if (!job || running.current || !isVvshJobActive(job.id)) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const poll = async () => {
+      const latest = await loadVvshJob(job.id).catch(() => undefined);
+      if (stopped || !latest) return;
+      jobRef.current = latest;
+      setJob(latest);
+      if (latest.status === 'done' && latest.cid) setResult(latest.cid);
+      if (!isVvshJobActive(latest.id)) {
+        stopped = true;
+        if (timer !== null) clearInterval(timer);
+      }
+    };
+    timer = setInterval(() => void poll(), 1000);
+    void poll();
+    return () => {
+      stopped = true;
+      if (timer !== null) clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.id, job?.status]);
 
   // The progress card is always on the page (below the buttons): whatever runs fills it
   // in where the user already is, instead of appearing somewhere they are not looking.
@@ -1145,7 +1274,7 @@ export function VvshCompose() {
         </div>
         <SignCard sign={sign} setSign={setSign} />
         <div className="row">
-          <button className="primary small" disabled={(!file && !canResume) || !chosenProviders.length || !bitrates.length || Boolean(configProblem) || job?.status === 'working'} onClick={() => void run(job)}>
+          <button className="primary small" disabled={(!file && !canResume) || !chosenProviders.length || !bitrates.length || Boolean(configProblem) || job?.status === 'working'} onClick={() => void run(job ? { ...job, attempts: 0 } : job)}>
             {job && job.status !== 'done' ? 'Resume publishing' : 'Process & publish'}
           </button>
           <button className="small" disabled={(!file && !canResume) || !chosenProviders.length || !bitrates.length || Boolean(configProblem) || job?.status === 'working'} onClick={() => void runPassthrough()}>
@@ -1154,6 +1283,7 @@ export function VvshCompose() {
           {job && job.status !== 'done' && (
             <button
               className="small"
+              disabled={job?.status === 'working'}
               onClick={() => {
                 void clearJob().then(() => {
                   jobRef.current = null;

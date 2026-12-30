@@ -49,8 +49,9 @@ Around `src/`: `gui/` is the React GUI (the client app at `/`, the node admin
 console at `/admin`, shared widgets in `gui/src/components`; `gui/src/web/` is the
 web client's in-browser backend). `tests/` mirrors the modules, `examples/`
 holds operator configs, a custom ranking module and systemd units,
-`distribution/` is the static web client, `desktop/` the Electron app and
-`mobile/` the iOS shell.
+`distribution/` is the static web client, and `desktop/` is the Electron app. The client
+also runs in mobile browsers; there is no native iOS/Xcode app. Build outputs and how the
+admin bundle is served are covered in [BUILDING.md](BUILDING.md).
 
 ## Import graph
 

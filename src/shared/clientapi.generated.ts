@@ -96,6 +96,9 @@ export interface ClientApiSpec {
   'post-publish-external': { method: 'POST'; path: '/api/publish/external'; request: ExternalPublishRequest; response: unknown };
   'get-jobs': { method: 'GET'; path: '/api/jobs'; request: void; response: { jobs: Job[] } };
   'get-jobs-id': { method: 'GET'; path: '/api/jobs/:id'; request: void; response: Job };
+  'patch-jobs-id': { method: 'PATCH'; path: '/api/jobs/:id'; request: { retries?: number }; response: Job };
+  'post-jobs-id-retry': { method: 'POST'; path: '/api/jobs/:id/retry'; request: void; response: Job };
+  'delete-jobs-id': { method: 'DELETE'; path: '/api/jobs/:id'; request: void; response: { ok: true } };
   'get-library': { method: 'GET'; path: '/api/library'; request: void; response: { published: LibraryItem[]; history: HistoryItem[] } };
   'delete-library-id': { method: 'DELETE'; path: '/api/library/:id'; request: void; response: { published: LibraryItem[] } };
   'post-removals': { method: 'POST'; path: '/api/removals'; request: { nodeIds: string[]; id: string; message?: string }; response: { results: { node: string; name: string; ok: boolean; error?: string }[] } };
@@ -233,6 +236,9 @@ export const CLIENT_API: { [K in keyof ClientApiSpec]: { method: ClientApiSpec[K
   'post-publish-external': { method: 'POST', path: '/api/publish/external' },
   'get-jobs': { method: 'GET', path: '/api/jobs' },
   'get-jobs-id': { method: 'GET', path: '/api/jobs/:id' },
+  'patch-jobs-id': { method: 'PATCH', path: '/api/jobs/:id' },
+  'post-jobs-id-retry': { method: 'POST', path: '/api/jobs/:id/retry' },
+  'delete-jobs-id': { method: 'DELETE', path: '/api/jobs/:id' },
   'get-library': { method: 'GET', path: '/api/library' },
   'delete-library-id': { method: 'DELETE', path: '/api/library/:id' },
   'post-removals': { method: 'POST', path: '/api/removals' },

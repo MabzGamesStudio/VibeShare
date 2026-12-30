@@ -9,6 +9,11 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # The full suite normally takes several minutes. Cap the job so a hung Linux
+    # worker cannot sit for the 6-hour default; `npm test` also sets a per-test
+    # timeout and --test-force-exit (see package.json) so a hanging test/file is
+    # reported and finished suites cannot wait forever on open handles.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -31,6 +36,7 @@ jobs:
   web-client:
     name: Web client is built
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -64,6 +70,7 @@ jobs:
   binary-smoke-test:
     name: Standalone binary
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
