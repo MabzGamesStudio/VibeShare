@@ -74,8 +74,7 @@ spec:
       #   - name: ghcr-pull
       containers:
         - name: provider
-          # Pin a version or digest before production use, e.g.
-          # ghcr.io/mabzgamesstudio/vibeshare:0.1.0
+          # Pin a version or digest for repeatable production deployments.
           image: ghcr.io/mabzgamesstudio/vibeshare:latest
           imagePullPolicy: Always
           args:
@@ -91,8 +90,8 @@ spec:
           env:
             - name: VIBESHARE_HOME
               value: /data
-            # MUST match the externally reachable HTTPS URL of the provider. The
-            # container args read this through Kubernetes $(VAR) expansion.
+            # MUST match the externally reachable HTTPS URL of the provider.
+            # The container args read this through Kubernetes $(VAR) expansion.
             - name: PUBLIC_URL
               value: https://provider.example.com
             # The pod has a read-only root filesystem; /tmp is a writable emptyDir.
@@ -162,7 +161,7 @@ metadata:
     app.kubernetes.io/component: provider
     app.kubernetes.io/part-of: vibeshare
 spec:
-  type: ClusterIP
+  type: NodePort
   selector:
     app.kubernetes.io/name: vibeshare
     app.kubernetes.io/component: provider
@@ -170,6 +169,7 @@ spec:
     - name: http
       port: 7701
       targetPort: http
+      nodePort: 31701
       protocol: TCP
 ---
 apiVersion: v1
@@ -227,7 +227,7 @@ spec:
       #   - name: ghcr-pull
       containers:
         - name: algorithm
-          # Pin a version or digest before production use.
+          # Pin a version or digest for repeatable production deployments.
           image: ghcr.io/mabzgamesstudio/vibeshare:latest
           imagePullPolicy: Always
           args:
@@ -308,7 +308,7 @@ metadata:
     app.kubernetes.io/component: algorithm
     app.kubernetes.io/part-of: vibeshare
 spec:
-  type: ClusterIP
+  type: NodePort
   selector:
     app.kubernetes.io/name: vibeshare
     app.kubernetes.io/component: algorithm
@@ -316,4 +316,5 @@ spec:
     - name: http
       port: 7702
       targetPort: http
+      nodePort: 31702
       protocol: TCP
